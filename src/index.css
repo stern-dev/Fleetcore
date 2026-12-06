@@ -1,0 +1,148 @@
+@import "tailwindcss";
+@import "leaflet/dist/leaflet.css";
+
+@layer base {
+  :root {
+    --font-display: "Plus Jakarta Sans", system-ui, sans-serif;
+    --font-sans: "DM Sans", system-ui, sans-serif;
+    --font-mono: "JetBrains Mono", ui-monospace, monospace;
+    --fc-canvas: #050912;
+    --fc-surface: rgba(13, 23, 42, 0.76);
+    --fc-navy: #0b1526;
+    --fc-emerald: #006b3f;
+    --fc-emerald-bright: #10b981;
+    --fc-crimson: #bb1924;
+    --fc-crimson-bright: #f43f5e;
+    --fc-gold: #f59e0b;
+    --fc-cobalt: #38bdf8;
+    color-scheme: dark;
+  }
+
+  html,
+  body {
+    font-family: var(--font-sans);
+    background-color: var(--fc-canvas);
+    color: #f1f5f9;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  h1,
+  h2,
+  h3,
+  h4 {
+    font-family: var(--font-display);
+    text-wrap: balance;
+    letter-spacing: -0.015em;
+  }
+
+  select option {
+    background-color: #0b1526;
+    color: #f8fafc;
+  }
+}
+
+.font-display {
+  font-family: var(--font-display);
+}
+
+.font-mono-tabular {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Vibrant Kenyan Tricolor Frosted Dark Command Center Surfaces */
+.kenya-ambient-bg {
+  background-color: #050912;
+  background-image:
+    radial-gradient(ellipse 65% 55% at 8% 6%, rgba(0, 128, 74, 0.28) 0%, transparent 60%),
+    radial-gradient(ellipse 55% 48% at 92% 10%, rgba(196, 26, 40, 0.22) 0%, transparent 58%),
+    radial-gradient(ellipse 60% 50% at 50% 96%, rgba(29, 78, 216, 0.16) 0%, transparent 62%),
+    radial-gradient(ellipse 40% 35% at 72% 45%, rgba(245, 158, 11, 0.08) 0%, transparent 55%),
+    radial-gradient(rgba(255, 255, 255, 0.045) 1px, transparent 1px);
+  background-size: 100% 100%, 100% 100%, 100% 100%, 100% 100%, 28px 28px;
+}
+
+.glass-sidebar {
+  background: linear-gradient(180deg, rgba(7, 13, 26, 0.88) 0%, rgba(9, 17, 34, 0.94) 100%);
+  backdrop-filter: blur(24px) saturate(160%);
+  -webkit-backdrop-filter: blur(24px) saturate(160%);
+  border-right: 1px solid rgba(255, 255, 255, 0.11);
+  box-shadow: inset -1px 0 0 rgba(255, 255, 255, 0.05);
+}
+
+.glass-panel {
+  background: linear-gradient(155deg, rgba(16, 29, 53, 0.78) 0%, rgba(10, 19, 36, 0.86) 100%);
+  backdrop-filter: blur(20px) saturate(150%);
+  -webkit-backdrop-filter: blur(20px) saturate(150%);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.1),
+    0 20px 44px -20px rgba(0, 0, 0, 0.72);
+}
+
+.glass-dark-panel {
+  background: linear-gradient(160deg, rgba(8, 15, 29, 0.84) 0%, rgba(5, 10, 20, 0.92) 100%);
+  backdrop-filter: blur(20px) saturate(150%);
+  -webkit-backdrop-filter: blur(20px) saturate(150%);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12);
+}
+
+/* Restrained Maasai geometric tricolor hairline accent */
+.maasai-trim {
+  height: 3px;
+  width: 100%;
+  background: repeating-linear-gradient(
+    90deg,
+    #006b3f 0px,
+    #006b3f 18px,
+    #f8fafc 18px,
+    #f8fafc 22px,
+    #bb1924 22px,
+    #bb1924 40px,
+    #f59e0b 40px,
+    #f59e0b 44px,
+    #0b1526 44px,
+    #0b1526 48px
+  );
+}
+
+/* Custom Leaflet container layering & dark popup readability */
+.leaflet-container {
+  font-family: var(--font-sans);
+  z-index: 1;
+  background: #08101f;
+}
+
+.leaflet-popup-content-wrapper,
+.leaflet-popup-tip {
+  background: rgba(10, 19, 36, 0.94);
+  color: #f8fafc;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  backdrop-filter: blur(12px);
+}
+
+@media print {
+  :root {
+    color-scheme: light;
+  }
+  html,
+  body,
+  .kenya-ambient-bg {
+    background: #ffffff !important;
+    color: #0f172a !important;
+  }
+  .glass-panel {
+    background: #ffffff !important;
+    color: #0f172a !important;
+    border-color: #cbd5e1 !important;
+    box-shadow: none !important;
+  }
+  .no-print {
+    display: none !important;
+  }
+}

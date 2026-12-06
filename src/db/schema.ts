@@ -1,0 +1,510 @@
+import {
+  boolean,
+  foreignKey,
+  index,
+  integer,
+  jsonb,
+  numeric,
+  pgTable,
+  serial,
+  text,
+  timestamp,
+  uniqueIndex,
+  uuid,
+} from 'drizzle-orm/pg-core';
+import {
+  departments,
+  invitations,
+  memberships,
+  organizations,
+  users,
+} from './schema/tenancy.ts';
+
+export {
+  departments,
+  invitations,
+  memberships,
+  organizations,
+  users,
+};
+
+export const subscriptionPlans = pgTable('subscription_plans', {
+  id: serial('id').primaryKey(),
+  code: text('code').notNull().unique(),
+  name: text('name').notNull(),
+  tagline: text('tagline').notNull().default(''),
+  monthlyPriceKes: numeric('monthly_price_kes', { precision: 12, scale: 2 }).notNull().default('0.00'),
+  vehicleLimit: integer('vehicle_limit').notNull().default(10),
+  userLimit: integer('user_limit').notNull().default(10),
+  featuresJson: jsonb('features_json').$type<string[]>().notNull().default([]),
+  isActive: boolean('is_active').notNull().default(true),
+  createdAt: timestamp('created_at').notNull().defaultNow(),
+});
+
+export const organizationSubscriptions = pgTable('organization_subscriptions', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  organizationId: uuid('organization_id')
+    .notNull()
+    .unique()
+    .references(() => organizations.id, { onDelete: 'cascade' }),
+  planId: integer('plan_id')
+    .notNull()
+    .references(() => subscriptionPlans.id),
+  status: text('status').notNull().default('TRIAL'),
+  trialEndsAt: timestamp('trial_ends_at'),
+  currentPeriodStart: timestamp('current_period_start').notNull().defaultNow(),
+  currentPeriodEnd: timestamp('current_period_end').notNull(),
+  billingEmail: text('billing_email'),
+  mpesaPhone: text('mpesa_phone'),
+  updatedAt: timestamp('updated_at').notNull().defaultNow(),
+});
+
+export const invoices = pgTable(
+  'invoices',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    organizationId: uuid('organization_id')
+      .notNull()
+      .references(() => organizations.id, { onDelete: 'cascade' }),
+    subscriptionId: uuid('subscription_id').references(() => organizationSubscriptions.id, { onDelete: 'set null' }),
+    planId: integer('plan_id').references(() => subscriptionPlans.id, { onDelete: 'set null' }),
+    invoiceNumber: text('invoice_number').notNull().unique(),
+    amountKes: numeric('amount_kes', { precision: 12, scale: 2 }).notNull(),
+    currency: text('currency').notNull().default('KES'),
+    status: text('status').notNull().default('PENDING'),
+    paymentProvider: text('payment_provider').notNull().default('MPESA'),
+    providerRef: text('provider_ref'),
+    checkoutRequestId: text('checkout_request_id'),
+    latestMpesaReceipt: text('latest_mpesa_receipt'),
+    lastError: text('last_error'),
+    notes: text('notes'),
+    issuedAt: timestamp('issued_at').notNull().defaultNow(),
+    paidAt: timestamp('paid_at'),
+    updatedAt: timestamp('updated_at').notNull().defaultNow(),
+  },
+  (table) => [index('invoices_org_status_idx').on(table.organizationId, table.status)]
+);
+
+export const mpesaTransactions = pgTable(
+  'mpesa_transactions',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    organizationId: uuid('organization_id')
+      .notNull()
+      .references(() => organizations.id, { onDelete: 'cascade' }),
+    invoiceId: uuid('invoice_id')
+      .notNull()
+      .references(() => invoices.id, { onDelete: 'cascade' }),
+    initiatedByUserId: integer('initiated_by_user_id').references(() => users.id, { onDelete: 'set null' }),
+    phoneNumber: text('phone_number').notNull(),
+    amountKes: numeric('amount_kes', { precision: 12, scale: 2 }).notNull(),
+    merchantRequestId: text('merchant_request_id'),
+    checkoutRequestId: text('checkout_request_id').notNull().unique(),
+    status: text('status').notNull().default('INITIATED'),
+    resultCode: integer('result_code'),
+    resultDesc: text('result_desc'),
+    mpesaReceiptNumber: text('mpesa_receipt_number'),
+    transactionDate: text('transaction_date'),
+    isSandbox: boolean('is_sandbox').notNull().default(false),
+    callbackPayload: jsonb('callback_payload').$type<Record<string, unknown> | null>(),
+    createdAt: timestamp('created_at').notNull().defaultNow(),
+    updatedAt: timestamp('updated_at').notNull().defaultNow(),
+  },
+  (table) => [
+    index('mpesa_tx_org_invoice_idx').on(table.organizationId, table.invoiceId),
+    index('mpesa_tx_status_idx').on(table.status),
+  ]
+);
+
+export const vehicles = pgTable(
+  'vehicles',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    organizationId: uuid('organization_id')
+      .notNull()
+      .references(() => organizations.id, { onDelete: 'cascade' }),
+    departmentId: uuid('department_id').references(() => departments.id, { onDelete: 'set null' }),
+    registrationNumber: text('registration_number').notNull(),
+    make: text('make').notNull(),
+    model: text('model').notNull(),
+    year: integer('year').notNull(),
+    category: text('category').notNull().default('Cargo Truck'),
+    chassisNumber: text('chassis_number').notNull(),
+    engineNumber: text('engine_number').notNull(),
+    fuelType: text('fuel_type').notNull().default('Diesel'),
+    transmission: text('transmission').notNull().default('Manual'),
+    purchaseDate: text('purchase_date'),
+    purchasePrice: numeric('purchase_price', { precision: 14, scale: 2 }).notNull().default('0.00'),
+    currentEstimatedValue: numeric('current_estimated_value', { precision: 14, scale: 2 }).notNull().default('0.00'),
+    currentOdometerKm: integer('current_odometer_km').notNull().default(0),
+    condition: text('condition').notNull().default('Good'),
+    status: text('status').notNull().default('Available'),
+    isSafeToOperate: boolean('is_safe_to_operate').notNull().default(true),
+    isArchived: boolean('is_archived').notNull().default(false),
+    insuranceProvider: text('insurance_provider'),
+    insurancePolicyNo: text('insurance_policy_no'),
+    insuranceExpiry: text('insurance_expiry'),
+    ntsaInspectionExpiry: text('ntsa_inspection_expiry'),
+    serviceIntervalKm: integer('service_interval_km').notNull().default(10000),
+    nextServiceOdometerKm: integer('next_service_odometer_km').notNull().default(10000),
+    nextServiceDate: text('next_service_date'),
+    photoUrl: text('photo_url'),
+    lastLat: numeric('last_lat', { precision: 9, scale: 6 }),
+    lastLng: numeric('last_lng', { precision: 9, scale: 6 }),
+    lastSpeedKmh: numeric('last_speed_kmh', { precision: 6, scale: 2 }).default('0'),
+    lastLocationSource: text('last_location_source').default('MANUAL'),
+    lastLocationAt: timestamp('last_location_at'),
+    createdAt: timestamp('created_at').notNull().defaultNow(),
+    updatedAt: timestamp('updated_at').notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex('vehicles_org_reg_uidx').on(table.organizationId, table.registrationNumber),
+    foreignKey({
+      name: 'vehicles_org_dept_fk',
+      columns: [table.departmentId, table.organizationId],
+      foreignColumns: [departments.id, departments.organizationId],
+    }).onUpdate('cascade'),
+  ]
+);
+
+export const drivers = pgTable(
+  'drivers',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    organizationId: uuid('organization_id')
+      .notNull()
+      .references(() => organizations.id, { onDelete: 'cascade' }),
+    userId: integer('user_id').references(() => users.id, { onDelete: 'set null' }),
+    departmentId: uuid('department_id').references(() => departments.id, { onDelete: 'set null' }),
+    fullName: text('full_name').notNull(),
+    email: text('email'),
+    phone: text('phone').notNull(),
+    nationalId: text('national_id'),
+    emergencyContactName: text('emergency_contact_name'),
+    emergencyContactPhone: text('emergency_contact_phone'),
+    licenceNumber: text('licence_number').notNull(),
+    licenceClass: text('licence_class').notNull().default('BCE'),
+    licenceExpiry: text('licence_expiry').notNull(),
+    availabilityStatus: text('availability_status').notNull().default('Available'),
+    safetyScore: numeric('safety_score', { precision: 5, scale: 2 }).notNull().default('96.00'),
+    photoUrl: text('photo_url'),
+    createdAt: timestamp('created_at').notNull().defaultNow(),
+    updatedAt: timestamp('updated_at').notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex('drivers_org_licence_uidx').on(table.organizationId, table.licenceNumber),
+    foreignKey({
+      name: 'drivers_org_dept_fk',
+      columns: [table.departmentId, table.organizationId],
+      foreignColumns: [departments.id, departments.organizationId],
+    }).onUpdate('cascade'),
+  ]
+);
+
+export const vehicleAssignments = pgTable('vehicle_assignments', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  organizationId: uuid('organization_id')
+    .notNull()
+    .references(() => organizations.id, { onDelete: 'cascade' }),
+  vehicleId: uuid('vehicle_id')
+    .notNull()
+    .references(() => vehicles.id, { onDelete: 'cascade' }),
+  driverId: uuid('driver_id')
+    .notNull()
+    .references(() => drivers.id, { onDelete: 'cascade' }),
+  assignedByUserId: integer('assigned_by_user_id').references(() => users.id, { onDelete: 'set null' }),
+  startDate: timestamp('start_date').notNull().defaultNow(),
+  endDate: timestamp('end_date'),
+  isActive: boolean('is_active').notNull().default(true),
+  notes: text('notes'),
+  createdAt: timestamp('created_at').notNull().defaultNow(),
+});
+
+export const trips = pgTable('trips', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  organizationId: uuid('organization_id')
+    .notNull()
+    .references(() => organizations.id, { onDelete: 'cascade' }),
+  tripCode: text('trip_code').notNull(),
+  departmentId: uuid('department_id').references(() => departments.id, { onDelete: 'set null' }),
+  requestedByUserId: integer('requested_by_user_id').references(() => users.id, { onDelete: 'set null' }),
+  approvedByUserId: integer('approved_by_user_id').references(() => users.id, { onDelete: 'set null' }),
+  vehicleId: uuid('vehicle_id').references(() => vehicles.id, { onDelete: 'set null' }),
+  driverId: uuid('driver_id').references(() => drivers.id, { onDelete: 'set null' }),
+  departureLocation: text('departure_location').notNull(),
+  destination: text('destination').notNull(),
+  departureLat: numeric('departure_lat', { precision: 9, scale: 6 }),
+  departureLng: numeric('departure_lng', { precision: 9, scale: 6 }),
+  destinationLat: numeric('destination_lat', { precision: 9, scale: 6 }),
+  destinationLng: numeric('destination_lng', { precision: 9, scale: 6 }),
+  plannedDeparture: timestamp('planned_departure').notNull(),
+  plannedArrival: timestamp('planned_arrival').notNull(),
+  actualDeparture: timestamp('actual_departure'),
+  actualArrival: timestamp('actual_arrival'),
+  startOdometerKm: integer('start_odometer_km'),
+  endOdometerKm: integer('end_odometer_km'),
+  distanceTravelledKm: integer('distance_travelled_km').notNull().default(0),
+  purpose: text('purpose').notNull(),
+  cargoOrPassengers: text('cargo_or_passengers'),
+  status: text('status').notNull().default('REQUESTED'),
+  rejectionReason: text('rejection_reason'),
+  completionNotes: text('completion_notes'),
+  createdAt: timestamp('created_at').notNull().defaultNow(),
+  updatedAt: timestamp('updated_at').notNull().defaultNow(),
+});
+
+export const tripLocations = pgTable('trip_locations', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  organizationId: uuid('organization_id')
+    .notNull()
+    .references(() => organizations.id, { onDelete: 'cascade' }),
+  vehicleId: uuid('vehicle_id')
+    .notNull()
+    .references(() => vehicles.id, { onDelete: 'cascade' }),
+  tripId: uuid('trip_id').references(() => trips.id, { onDelete: 'set null' }),
+  lat: numeric('lat', { precision: 9, scale: 6 }).notNull(),
+  lng: numeric('lng', { precision: 9, scale: 6 }).notNull(),
+  speedKmh: numeric('speed_kmh', { precision: 6, scale: 2 }).default('0'),
+  heading: integer('heading').default(0),
+  source: text('source').notNull().default('MANUAL'),
+  recordedAt: timestamp('recorded_at').notNull().defaultNow(),
+});
+
+export const geofences = pgTable('geofences', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  organizationId: uuid('organization_id')
+    .notNull()
+    .references(() => organizations.id, { onDelete: 'cascade' }),
+  name: text('name').notNull(),
+  zoneType: text('zone_type').notNull().default('DEPOT'),
+  centerLat: numeric('center_lat', { precision: 9, scale: 6 }).notNull(),
+  centerLng: numeric('center_lng', { precision: 9, scale: 6 }).notNull(),
+  radiusMeters: integer('radius_meters').notNull().default(1500),
+  alertOnEntry: boolean('alert_on_entry').notNull().default(true),
+  alertOnExit: boolean('alert_on_exit').notNull().default(true),
+  isActive: boolean('is_active').notNull().default(true),
+  createdAt: timestamp('created_at').notNull().defaultNow(),
+});
+
+export const fuelTransactions = pgTable('fuel_transactions', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  organizationId: uuid('organization_id')
+    .notNull()
+    .references(() => organizations.id, { onDelete: 'cascade' }),
+  vehicleId: uuid('vehicle_id')
+    .notNull()
+    .references(() => vehicles.id, { onDelete: 'cascade' }),
+  driverId: uuid('driver_id').references(() => drivers.id, { onDelete: 'set null' }),
+  tripId: uuid('trip_id').references(() => trips.id, { onDelete: 'set null' }),
+  station: text('station').notNull(),
+  fuelType: text('fuel_type').notNull().default('Diesel'),
+  litres: numeric('litres', { precision: 10, scale: 2 }).notNull(),
+  unitPrice: numeric('unit_price', { precision: 10, scale: 2 }).notNull(),
+  totalAmount: numeric('total_amount', { precision: 14, scale: 2 }).notNull(),
+  odometerKm: integer('odometer_km').notNull(),
+  previousOdometerKm: integer('previous_odometer_km'),
+  calculatedEfficiencyKmPerL: numeric('calculated_efficiency_km_per_l', { precision: 8, scale: 2 }),
+  costPerKm: numeric('cost_per_km', { precision: 10, scale: 2 }),
+  isAnomaly: boolean('is_anomaly').notNull().default(false),
+  anomalyReason: text('anomaly_reason'),
+  receiptUrl: text('receipt_url'),
+  status: text('status').notNull().default('PENDING'),
+  approvedByUserId: integer('approved_by_user_id').references(() => users.id, { onDelete: 'set null' }),
+  purchasedAt: timestamp('purchased_at').notNull().defaultNow(),
+  createdAt: timestamp('created_at').notNull().defaultNow(),
+});
+
+export const expenses = pgTable('expenses', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  organizationId: uuid('organization_id')
+    .notNull()
+    .references(() => organizations.id, { onDelete: 'cascade' }),
+  vehicleId: uuid('vehicle_id').references(() => vehicles.id, { onDelete: 'set null' }),
+  tripId: uuid('trip_id').references(() => trips.id, { onDelete: 'set null' }),
+  driverId: uuid('driver_id').references(() => drivers.id, { onDelete: 'set null' }),
+  departmentId: uuid('department_id').references(() => departments.id, { onDelete: 'set null' }),
+  category: text('category').notNull(),
+  amount: numeric('amount', { precision: 14, scale: 2 }).notNull(),
+  currency: text('currency').notNull().default('KES'),
+  description: text('description').notNull(),
+  expenseDate: text('expense_date').notNull(),
+  receiptUrl: text('receipt_url'),
+  status: text('status').notNull().default('PENDING'),
+  rejectionReason: text('rejection_reason'),
+  submittedByUserId: integer('submitted_by_user_id').references(() => users.id, { onDelete: 'set null' }),
+  reviewedByUserId: integer('reviewed_by_user_id').references(() => users.id, { onDelete: 'set null' }),
+  createdAt: timestamp('created_at').notNull().defaultNow(),
+  updatedAt: timestamp('updated_at').notNull().defaultNow(),
+});
+
+export const maintenanceSchedules = pgTable('maintenance_schedules', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  organizationId: uuid('organization_id')
+    .notNull()
+    .references(() => organizations.id, { onDelete: 'cascade' }),
+  vehicleId: uuid('vehicle_id')
+    .notNull()
+    .references(() => vehicles.id, { onDelete: 'cascade' }),
+  serviceType: text('service_type').notNull(),
+  intervalKm: integer('interval_km'),
+  intervalDays: integer('interval_days'),
+  lastServiceOdometerKm: integer('last_service_odometer_km').default(0),
+  lastServiceDate: text('last_service_date'),
+  nextDueOdometerKm: integer('next_due_odometer_km'),
+  nextDueDate: text('next_due_date'),
+  isActive: boolean('is_active').notNull().default(true),
+  createdAt: timestamp('created_at').notNull().defaultNow(),
+});
+
+export const maintenanceRecords = pgTable('maintenance_records', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  organizationId: uuid('organization_id')
+    .notNull()
+    .references(() => organizations.id, { onDelete: 'cascade' }),
+  vehicleId: uuid('vehicle_id')
+    .notNull()
+    .references(() => vehicles.id, { onDelete: 'cascade' }),
+  maintenanceType: text('maintenance_type').notNull().default('PREVENTIVE'),
+  title: text('title').notNull(),
+  description: text('description'),
+  garageName: text('garage_name').notNull(),
+  mechanicName: text('mechanic_name'),
+  labourCost: numeric('labour_cost', { precision: 12, scale: 2 }).notNull().default('0.00'),
+  partsCost: numeric('parts_cost', { precision: 12, scale: 2 }).notNull().default('0.00'),
+  totalCost: numeric('total_cost', { precision: 12, scale: 2 }).notNull().default('0.00'),
+  odometerAtServiceKm: integer('odometer_at_service_km'),
+  downtimeHours: numeric('downtime_hours', { precision: 8, scale: 2 }).default('0'),
+  invoiceRef: text('invoice_ref'),
+  status: text('status').notNull().default('REQUESTED'),
+  scheduledDate: text('scheduled_date'),
+  completedAt: timestamp('completed_at'),
+  approvedByUserId: integer('approved_by_user_id').references(() => users.id, { onDelete: 'set null' }),
+  createdAt: timestamp('created_at').notNull().defaultNow(),
+  updatedAt: timestamp('updated_at').notNull().defaultNow(),
+});
+
+export const inspectionTemplates = pgTable('inspection_templates', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  organizationId: uuid('organization_id')
+    .notNull()
+    .references(() => organizations.id, { onDelete: 'cascade' }),
+  name: text('name').notNull(),
+  inspectionType: text('inspection_type').notNull().default('PRE_TRIP'),
+  checklistSchema: jsonb('checklist_schema')
+    .$type<Array<{ key: string; label: string; category: string; critical: boolean }>>()
+    .notNull()
+    .default([]),
+  createdAt: timestamp('created_at').notNull().defaultNow(),
+});
+
+export const inspections = pgTable('inspections', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  organizationId: uuid('organization_id')
+    .notNull()
+    .references(() => organizations.id, { onDelete: 'cascade' }),
+  vehicleId: uuid('vehicle_id')
+    .notNull()
+    .references(() => vehicles.id, { onDelete: 'cascade' }),
+  driverId: uuid('driver_id').references(() => drivers.id, { onDelete: 'set null' }),
+  tripId: uuid('trip_id').references(() => trips.id, { onDelete: 'set null' }),
+  templateId: uuid('template_id').references(() => inspectionTemplates.id, { onDelete: 'set null' }),
+  inspectionType: text('inspection_type').notNull().default('PRE_TRIP'),
+  odometerKm: integer('odometer_km').notNull(),
+  itemsJson: jsonb('items_json')
+    .$type<Array<{ key: string; label: string; category: string; status: 'PASS' | 'FAIL' | 'NA'; critical: boolean; notes?: string }>>()
+    .notNull()
+    .default([]),
+  overallResult: text('overall_result').notNull().default('PASS'),
+  hasCriticalFailure: boolean('has_critical_failure').notNull().default(false),
+  damageNotes: text('damage_notes'),
+  photoUrl: text('photo_url'),
+  approvalStatus: text('approval_status').notNull().default('PENDING'),
+  reviewedByUserId: integer('reviewed_by_user_id').references(() => users.id, { onDelete: 'set null' }),
+  inspectedAt: timestamp('inspected_at').notNull().defaultNow(),
+  createdAt: timestamp('created_at').notNull().defaultNow(),
+});
+
+export const incidents = pgTable('incidents', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  organizationId: uuid('organization_id')
+    .notNull()
+    .references(() => organizations.id, { onDelete: 'cascade' }),
+  vehicleId: uuid('vehicle_id')
+    .notNull()
+    .references(() => vehicles.id, { onDelete: 'cascade' }),
+  driverId: uuid('driver_id').references(() => drivers.id, { onDelete: 'set null' }),
+  tripId: uuid('trip_id').references(() => trips.id, { onDelete: 'set null' }),
+  severity: text('severity').notNull().default('MEDIUM'),
+  title: text('title').notNull(),
+  description: text('description').notNull(),
+  location: text('location'),
+  status: text('status').notNull().default('OPEN'),
+  reportedAt: timestamp('reported_at').notNull().defaultNow(),
+  createdAt: timestamp('created_at').notNull().defaultNow(),
+});
+
+export const documents = pgTable('documents', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  organizationId: uuid('organization_id')
+    .notNull()
+    .references(() => organizations.id, { onDelete: 'cascade' }),
+  entityType: text('entity_type').notNull(),
+  entityId: text('entity_id').notNull(),
+  title: text('title').notNull(),
+  fileName: text('file_name').notNull(),
+  mimeType: text('mime_type').notNull(),
+  fileSizeBytes: integer('file_size_bytes').notNull(),
+  storageKey: text('storage_key').notNull(),
+  dataBase64: text('data_base64'),
+  expiryDate: text('expiry_date'),
+  uploadedByUserId: integer('uploaded_by_user_id').references(() => users.id, { onDelete: 'set null' }),
+  createdAt: timestamp('created_at').notNull().defaultNow(),
+});
+
+export const notifications = pgTable('notifications', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  organizationId: uuid('organization_id')
+    .notNull()
+    .references(() => organizations.id, { onDelete: 'cascade' }),
+  userId: integer('user_id').references(() => users.id, { onDelete: 'set null' }),
+  category: text('category').notNull(),
+  severity: text('severity').notNull().default('INFO'),
+  title: text('title').notNull(),
+  message: text('message').notNull(),
+  dedupKey: text('dedup_key'),
+  isRead: boolean('is_read').notNull().default(false),
+  entityType: text('entity_type'),
+  entityId: text('entity_id'),
+  createdAt: timestamp('created_at').notNull().defaultNow(),
+});
+
+export const notificationPreferences = pgTable('notification_preferences', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  organizationId: uuid('organization_id')
+    .notNull()
+    .references(() => organizations.id, { onDelete: 'cascade' }),
+  userId: integer('user_id')
+    .notNull()
+    .references(() => users.id, { onDelete: 'cascade' }),
+  inAppEnabled: boolean('in_app_enabled').notNull().default(true),
+  emailEnabled: boolean('email_enabled').notNull().default(true),
+  complianceAlerts: boolean('compliance_alerts').notNull().default(true),
+  fuelAnomalies: boolean('fuel_anomalies').notNull().default(true),
+  tripUpdates: boolean('trip_updates').notNull().default(true),
+  maintenanceReminders: boolean('maintenance_reminders').notNull().default(true),
+  updatedAt: timestamp('updated_at').notNull().defaultNow(),
+});
+
+export const auditLogs = pgTable('audit_logs', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  organizationId: uuid('organization_id').references(() => organizations.id, { onDelete: 'set null' }),
+  userId: integer('user_id').references(() => users.id, { onDelete: 'set null' }),
+  actorEmail: text('actor_email'),
+  action: text('action').notNull(),
+  entityType: text('entity_type').notNull(),
+  entityId: text('entity_id'),
+  previousValues: jsonb('previous_values'),
+  newValues: jsonb('new_values'),
+  ipAddress: text('ip_address'),
+  createdAt: timestamp('created_at').notNull().defaultNow(),
+});

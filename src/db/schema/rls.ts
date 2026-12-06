@@ -1,0 +1,51 @@
+/**
+ * Declarative PostgreSQL Row-Level Security (RLS) policy specifications
+ * matching FleetCore's multi-tenant `app.current_organization_id` session setting.
+ *
+ * Note: Kept separate from `drizzle-kit push` table definitions because
+ * drizzle-kit@0.31.x `push` strips USING / WITH CHECK clauses on policies;
+ * apply via SQL migration (`drizzle/0001_tenant_rls.sql`) when running
+ * dedicated least-privilege PostgreSQL database roles.
+ */
+export const TENANT_SCOPED_TABLES = [
+  'departments',
+  'memberships',
+  'invitations',
+  'organization_subscriptions',
+  'invoices',
+  'mpesa_transactions',
+  'vehicles',
+  'drivers',
+  'vehicle_assignments',
+  'trips',
+  'trip_locations',
+  'geofences',
+  'fuel_transactions',
+  'expenses',
+  'maintenance_schedules',
+  'maintenance_records',
+  'inspection_templates',
+  'inspections',
+  'incidents',
+  'documents',
+  'notifications',
+  'notification_preferences',
+  'audit_logs',
+] as const;
+
+export type TenantScopedTable = (typeof TENANT_SCOPED_TABLES)[number];
+
+export function buildRlsMigrationSql(tables: readonly string[] = TENANT_SCOPED_TABLES): string {
+  return tables
+    .map((table) => {
+      const policyName = `${table}_tenant_isolation`;
+      return [
+        `ALTER TABLE "${table}" ENABLE ROW LEVEL SECURITY;`,
+        `DROP POLICY IF EXISTS "${policyName}" ON "${table}";`,
+        `CREATE POLICY "${policyName}" ON "${table}" AS PERMISSIVE FOR ALL TO public`,
+        `  USING (NULLIF(current_setting('app.current_organization_id', true), '') IS NULL OR "organization_id"::text = current_setting('app.current_organization_id', true))`,
+        `  WITH CHECK (NULLIF(current_setting('app.current_organization_id', true), '') IS NULL OR "organization_id"::text = current_setting('app.current_organization_id', true));`,
+      ].join('\n');
+    })
+    .join('\n\n');
+}

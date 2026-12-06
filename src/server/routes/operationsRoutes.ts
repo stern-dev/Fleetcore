@@ -1,0 +1,1036 @@
+import { Router } from 'express';
+import { and, asc, desc, eq, ilike, inArray, or, sql } from 'drizzle-orm';
+import { z } from 'zod';
+import { db } from '../../db/index.ts';
+import {
+  drivers,
+  expenses,
+  fuelTransactions,
+  inspections,
+  maintenanceRecords,
+  organizationSubscriptions,
+  subscriptionPlans,
+  tripLocations,
+  trips,
+  vehicleAssignments,
+  vehicles,
+} from '../../db/schema.ts';
+import { type AuthRequest, requireAuth, requireOrgContext, requirePermission } from '../auth.ts';
+import { createNotificationIfNew, recordAuditLog } from '../audit.ts';
+import { canTransitionTrip, type TripStatus } from '../../shared/rbac.ts';
+import { broadcastToOrganization } from '../ws.ts';
+
+export const operationsRouter = Router();
+
+// --- VEHICLES ---
+operationsRouter.get(
+  '/vehicles',
+  requireAuth,
+  requireOrgContext,
+  requirePermission('vehicles:read'),
+  async (req: AuthRequest, res) => {
+    try {
+      const orgId = req.orgContext!.organizationId;
+      const search = String(req.query.search || '').trim();
+      const status = String(req.query.status || '').trim();
+      const category = String(req.query.category || '').trim();
+      const includeArchived = req.query.archived === 'true';
+      const sortBy = String(req.query.sortBy || 'createdAt');
+      const sortDir = req.query.sortDir === 'asc' ? 'asc' : 'desc';
+      const page = Math.max(1, Number.parseInt(String(req.query.page || '1'), 10) || 1);
+      const limit = Math.min(100, Math.max(1, Number.parseInt(String(req.query.limit || '20'), 10) || 20));
+
+      const conditions = [eq(vehicles.organizationId, orgId)];
+      if (!includeArchived) conditions.push(eq(vehicles.isArchived, false));
+      if (status && status !== 'ALL') conditions.push(eq(vehicles.status, status));
+      if (category && category !== 'ALL') conditions.push(eq(vehicles.category, category));
+      if (search) {
+        conditions.push(
+          or(
+            ilike(vehicles.registrationNumber, `%${search}%`),
+            ilike(vehicles.make, `%${search}%`),
+            ilike(vehicles.model, `%${search}%`),
+            ilike(vehicles.chassisNumber, `%${search}%`)
+          )!
+        );
+      }
+
+      const sortColumn =
+        sortBy === 'registrationNumber'
+          ? vehicles.registrationNumber
+          : sortBy === 'currentOdometerKm'
+            ? vehicles.currentOdometerKm
+            : sortBy === 'year'
+              ? vehicles.year
+              : vehicles.createdAt;
+
+      const allRows = await db
+        .select()
+        .from(vehicles)
+        .where(and(...conditions))
+        .orderBy(sortDir === 'asc' ? asc(sortColumn) : desc(sortColumn));
+
+      const total = allRows.length;
+      const paginated = allRows.slice((page - 1) * limit, page * limit);
+
+      res.json({
+        vehicles: paginated,
+        pagination: { page, limit, total, totalPages: Math.max(1, Math.ceil(total / limit)) },
+      });
+    } catch (error) {
+      console.error('List vehicles failed:', error);
+      res.status(500).json({ error: 'Unable to load vehicles' });
+    }
+  }
+);
+
+const vehicleSchema = z.object({
+  registrationNumber: z.string().min(3).max(24),
+  make: z.string().min(1).max(60),
+  model: z.string().min(1).max(60),
+  year: z.coerce.number().int().min(1980).max(2030),
+  category: z.string().min(2).max(50).default('Cargo Truck'),
+  chassisNumber: z.string().min(3).max(64),
+  engineNumber: z.string().min(3).max(64),
+  fuelType: z.enum(['Diesel', 'Petrol', 'Hybrid', 'Electric']).default('Diesel'),
+  transmission: z.enum(['Manual', 'Automatic']).default('Manual'),
+  departmentId: z.string().uuid().optional().nullable(),
+  purchaseDate: z.string().optional().nullable(),
+  purchasePrice: z.coerce.number().min(0).default(0),
+  currentEstimatedValue: z.coerce.number().min(0).default(0),
+  currentOdometerKm: z.coerce.number().int().min(0).default(0),
+  condition: z.string().default('Good'),
+  status: z
+    .enum(['Available', 'Assigned', 'On Trip', 'Under Maintenance', 'Inactive', 'Out of Service'])
+    .default('Available'),
+  insuranceProvider: z.string().optional().nullable(),
+  insurancePolicyNo: z.string().optional().nullable(),
+  insuranceExpiry: z.string().optional().nullable(),
+  ntsaInspectionExpiry: z.string().optional().nullable(),
+  serviceIntervalKm: z.coerce.number().int().min(1000).default(10000),
+  nextServiceOdometerKm: z.coerce.number().int().min(0).default(10000),
+  nextServiceDate: z.string().optional().nullable(),
+  photoUrl: z.string().optional().nullable(),
+});
+
+operationsRouter.post(
+  '/vehicles',
+  requireAuth,
+  requireOrgContext,
+  requirePermission('vehicles:write'),
+  async (req: AuthRequest, res) => {
+    const parsed = vehicleSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: 'Invalid vehicle details', details: parsed.error.flatten() });
+    }
+
+    try {
+      const orgId = req.orgContext!.organizationId;
+      const regNormalized = parsed.data.registrationNumber.trim().toUpperCase();
+
+      // Check subscription vehicle limit
+      const [sub] = await db
+        .select({ plan: subscriptionPlans })
+        .from(organizationSubscriptions)
+        .innerJoin(subscriptionPlans, eq(organizationSubscriptions.planId, subscriptionPlans.id))
+        .where(eq(organizationSubscriptions.organizationId, orgId))
+        .limit(1);
+
+      if (sub) {
+        const [{ count }] = await db
+          .select({ count: sql<number>`count(*)::int` })
+          .from(vehicles)
+          .where(and(eq(vehicles.organizationId, orgId), eq(vehicles.isArchived, false)));
+        if (count >= sub.plan.vehicleLimit) {
+          return res.status(403).json({
+            error: `Vehicle limit (${sub.plan.vehicleLimit}) reached for your ${sub.plan.name} plan. Upgrade in Billing.`,
+          });
+        }
+      }
+
+      const duplicate = await db
+        .select({ id: vehicles.id })
+        .from(vehicles)
+        .where(and(eq(vehicles.organizationId, orgId), eq(vehicles.registrationNumber, regNormalized)))
+        .limit(1);
+
+      if (duplicate.length > 0) {
+        return res.status(409).json({ error: `Vehicle ${regNormalized} is already registered in this organization.` });
+      }
+
+      const [created] = await db
+        .insert(vehicles)
+        .values({
+          organizationId: orgId,
+          departmentId: parsed.data.departmentId ?? null,
+          registrationNumber: regNormalized,
+          make: parsed.data.make.trim(),
+          model: parsed.data.model.trim(),
+          year: parsed.data.year,
+          category: parsed.data.category,
+          chassisNumber: parsed.data.chassisNumber.trim(),
+          engineNumber: parsed.data.engineNumber.trim(),
+          fuelType: parsed.data.fuelType,
+          transmission: parsed.data.transmission,
+          purchaseDate: parsed.data.purchaseDate ?? null,
+          purchasePrice: parsed.data.purchasePrice.toFixed(2),
+          currentEstimatedValue: parsed.data.currentEstimatedValue.toFixed(2),
+          currentOdometerKm: parsed.data.currentOdometerKm,
+          condition: parsed.data.condition,
+          status: parsed.data.status,
+          insuranceProvider: parsed.data.insuranceProvider ?? null,
+          insurancePolicyNo: parsed.data.insurancePolicyNo ?? null,
+          insuranceExpiry: parsed.data.insuranceExpiry ?? null,
+          ntsaInspectionExpiry: parsed.data.ntsaInspectionExpiry ?? null,
+          serviceIntervalKm: parsed.data.serviceIntervalKm,
+          nextServiceOdometerKm:
+            parsed.data.nextServiceOdometerKm || parsed.data.currentOdometerKm + parsed.data.serviceIntervalKm,
+          nextServiceDate: parsed.data.nextServiceDate ?? null,
+          photoUrl: parsed.data.photoUrl || '/src/assets/images/fleet_vehicle_truck_1796553183071.jpg',
+          lastLat: '-1.321900',
+          lastLng: '36.890200',
+          lastLocationSource: 'MANUAL',
+        })
+        .returning();
+
+      await recordAuditLog({
+        organizationId: orgId,
+        userId: req.authUser!.id,
+        actorEmail: req.authUser!.email,
+        action: 'VEHICLE_REGISTERED',
+        entityType: 'VEHICLE',
+        entityId: created.id,
+        newValues: { registrationNumber: created.registrationNumber, make: created.make, model: created.model },
+        ipAddress: req.ip,
+      });
+
+      res.status(201).json({ vehicle: created });
+    } catch (error) {
+      console.error('Create vehicle failed:', error);
+      res.status(500).json({ error: 'Unable to register vehicle' });
+    }
+  }
+);
+
+operationsRouter.get(
+  '/vehicles/:id',
+  requireAuth,
+  requireOrgContext,
+  requirePermission('vehicles:read'),
+  async (req: AuthRequest, res) => {
+    try {
+      const orgId = req.orgContext!.organizationId;
+      const [vehicle] = await db
+        .select()
+        .from(vehicles)
+        .where(and(eq(vehicles.id, req.params.id), eq(vehicles.organizationId, orgId)))
+        .limit(1);
+
+      if (!vehicle) return res.status(404).json({ error: 'Vehicle not found' });
+
+      const [assignments, vehicleTrips, vehicleFuel, vehicleMaintenance, vehicleInspections, vehicleExpenses] =
+        await Promise.all([
+          db
+            .select({ assignment: vehicleAssignments, driver: drivers })
+            .from(vehicleAssignments)
+            .innerJoin(drivers, eq(vehicleAssignments.driverId, drivers.id))
+            .where(and(eq(vehicleAssignments.vehicleId, vehicle.id), eq(vehicleAssignments.organizationId, orgId)))
+            .orderBy(desc(vehicleAssignments.startDate)),
+          db
+            .select()
+            .from(trips)
+            .where(and(eq(trips.vehicleId, vehicle.id), eq(trips.organizationId, orgId)))
+            .orderBy(desc(trips.createdAt))
+            .limit(20),
+          db
+            .select()
+            .from(fuelTransactions)
+            .where(and(eq(fuelTransactions.vehicleId, vehicle.id), eq(fuelTransactions.organizationId, orgId)))
+            .orderBy(desc(fuelTransactions.purchasedAt))
+            .limit(20),
+          db
+            .select()
+            .from(maintenanceRecords)
+            .where(and(eq(maintenanceRecords.vehicleId, vehicle.id), eq(maintenanceRecords.organizationId, orgId)))
+            .orderBy(desc(maintenanceRecords.createdAt))
+            .limit(20),
+          db
+            .select()
+            .from(inspections)
+            .where(and(eq(inspections.vehicleId, vehicle.id), eq(inspections.organizationId, orgId)))
+            .orderBy(desc(inspections.inspectedAt))
+            .limit(20),
+          db
+            .select()
+            .from(expenses)
+            .where(and(eq(expenses.vehicleId, vehicle.id), eq(expenses.organizationId, orgId)))
+            .orderBy(desc(expenses.createdAt))
+            .limit(20),
+        ]);
+
+      res.json({
+        vehicle,
+        assignments: assignments.map((a) => ({ ...a.assignment, driverName: a.driver.fullName, driverPhone: a.driver.phone })),
+        trips: vehicleTrips,
+        fuelTransactions: vehicleFuel,
+        maintenanceRecords: vehicleMaintenance,
+        inspections: vehicleInspections,
+        expenses: vehicleExpenses,
+      });
+    } catch (error) {
+      console.error('Get vehicle details failed:', error);
+      res.status(500).json({ error: 'Unable to load vehicle profile' });
+    }
+  }
+);
+
+operationsRouter.patch(
+  '/vehicles/:id',
+  requireAuth,
+  requireOrgContext,
+  requirePermission('vehicles:write'),
+  async (req: AuthRequest, res) => {
+    const parsed = vehicleSchema.partial().extend({ isArchived: z.boolean().optional(), isSafeToOperate: z.boolean().optional() }).safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: 'Invalid vehicle update', details: parsed.error.flatten() });
+    }
+
+    try {
+      const orgId = req.orgContext!.organizationId;
+      const [existing] = await db
+        .select()
+        .from(vehicles)
+        .where(and(eq(vehicles.id, req.params.id), eq(vehicles.organizationId, orgId)))
+        .limit(1);
+      if (!existing) return res.status(404).json({ error: 'Vehicle not found' });
+
+      const d = parsed.data;
+      const updatePayload: Record<string, unknown> = { updatedAt: new Date() };
+      if (d.registrationNumber !== undefined) updatePayload.registrationNumber = d.registrationNumber.trim().toUpperCase();
+      if (d.make !== undefined) updatePayload.make = d.make;
+      if (d.model !== undefined) updatePayload.model = d.model;
+      if (d.year !== undefined) updatePayload.year = d.year;
+      if (d.category !== undefined) updatePayload.category = d.category;
+      if (d.condition !== undefined) updatePayload.condition = d.condition;
+      if (d.status !== undefined) updatePayload.status = d.status;
+      if (d.currentOdometerKm !== undefined) {
+        if (d.currentOdometerKm < existing.currentOdometerKm) {
+          return res.status(400).json({
+            error: `Odometer reading cannot decrease below current ${existing.currentOdometerKm} km`,
+          });
+        }
+        updatePayload.currentOdometerKm = d.currentOdometerKm;
+      }
+      if (d.insuranceProvider !== undefined) updatePayload.insuranceProvider = d.insuranceProvider;
+      if (d.insurancePolicyNo !== undefined) updatePayload.insurancePolicyNo = d.insurancePolicyNo;
+      if (d.insuranceExpiry !== undefined) updatePayload.insuranceExpiry = d.insuranceExpiry;
+      if (d.ntsaInspectionExpiry !== undefined) updatePayload.ntsaInspectionExpiry = d.ntsaInspectionExpiry;
+      if (d.nextServiceOdometerKm !== undefined) updatePayload.nextServiceOdometerKm = d.nextServiceOdometerKm;
+      if (d.nextServiceDate !== undefined) updatePayload.nextServiceDate = d.nextServiceDate;
+      if (d.isArchived !== undefined) updatePayload.isArchived = d.isArchived;
+      if (d.isSafeToOperate !== undefined) updatePayload.isSafeToOperate = d.isSafeToOperate;
+
+      const [updated] = await db
+        .update(vehicles)
+        .set(updatePayload)
+        .where(and(eq(vehicles.id, existing.id), eq(vehicles.organizationId, orgId)))
+        .returning();
+
+      await recordAuditLog({
+        organizationId: orgId,
+        userId: req.authUser!.id,
+        actorEmail: req.authUser!.email,
+        action: d.isArchived ? 'VEHICLE_ARCHIVED' : 'VEHICLE_UPDATED',
+        entityType: 'VEHICLE',
+        entityId: updated.id,
+        previousValues: existing,
+        newValues: updated,
+        ipAddress: req.ip,
+      });
+
+      res.json({ vehicle: updated });
+    } catch (error) {
+      console.error('Update vehicle failed:', error);
+      res.status(500).json({ error: 'Unable to update vehicle' });
+    }
+  }
+);
+
+operationsRouter.post(
+  '/vehicles/:id/assign',
+  requireAuth,
+  requireOrgContext,
+  requirePermission('vehicles:write'),
+  async (req: AuthRequest, res) => {
+    const parsed = z.object({ driverId: z.string().uuid(), notes: z.string().optional() }).safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: 'Valid driverId is required' });
+
+    try {
+      const orgId = req.orgContext!.organizationId;
+      const [vehicle] = await db
+        .select()
+        .from(vehicles)
+        .where(and(eq(vehicles.id, req.params.id), eq(vehicles.organizationId, orgId)))
+        .limit(1);
+      if (!vehicle) return res.status(404).json({ error: 'Vehicle not found' });
+      if (!vehicle.isSafeToOperate || vehicle.status === 'Under Maintenance' || vehicle.status === 'Out of Service') {
+        return res.status(400).json({ error: 'Cannot assign a vehicle that is unsafe, out of service, or under maintenance.' });
+      }
+
+      const [driver] = await db
+        .select()
+        .from(drivers)
+        .where(and(eq(drivers.id, parsed.data.driverId), eq(drivers.organizationId, orgId)))
+        .limit(1);
+      if (!driver) return res.status(404).json({ error: 'Driver not found in this organization' });
+
+      const assignment = await db.transaction(async (tx) => {
+        await tx
+          .update(vehicleAssignments)
+          .set({ isActive: false, endDate: new Date() })
+          .where(and(eq(vehicleAssignments.vehicleId, vehicle.id), eq(vehicleAssignments.isActive, true)));
+
+        const [created] = await tx
+          .insert(vehicleAssignments)
+          .values({
+            organizationId: orgId,
+            vehicleId: vehicle.id,
+            driverId: driver.id,
+            assignedByUserId: req.authUser!.id,
+            isActive: true,
+            notes: parsed.data.notes || null,
+          })
+          .returning();
+
+        if (vehicle.status === 'Available') {
+          await tx
+            .update(vehicles)
+            .set({ status: 'Assigned', updatedAt: new Date() })
+            .where(eq(vehicles.id, vehicle.id));
+        }
+        if (driver.availabilityStatus === 'Available') {
+          await tx
+            .update(drivers)
+            .set({ availabilityStatus: 'Assigned', updatedAt: new Date() })
+            .where(eq(drivers.id, driver.id));
+        }
+
+        return created;
+      });
+
+      await recordAuditLog({
+        organizationId: orgId,
+        userId: req.authUser!.id,
+        actorEmail: req.authUser!.email,
+        action: 'VEHICLE_ASSIGNED_TO_DRIVER',
+        entityType: 'VEHICLE_ASSIGNMENT',
+        entityId: assignment.id,
+        newValues: { vehicleId: vehicle.id, driverId: driver.id },
+        ipAddress: req.ip,
+      });
+
+      res.status(201).json({ assignment });
+    } catch (error) {
+      console.error('Vehicle assignment failed:', error);
+      res.status(500).json({ error: 'Unable to assign driver to vehicle' });
+    }
+  }
+);
+
+// --- DRIVERS ---
+operationsRouter.get(
+  '/drivers',
+  requireAuth,
+  requireOrgContext,
+  requirePermission('drivers:read'),
+  async (req: AuthRequest, res) => {
+    try {
+      const orgId = req.orgContext!.organizationId;
+      const search = String(req.query.search || '').trim();
+      const status = String(req.query.status || '').trim();
+
+      const conditions = [eq(drivers.organizationId, orgId)];
+      if (status && status !== 'ALL') conditions.push(eq(drivers.availabilityStatus, status));
+      if (search) {
+        conditions.push(
+          or(
+            ilike(drivers.fullName, `%${search}%`),
+            ilike(drivers.licenceNumber, `%${search}%`),
+            ilike(drivers.phone, `%${search}%`)
+          )!
+        );
+      }
+
+      const list = await db
+        .select()
+        .from(drivers)
+        .where(and(...conditions))
+        .orderBy(asc(drivers.fullName));
+
+      res.json({ drivers: list });
+    } catch (error) {
+      console.error('List drivers failed:', error);
+      res.status(500).json({ error: 'Unable to load drivers' });
+    }
+  }
+);
+
+const driverSchema = z.object({
+  fullName: z.string().min(2).max(100),
+  email: z.string().email().optional().nullable(),
+  phone: z.string().min(6).max(30),
+  nationalId: z.string().max(30).optional().nullable(),
+  emergencyContactName: z.string().max(100).optional().nullable(),
+  emergencyContactPhone: z.string().max(30).optional().nullable(),
+  licenceNumber: z.string().min(4).max(40),
+  licenceClass: z.string().min(1).max(20).default('BCE'),
+  licenceExpiry: z.string().min(8),
+  availabilityStatus: z.enum(['Available', 'Assigned', 'On Trip', 'Off Duty', 'Suspended']).default('Available'),
+  departmentId: z.string().uuid().optional().nullable(),
+});
+
+operationsRouter.post(
+  '/drivers',
+  requireAuth,
+  requireOrgContext,
+  requirePermission('drivers:write'),
+  async (req: AuthRequest, res) => {
+    const parsed = driverSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: 'Invalid driver details', details: parsed.error.flatten() });
+    }
+
+    try {
+      const orgId = req.orgContext!.organizationId;
+      const licenceNorm = parsed.data.licenceNumber.trim().toUpperCase();
+      const existing = await db
+        .select({ id: drivers.id })
+        .from(drivers)
+        .where(and(eq(drivers.organizationId, orgId), eq(drivers.licenceNumber, licenceNorm)))
+        .limit(1);
+      if (existing.length > 0) {
+        return res.status(409).json({ error: `Driver with licence ${licenceNorm} already exists.` });
+      }
+
+      const [created] = await db
+        .insert(drivers)
+        .values({
+          organizationId: orgId,
+          departmentId: parsed.data.departmentId ?? null,
+          fullName: parsed.data.fullName.trim(),
+          email: parsed.data.email ?? null,
+          phone: parsed.data.phone.trim(),
+          nationalId: parsed.data.nationalId ?? null,
+          emergencyContactName: parsed.data.emergencyContactName ?? null,
+          emergencyContactPhone: parsed.data.emergencyContactPhone ?? null,
+          licenceNumber: licenceNorm,
+          licenceClass: parsed.data.licenceClass,
+          licenceExpiry: parsed.data.licenceExpiry,
+          availabilityStatus: parsed.data.availabilityStatus,
+        })
+        .returning();
+
+      await recordAuditLog({
+        organizationId: orgId,
+        userId: req.authUser!.id,
+        actorEmail: req.authUser!.email,
+        action: 'DRIVER_REGISTERED',
+        entityType: 'DRIVER',
+        entityId: created.id,
+        newValues: { fullName: created.fullName, licenceNumber: created.licenceNumber },
+        ipAddress: req.ip,
+      });
+
+      res.status(201).json({ driver: created });
+    } catch (error) {
+      console.error('Create driver failed:', error);
+      res.status(500).json({ error: 'Unable to register driver' });
+    }
+  }
+);
+
+operationsRouter.get(
+  '/drivers/:id',
+  requireAuth,
+  requireOrgContext,
+  requirePermission('drivers:read'),
+  async (req: AuthRequest, res) => {
+    try {
+      const orgId = req.orgContext!.organizationId;
+      const [driver] = await db
+        .select()
+        .from(drivers)
+        .where(and(eq(drivers.id, req.params.id), eq(drivers.organizationId, orgId)))
+        .limit(1);
+      if (!driver) return res.status(404).json({ error: 'Driver not found' });
+
+      const [assignments, driverTrips, driverFuel, driverInspections] = await Promise.all([
+        db
+          .select({ assignment: vehicleAssignments, vehicle: vehicles })
+          .from(vehicleAssignments)
+          .innerJoin(vehicles, eq(vehicleAssignments.vehicleId, vehicles.id))
+          .where(and(eq(vehicleAssignments.driverId, driver.id), eq(vehicleAssignments.organizationId, orgId)))
+          .orderBy(desc(vehicleAssignments.startDate)),
+        db
+          .select()
+          .from(trips)
+          .where(and(eq(trips.driverId, driver.id), eq(trips.organizationId, orgId)))
+          .orderBy(desc(trips.createdAt)),
+        db
+          .select()
+          .from(fuelTransactions)
+          .where(and(eq(fuelTransactions.driverId, driver.id), eq(fuelTransactions.organizationId, orgId)))
+          .orderBy(desc(fuelTransactions.purchasedAt))
+          .limit(15),
+        db
+          .select()
+          .from(inspections)
+          .where(and(eq(inspections.driverId, driver.id), eq(inspections.organizationId, orgId)))
+          .orderBy(desc(inspections.inspectedAt))
+          .limit(15),
+      ]);
+
+      const completedTrips = driverTrips.filter((t) => t.status === 'COMPLETED' || t.status === 'REVIEWED');
+      const totalDistanceKm = completedTrips.reduce((sum, t) => sum + (t.distanceTravelledKm || 0), 0);
+
+      res.json({
+        driver,
+        stats: {
+          totalTrips: driverTrips.length,
+          completedTrips: completedTrips.length,
+          totalDistanceKm,
+        },
+        assignments: assignments.map((a) => ({
+          ...a.assignment,
+          registrationNumber: a.vehicle.registrationNumber,
+          makeModel: `${a.vehicle.make} ${a.vehicle.model}`,
+        })),
+        trips: driverTrips,
+        fuelTransactions: driverFuel,
+        inspections: driverInspections,
+      });
+    } catch (error) {
+      console.error('Get driver details failed:', error);
+      res.status(500).json({ error: 'Unable to load driver profile' });
+    }
+  }
+);
+
+operationsRouter.patch(
+  '/drivers/:id',
+  requireAuth,
+  requireOrgContext,
+  requirePermission('drivers:write'),
+  async (req: AuthRequest, res) => {
+    const parsed = driverSchema.partial().safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: 'Invalid driver update' });
+
+    try {
+      const orgId = req.orgContext!.organizationId;
+      const [updated] = await db
+        .update(drivers)
+        .set({ ...parsed.data, updatedAt: new Date() })
+        .where(and(eq(drivers.id, req.params.id), eq(drivers.organizationId, orgId)))
+        .returning();
+      if (!updated) return res.status(404).json({ error: 'Driver not found' });
+      res.json({ driver: updated });
+    } catch (error) {
+      console.error('Update driver failed:', error);
+      res.status(500).json({ error: 'Unable to update driver' });
+    }
+  }
+);
+
+// --- TRIPS & DISPATCH ---
+operationsRouter.get(
+  '/trips',
+  requireAuth,
+  requireOrgContext,
+  requirePermission('trips:read'),
+  async (req: AuthRequest, res) => {
+    try {
+      const orgId = req.orgContext!.organizationId;
+      const status = String(req.query.status || '').trim();
+      const search = String(req.query.search || '').trim();
+
+      const conditions = [eq(trips.organizationId, orgId)];
+      if (status && status !== 'ALL') conditions.push(eq(trips.status, status));
+      if (search) {
+        conditions.push(
+          or(
+            ilike(trips.tripCode, `%${search}%`),
+            ilike(trips.departureLocation, `%${search}%`),
+            ilike(trips.destination, `%${search}%`),
+            ilike(trips.purpose, `%${search}%`)
+          )!
+        );
+      }
+
+      const rows = await db
+        .select({
+          trip: trips,
+          vehicleReg: vehicles.registrationNumber,
+          vehicleName: sql<string>`concat(${vehicles.make}, ' ', ${vehicles.model})`,
+          driverName: drivers.fullName,
+        })
+        .from(trips)
+        .leftJoin(vehicles, eq(trips.vehicleId, vehicles.id))
+        .leftJoin(drivers, eq(trips.driverId, drivers.id))
+        .where(and(...conditions))
+        .orderBy(desc(trips.createdAt));
+
+      res.json({
+        trips: rows.map((r) => ({
+          ...r.trip,
+          vehicleReg: r.vehicleReg,
+          vehicleName: r.vehicleName,
+          driverName: r.driverName,
+        })),
+      });
+    } catch (error) {
+      console.error('List trips failed:', error);
+      res.status(500).json({ error: 'Unable to load trips' });
+    }
+  }
+);
+
+operationsRouter.get(
+  '/trips/:id',
+  requireAuth,
+  requireOrgContext,
+  requirePermission('trips:read'),
+  async (req: AuthRequest, res) => {
+    try {
+      const orgId = req.orgContext!.organizationId;
+      const [row] = await db
+        .select({
+          trip: trips,
+          vehicle: vehicles,
+          driver: drivers,
+        })
+        .from(trips)
+        .leftJoin(vehicles, eq(trips.vehicleId, vehicles.id))
+        .leftJoin(drivers, eq(trips.driverId, drivers.id))
+        .where(and(eq(trips.id, req.params.id), eq(trips.organizationId, orgId)))
+        .limit(1);
+
+      if (!row) return res.status(404).json({ error: 'Trip not found' });
+
+      const [locations, tripExpenses, tripFuel, tripInspections] = await Promise.all([
+        db
+          .select()
+          .from(tripLocations)
+          .where(and(eq(tripLocations.tripId, row.trip.id), eq(tripLocations.organizationId, orgId)))
+          .orderBy(asc(tripLocations.recordedAt)),
+        db
+          .select()
+          .from(expenses)
+          .where(and(eq(expenses.tripId, row.trip.id), eq(expenses.organizationId, orgId))),
+        db
+          .select()
+          .from(fuelTransactions)
+          .where(and(eq(fuelTransactions.tripId, row.trip.id), eq(fuelTransactions.organizationId, orgId))),
+        db
+          .select()
+          .from(inspections)
+          .where(and(eq(inspections.tripId, row.trip.id), eq(inspections.organizationId, orgId))),
+      ]);
+
+      res.json({
+        trip: row.trip,
+        vehicle: row.vehicle,
+        driver: row.driver,
+        locations,
+        expenses: tripExpenses,
+        fuelTransactions: tripFuel,
+        inspections: tripInspections,
+      });
+    } catch (error) {
+      console.error('Get trip failed:', error);
+      res.status(500).json({ error: 'Unable to load trip details' });
+    }
+  }
+);
+
+const createTripSchema = z.object({
+  departureLocation: z.string().min(2).max(150),
+  destination: z.string().min(2).max(150),
+  plannedDeparture: z.string().min(8),
+  plannedArrival: z.string().min(8),
+  purpose: z.string().min(3).max(240),
+  cargoOrPassengers: z.string().max(160).optional(),
+  departmentId: z.string().uuid().optional().nullable(),
+  vehicleId: z.string().uuid().optional().nullable(),
+  driverId: z.string().uuid().optional().nullable(),
+  departureLat: z.coerce.number().optional(),
+  departureLng: z.coerce.number().optional(),
+  destinationLat: z.coerce.number().optional(),
+  destinationLng: z.coerce.number().optional(),
+});
+
+operationsRouter.post(
+  '/trips',
+  requireAuth,
+  requireOrgContext,
+  requirePermission('trips:request'),
+  async (req: AuthRequest, res) => {
+    const parsed = createTripSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: 'Invalid trip request', details: parsed.error.flatten() });
+    }
+
+    try {
+      const orgId = req.orgContext!.organizationId;
+      const d = parsed.data;
+      const plannedDep = new Date(d.plannedDeparture);
+      const plannedArr = new Date(d.plannedArrival);
+      if (plannedArr <= plannedDep) {
+        return res.status(400).json({ error: 'Planned arrival must be after planned departure' });
+      }
+
+      const tripCode = `TRP-${new Date().getFullYear()}-${Math.floor(100 + Math.random() * 899)}`;
+      const [created] = await db
+        .insert(trips)
+        .values({
+          organizationId: orgId,
+          tripCode,
+          departmentId: d.departmentId ?? null,
+          requestedByUserId: req.authUser!.id,
+          vehicleId: d.vehicleId ?? null,
+          driverId: d.driverId ?? null,
+          departureLocation: d.departureLocation,
+          destination: d.destination,
+          departureLat: d.departureLat !== undefined ? d.departureLat.toFixed(6) : '-1.321900',
+          departureLng: d.departureLng !== undefined ? d.departureLng.toFixed(6) : '36.890200',
+          destinationLat: d.destinationLat !== undefined ? d.destinationLat.toFixed(6) : '-4.043500',
+          destinationLng: d.destinationLng !== undefined ? d.destinationLng.toFixed(6) : '39.668200',
+          plannedDeparture: plannedDep,
+          plannedArrival: plannedArr,
+          purpose: d.purpose,
+          cargoOrPassengers: d.cargoOrPassengers || null,
+          status: 'REQUESTED',
+        })
+        .returning();
+
+      await recordAuditLog({
+        organizationId: orgId,
+        userId: req.authUser!.id,
+        actorEmail: req.authUser!.email,
+        action: 'TRIP_REQUESTED',
+        entityType: 'TRIP',
+        entityId: created.id,
+        newValues: { tripCode: created.tripCode, destination: created.destination },
+        ipAddress: req.ip,
+      });
+
+      res.status(201).json({ trip: created });
+    } catch (error) {
+      console.error('Create trip failed:', error);
+      res.status(500).json({ error: 'Unable to submit trip request' });
+    }
+  }
+);
+
+const transitionSchema = z.object({
+  targetStatus: z.enum(['APPROVED', 'ASSIGNED', 'IN_PROGRESS', 'COMPLETED', 'REVIEWED', 'REJECTED', 'CANCELLED']),
+  vehicleId: z.string().uuid().optional(),
+  driverId: z.string().uuid().optional(),
+  startOdometerKm: z.coerce.number().int().min(0).optional(),
+  endOdometerKm: z.coerce.number().int().min(0).optional(),
+  rejectionReason: z.string().optional(),
+  completionNotes: z.string().optional(),
+});
+
+operationsRouter.post(
+  '/trips/:id/transition',
+  requireAuth,
+  requireOrgContext,
+  async (req: AuthRequest, res) => {
+    const parsed = transitionSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: 'Invalid trip transition payload', details: parsed.error.flatten() });
+    }
+
+    try {
+      const orgId = req.orgContext!.organizationId;
+      const d = parsed.data;
+      const target = d.targetStatus as TripStatus;
+
+      const [existing] = await db
+        .select()
+        .from(trips)
+        .where(and(eq(trips.id, req.params.id), eq(trips.organizationId, orgId)))
+        .limit(1);
+
+      if (!existing) return res.status(404).json({ error: 'Trip not found' });
+
+      if (!canTransitionTrip(existing.status, target)) {
+        return res.status(400).json({
+          error: `Invalid state transition from ${existing.status} to ${target}`,
+        });
+      }
+
+      const result = await db.transaction(async (tx) => {
+        const updateData: Record<string, unknown> = { status: target, updatedAt: new Date() };
+        const chosenVehicleId = d.vehicleId || existing.vehicleId;
+        const chosenDriverId = d.driverId || existing.driverId;
+
+        if (target === 'APPROVED') {
+          updateData.approvedByUserId = req.authUser!.id;
+        }
+
+        if (target === 'REJECTED' || target === 'CANCELLED') {
+          if (!d.rejectionReason || d.rejectionReason.trim().length < 3) {
+            throw new Error('VALIDATION:Please provide a reason for rejection or cancellation.');
+          }
+          updateData.rejectionReason = d.rejectionReason.trim();
+        }
+
+        if (target === 'ASSIGNED') {
+          if (!chosenVehicleId || !chosenDriverId) {
+            throw new Error('VALIDATION:Both vehicle and driver are required to assign a trip.');
+          }
+
+          const [veh] = await tx
+            .select()
+            .from(vehicles)
+            .where(and(eq(vehicles.id, chosenVehicleId), eq(vehicles.organizationId, orgId)))
+            .limit(1);
+          const [drv] = await tx
+            .select()
+            .from(drivers)
+            .where(and(eq(drivers.id, chosenDriverId), eq(drivers.organizationId, orgId)))
+            .limit(1);
+
+          if (!veh || !drv) throw new Error('VALIDATION:Selected vehicle or driver does not belong to this organization.');
+          if (!veh.isSafeToOperate || veh.status === 'Under Maintenance' || veh.status === 'Out of Service') {
+            throw new Error(`VALIDATION:Vehicle ${veh.registrationNumber} is flagged unsafe or under maintenance and cannot be dispatched.`);
+          }
+
+          const conflictingVehicleTrips = await tx
+            .select({ id: trips.id, tripCode: trips.tripCode })
+            .from(trips)
+            .where(
+              and(
+                eq(trips.organizationId, orgId),
+                eq(trips.vehicleId, veh.id),
+                inArray(trips.status, ['ASSIGNED', 'IN_PROGRESS'])
+              )
+            );
+          if (conflictingVehicleTrips.some((t) => t.id !== existing.id)) {
+            throw new Error(`VALIDATION:Vehicle ${veh.registrationNumber} is already allocated to an active trip.`);
+          }
+
+          const conflictingDriverTrips = await tx
+            .select({ id: trips.id })
+            .from(trips)
+            .where(
+              and(
+                eq(trips.organizationId, orgId),
+                eq(trips.driverId, drv.id),
+                inArray(trips.status, ['ASSIGNED', 'IN_PROGRESS'])
+              )
+            );
+          if (conflictingDriverTrips.some((t) => t.id !== existing.id)) {
+            throw new Error(`VALIDATION:Driver ${drv.fullName} is already assigned to an active trip.`);
+          }
+
+          updateData.vehicleId = veh.id;
+          updateData.driverId = drv.id;
+          await tx.update(vehicles).set({ status: 'Assigned', updatedAt: new Date() }).where(eq(vehicles.id, veh.id));
+          await tx.update(drivers).set({ availabilityStatus: 'Assigned', updatedAt: new Date() }).where(eq(drivers.id, drv.id));
+        }
+
+        if (target === 'IN_PROGRESS') {
+          if (!chosenVehicleId || !chosenDriverId) {
+            throw new Error('VALIDATION:Trip must have an assigned vehicle and driver before starting.');
+          }
+          const [veh] = await tx.select().from(vehicles).where(eq(vehicles.id, chosenVehicleId)).limit(1);
+          const startOdo = d.startOdometerKm ?? veh?.currentOdometerKm ?? 0;
+          updateData.actualDeparture = new Date();
+          updateData.startOdometerKm = startOdo;
+
+          await tx.update(vehicles).set({ status: 'On Trip', updatedAt: new Date() }).where(eq(vehicles.id, chosenVehicleId));
+          await tx.update(drivers).set({ availabilityStatus: 'On Trip', updatedAt: new Date() }).where(eq(drivers.id, chosenDriverId));
+        }
+
+        if (target === 'COMPLETED') {
+          const startOdo = existing.startOdometerKm ?? 0;
+          const endOdo = d.endOdometerKm;
+          if (endOdo === undefined || endOdo < startOdo) {
+            throw new Error(`VALIDATION:Ending odometer must be greater than or equal to start odometer (${startOdo} km).`);
+          }
+          const distance = endOdo - startOdo;
+          updateData.actualArrival = new Date();
+          updateData.endOdometerKm = endOdo;
+          updateData.distanceTravelledKm = distance;
+          updateData.completionNotes = d.completionNotes || null;
+
+          if (chosenVehicleId) {
+            await tx
+              .update(vehicles)
+              .set({ status: 'Available', currentOdometerKm: endOdo, updatedAt: new Date() })
+              .where(eq(vehicles.id, chosenVehicleId));
+          }
+          if (chosenDriverId) {
+            await tx
+              .update(drivers)
+              .set({ availabilityStatus: 'Available', updatedAt: new Date() })
+              .where(eq(drivers.id, chosenDriverId));
+          }
+        }
+
+        if (target === 'CANCELLED') {
+          if (chosenVehicleId) {
+            await tx.update(vehicles).set({ status: 'Available', updatedAt: new Date() }).where(eq(vehicles.id, chosenVehicleId));
+          }
+          if (chosenDriverId) {
+            await tx.update(drivers).set({ availabilityStatus: 'Available', updatedAt: new Date() }).where(eq(drivers.id, chosenDriverId));
+          }
+        }
+
+        const [updated] = await tx
+          .update(trips)
+          .set(updateData)
+          .where(and(eq(trips.id, existing.id), eq(trips.organizationId, orgId)))
+          .returning();
+
+        return updated;
+      });
+
+      await recordAuditLog({
+        organizationId: orgId,
+        userId: req.authUser!.id,
+        actorEmail: req.authUser!.email,
+        action: `TRIP_${target}`,
+        entityType: 'TRIP',
+        entityId: result.id,
+        previousValues: { status: existing.status },
+        newValues: { status: result.status, distanceTravelledKm: result.distanceTravelledKm },
+        ipAddress: req.ip,
+      });
+
+      if (target === 'APPROVED' || target === 'COMPLETED') {
+        await createNotificationIfNew({
+          organizationId: orgId,
+          category: 'TRIP',
+          severity: 'INFO',
+          title: `Trip ${result.tripCode} ${target === 'APPROVED' ? 'Approved' : 'Completed'}`,
+          message: `${result.departureLocation} → ${result.destination}${result.distanceTravelledKm ? ` (${result.distanceTravelledKm} km)` : ''}.`,
+          dedupKey: `trip_${result.id}_${target}`,
+          entityType: 'TRIP',
+          entityId: result.id,
+        });
+      }
+
+      broadcastToOrganization(orgId, { type: 'trip:updated', payload: result });
+      res.json({ trip: result });
+    } catch (error: any) {
+      if (typeof error?.message === 'string' && error.message.startsWith('VALIDATION:')) {
+        return res.status(400).json({ error: error.message.replace('VALIDATION:', '') });
+      }
+      console.error('Trip transition failed:', error);
+      res.status(500).json({ error: 'Unable to transition trip state' });
+    }
+  }
+);

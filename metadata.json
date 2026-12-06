@@ -1,0 +1,8 @@
+{
+  "name": "FleetCore",
+  "description": "Enterprise multi-tenant Fleet Management and Intelligence SaaS platform for Kenyan and international logistics, dispatch, fuel, maintenance, compliance, and live tracking.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

@@ -1,0 +1,576 @@
+import React, { useState } from 'react';
+import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useForm } from 'react-hook-form';
+import { zodResolver } from '@hookform/resolvers/zod';
+import { z } from 'zod';
+import { toast } from 'sonner';
+import { Archive, ArrowLeft, Download, Plus, Search, Truck, UserCheck } from 'lucide-react';
+import { useAuth } from '../context/AuthContext.tsx';
+import { formatMoney } from '../shared/rbac.ts';
+import {
+  Button,
+  EmptyState,
+  FieldLabel,
+  GlassCard,
+  Input,
+  Modal,
+  SelectInput,
+  StatusText,
+} from '../components/ui/primitives.tsx';
+
+const registerVehicleSchema = z.object({
+  registrationNumber: z.string().min(3, 'Enter registration plate e.g. KDK 418M'),
+  make: z.string().min(1, 'Make is required'),
+  model: z.string().min(1, 'Model is required'),
+  year: z.number().int().min(1980).max(2030),
+  category: z.string().min(2),
+  chassisNumber: z.string().min(3, 'Chassis number is required'),
+  engineNumber: z.string().min(3, 'Engine number is required'),
+  fuelType: z.enum(['Diesel', 'Petrol', 'Hybrid', 'Electric']),
+  transmission: z.enum(['Manual', 'Automatic']),
+  currentOdometerKm: z.number().int().min(0),
+  purchasePrice: z.number().min(0),
+  insuranceProvider: z.string().optional(),
+  insuranceExpiry: z.string().optional(),
+  ntsaInspectionExpiry: z.string().optional(),
+});
+
+type RegisterVehicleValues = z.infer<typeof registerVehicleSchema>;
+
+export function VehiclesListPage() {
+  const { activeOrg, apiFetch, can } = useAuth();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const qc = useQueryClient();
+  const [search, setSearch] = useState('');
+  const [statusFilter, setStatusFilter] = useState('ALL');
+  const [sortBy, setSortBy] = useState('createdAt');
+  const [page, setPage] = useState(1);
+  const [createOpen, setCreateOpen] = useState(searchParams.get('new') === '1');
+
+  const { data, isLoading } = useQuery({
+    queryKey: ['vehicles', activeOrg?.id, search, statusFilter, sortBy, page],
+    queryFn: () =>
+      apiFetch<{ vehicles: any[]; pagination: { page: number; totalPages: number; total: number } }>(
+        `/vehicles?search=${encodeURIComponent(search)}&status=${encodeURIComponent(statusFilter)}&sortBy=${sortBy}&page=${page}&limit=12`
+      ),
+    enabled: Boolean(activeOrg?.id),
+  });
+
+  const form = useForm<RegisterVehicleValues>({
+    resolver: zodResolver(registerVehicleSchema),
+    defaultValues: {
+      registrationNumber: '',
+      make: '',
+      model: '',
+      year: 2023,
+      category: 'Cargo Truck',
+      chassisNumber: '',
+      engineNumber: '',
+      fuelType: 'Diesel',
+      transmission: 'Manual',
+      currentOdometerKm: 0,
+      purchasePrice: 4500000,
+    },
+  });
+
+  const createMutation = useMutation({
+    mutationFn: (values: RegisterVehicleValues) =>
+      apiFetch('/vehicles', { method: 'POST', body: JSON.stringify(values) }),
+    onSuccess: () => {
+      toast.success('Vehicle registered to fleet');
+      qc.invalidateQueries({ queryKey: ['vehicles'] });
+      setCreateOpen(false);
+      setSearchParams({});
+      form.reset();
+    },
+    onError: (err: Error) => toast.error(err.message),
+  });
+
+  const handleExportCsv = async () => {
+    try {
+      const csvText = await apiFetch<string>('/reports/export?type=vehicles&format=csv');
+      const blob = new Blob([csvText], { type: 'text/csv;charset=utf-8;' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'fleetcore-vehicles.csv';
+      a.click();
+      URL.revokeObjectURL(url);
+      toast.success('Vehicle CSV exported');
+    } catch (err: any) {
+      toast.error(err.message);
+    }
+  };
+
+  const vehicles = data?.vehicles || [];
+
+  return (
+    <div className="space-y-5">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div>
+          <h1 className="text-2xl font-bold text-white font-display">Vehicle Registry</h1>
+          <p className="text-xs text-slate-300 mt-0.5">
+            {data?.pagination?.total ?? 0} active fleet units · Kenyan NTSA &amp; insurance tracking
+          </p>
+        </div>
+        <div className="flex items-center gap-2.5">
+          {can('reports:export') && (
+            <Button variant="outline" size="sm" onClick={handleExportCsv}>
+              <Download className="w-3.5 h-3.5" />
+              <span>Export CSV</span>
+            </Button>
+          )}
+          {can('vehicles:write') && (
+            <Button variant="emerald" size="sm" onClick={() => setCreateOpen(true)}>
+              <Plus className="w-3.5 h-3.5" />
+              <span>Register Vehicle</span>
+            </Button>
+          )}
+        </div>
+      </div>
+
+      {/* Filters */}
+      <GlassCard className="p-4">
+        <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
+          <div className="md:col-span-2 relative">
+            <Search className="w-4 h-4 text-slate-400 absolute left-3 top-3" />
+            <Input
+              className="pl-9"
+              placeholder="Search plate (e.g. KDK 418M), make, model, chassis..."
+              value={search}
+              onChange={(e) => {
+                setSearch(e.target.value);
+                setPage(1);
+              }}
+            />
+          </div>
+          <SelectInput
+            value={statusFilter}
+            onChange={(e) => {
+              setStatusFilter(e.target.value);
+              setPage(1);
+            }}
+          >
+            <option value="ALL">All Statuses</option>
+            <option value="Available">Available</option>
+            <option value="Assigned">Assigned</option>
+            <option value="On Trip">On Trip</option>
+            <option value="Under Maintenance">Under Maintenance</option>
+            <option value="Out of Service">Out of Service</option>
+            <option value="Inactive">Inactive</option>
+          </SelectInput>
+          <SelectInput value={sortBy} onChange={(e) => setSortBy(e.target.value)}>
+            <option value="createdAt">Newest Registered</option>
+            <option value="registrationNumber">Plate Number (A–Z)</option>
+            <option value="currentOdometerKm">Odometer Reading</option>
+            <option value="year">Manufacture Year</option>
+          </SelectInput>
+        </div>
+      </GlassCard>
+
+      {isLoading ? (
+        <div className="h-64 rounded-xl bg-white/[0.06] animate-pulse border border-white/10" />
+      ) : vehicles.length === 0 ? (
+        <EmptyState
+          icon={Truck}
+          title="No matching vehicles"
+          description="Adjust your search filters or register a new vehicle into this organization."
+          action={
+            can('vehicles:write') ? (
+              <Button variant="emerald" onClick={() => setCreateOpen(true)}>
+                Register Vehicle
+              </Button>
+            ) : undefined
+          }
+        />
+      ) : (
+        <GlassCard className="p-0 overflow-hidden">
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead>
+                <tr className="border-b border-white/10 bg-white/[0.04] text-slate-300">
+                  <th className="py-3 px-4 font-semibold">Plate &amp; Unit</th>
+                  <th className="py-3 px-4 font-semibold">Category &amp; Fuel</th>
+                  <th className="py-3 px-4 font-semibold text-right">Odometer</th>
+                  <th className="py-3 px-4 font-semibold">NTSA / Insurance</th>
+                  <th className="py-3 px-4 font-semibold">Status</th>
+                  <th className="py-3 px-4 font-semibold text-right">Action</th>
+                </tr>
+              </thead>
+              <tbody>
+                {vehicles.map((v) => (
+                  <tr key={v.id} className="border-b border-white/10 hover:bg-white/[0.04]">
+                    <td className="py-3 px-4">
+                      <Link to={`/app/vehicles/${v.id}`} className="font-mono-tabular font-bold text-emerald-400 hover:text-emerald-300 hover:underline">
+                        {v.registrationNumber}
+                      </Link>
+                      <div className="text-slate-300 mt-0.5">
+                        {v.year} {v.make} {v.model}
+                      </div>
+                    </td>
+                    <td className="py-3 px-4 text-slate-200">
+                      {v.category} · {v.fuelType} · {v.transmission}
+                    </td>
+                    <td className="py-3 px-4 text-right font-mono-tabular font-semibold text-white">
+                      {v.currentOdometerKm.toLocaleString()} km
+                    </td>
+                    <td className="py-3 px-4 text-slate-300 font-mono-tabular">
+                      <div>NTSA: {v.ntsaInspectionExpiry || 'Unset'}</div>
+                      <div>Ins: {v.insuranceExpiry || 'Unset'}</div>
+                    </td>
+                    <td className="py-3 px-4">
+                      <StatusText status={v.status} />
+                      {!v.isSafeToOperate && (
+                        <div className="text-[11px] text-rose-400 font-semibold mt-0.5">Safety Lock</div>
+                      )}
+                    </td>
+                    <td className="py-3 px-4 text-right">
+                      <Link to={`/app/vehicles/${v.id}`} className="text-emerald-400 font-semibold hover:text-emerald-300 hover:underline">
+                        Inspect Profile
+                      </Link>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          {data && data.pagination.totalPages > 1 && (
+            <div className="px-4 py-3 border-t border-white/10 flex items-center justify-between text-xs text-slate-300">
+              <span>
+                Page {data.pagination.page} of {data.pagination.totalPages}
+              </span>
+              <div className="flex gap-2">
+                <Button variant="outline" size="sm" disabled={page <= 1} onClick={() => setPage((p) => p - 1)}>
+                  Previous
+                </Button>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  disabled={page >= data.pagination.totalPages}
+                  onClick={() => setPage((p) => p + 1)}
+                >
+                  Next
+                </Button>
+              </div>
+            </div>
+          )}
+        </GlassCard>
+      )}
+
+      {/* Register Vehicle Modal */}
+      <Modal
+        open={createOpen}
+        onOpenChange={setCreateOpen}
+        title="Register Fleet Vehicle"
+        description="Add a commercial asset with Kenyan registration plate, chassis, and compliance dates."
+        maxWidthClass="max-w-2xl"
+      >
+        <form onSubmit={form.handleSubmit((vals) => createMutation.mutate(vals))} className="space-y-4">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <div>
+              <FieldLabel>Registration Plate</FieldLabel>
+              <Input {...form.register('registrationNumber')} placeholder="KDP 210A" />
+              {form.formState.errors.registrationNumber && (
+                <p className="text-xs text-rose-400 mt-1">{form.formState.errors.registrationNumber.message}</p>
+              )}
+            </div>
+            <div>
+              <FieldLabel>Make</FieldLabel>
+              <Input {...form.register('make')} placeholder="Isuzu" />
+            </div>
+            <div>
+              <FieldLabel>Model</FieldLabel>
+              <Input {...form.register('model')} placeholder="FRR 90" />
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
+            <div>
+              <FieldLabel>Year</FieldLabel>
+              <Input type="number" {...form.register('year', { valueAsNumber: true })} />
+            </div>
+            <div>
+              <FieldLabel>Category</FieldLabel>
+              <SelectInput {...form.register('category')}>
+                <option>Cargo Truck</option>
+                <option>Delivery Van</option>
+                <option>Utility Pickup</option>
+                <option>Heavy Freight</option>
+                <option>Passenger Shuttle</option>
+                <option>Executive SUV</option>
+              </SelectInput>
+            </div>
+            <div>
+              <FieldLabel>Fuel Type</FieldLabel>
+              <SelectInput {...form.register('fuelType')}>
+                <option value="Diesel">Diesel</option>
+                <option value="Petrol">Petrol</option>
+                <option value="Hybrid">Hybrid</option>
+                <option value="Electric">Electric</option>
+              </SelectInput>
+            </div>
+            <div>
+              <FieldLabel>Transmission</FieldLabel>
+              <SelectInput {...form.register('transmission')}>
+                <option value="Manual">Manual</option>
+                <option value="Automatic">Automatic</option>
+              </SelectInput>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <FieldLabel>Chassis / VIN Number</FieldLabel>
+              <Input {...form.register('chassisNumber')} placeholder="JAANPR75HN..." />
+            </div>
+            <div>
+              <FieldLabel>Engine Number</FieldLabel>
+              <Input {...form.register('engineNumber')} placeholder="4HK1-902112" />
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <FieldLabel>Current Odometer (km)</FieldLabel>
+              <Input type="number" {...form.register('currentOdometerKm', { valueAsNumber: true })} />
+            </div>
+            <div>
+              <FieldLabel>Purchase Price ({activeOrg?.currency || 'KES'})</FieldLabel>
+              <Input type="number" {...form.register('purchasePrice', { valueAsNumber: true })} />
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <div>
+              <FieldLabel>Insurance Provider</FieldLabel>
+              <Input {...form.register('insuranceProvider')} placeholder="Jubilee Allianz" />
+            </div>
+            <div>
+              <FieldLabel>Insurance Expiry</FieldLabel>
+              <Input type="date" {...form.register('insuranceExpiry')} />
+            </div>
+            <div>
+              <FieldLabel>NTSA Inspection Expiry</FieldLabel>
+              <Input type="date" {...form.register('ntsaInspectionExpiry')} />
+            </div>
+          </div>
+
+          <div className="pt-2 flex justify-end gap-2">
+            <Button variant="ghost" onClick={() => setCreateOpen(false)}>
+              Cancel
+            </Button>
+            <Button type="submit" variant="emerald" disabled={createMutation.isPending}>
+              {createMutation.isPending ? 'Saving...' : 'Save Vehicle'}
+            </Button>
+          </div>
+        </form>
+      </Modal>
+    </div>
+  );
+}
+
+export function VehicleDetailsPage() {
+  const { id } = useParams();
+  const navigate = useNavigate();
+  const qc = useQueryClient();
+  const { activeOrg, apiFetch, can } = useAuth();
+  const [assignOpen, setAssignOpen] = useState(false);
+  const [selectedDriverId, setSelectedDriverId] = useState('');
+
+  const { data, isLoading } = useQuery({
+    queryKey: ['vehicle-detail', activeOrg?.id, id],
+    queryFn: () => apiFetch<any>(`/vehicles/${id}`),
+    enabled: Boolean(activeOrg?.id && id),
+  });
+
+  const { data: driversData } = useQuery({
+    queryKey: ['drivers-select', activeOrg?.id],
+    queryFn: () => apiFetch<{ drivers: any[] }>('/drivers'),
+    enabled: Boolean(activeOrg?.id) && can('drivers:read'),
+  });
+
+  const assignMutation = useMutation({
+    mutationFn: () =>
+      apiFetch(`/vehicles/${id}/assign`, {
+        method: 'POST',
+        body: JSON.stringify({ driverId: selectedDriverId }),
+      }),
+    onSuccess: () => {
+      toast.success('Driver assigned to vehicle');
+      qc.invalidateQueries({ queryKey: ['vehicle-detail'] });
+      setAssignOpen(false);
+    },
+    onError: (err: Error) => toast.error(err.message),
+  });
+
+  const archiveMutation = useMutation({
+    mutationFn: () =>
+      apiFetch(`/vehicles/${id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ isArchived: true, status: 'Inactive' }),
+      }),
+    onSuccess: () => {
+      toast.success('Vehicle archived');
+      navigate('/app/vehicles');
+    },
+    onError: (err: Error) => toast.error(err.message),
+  });
+
+  if (isLoading || !data) {
+    return <div className="h-64 rounded-xl bg-white/[0.06] animate-pulse border border-white/10" />;
+  }
+
+  const v = data.vehicle;
+  const currency = activeOrg?.currency || 'KES';
+
+  return (
+    <div className="space-y-5">
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <div className="flex items-center gap-3">
+          <Button variant="outline" size="sm" onClick={() => navigate('/app/vehicles')}>
+            <ArrowLeft className="w-3.5 h-3.5" />
+            <span>Back</span>
+          </Button>
+          <div>
+            <h1 className="text-2xl font-bold font-mono-tabular text-white font-display">{v.registrationNumber}</h1>
+            <p className="text-xs text-slate-300">
+              {v.year} {v.make} {v.model} · {v.category} · <StatusText status={v.status} />
+            </p>
+          </div>
+        </div>
+
+        {can('vehicles:write') && (
+          <div className="flex items-center gap-2.5">
+            <Button variant="emerald" size="sm" onClick={() => setAssignOpen(true)}>
+              <UserCheck className="w-3.5 h-3.5" />
+              <span>Assign Driver</span>
+            </Button>
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => {
+                if (confirm(`Archive ${v.registrationNumber}? Historical records will be preserved.`)) {
+                  archiveMutation.mutate();
+                }
+              }}
+            >
+              <Archive className="w-3.5 h-3.5" />
+              <span>Archive</span>
+            </Button>
+          </div>
+        )}
+      </div>
+
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+        <GlassCard className="lg:col-span-4 space-y-4">
+          <div className="aspect-[4/3] rounded-xl overflow-hidden border border-white/12 bg-slate-950">
+            <img
+              src={v.photoUrl || '/src/assets/images/fleet_vehicle_truck_1796553183071.jpg'}
+              alt={v.registrationNumber}
+              referrerPolicy="no-referrer"
+              className="w-full h-full object-cover"
+            />
+          </div>
+          <div className="space-y-2 text-xs">
+            <SpecRow label="Odometer" value={`${v.currentOdometerKm.toLocaleString()} km`} mono />
+            <SpecRow label="Chassis / VIN" value={v.chassisNumber} mono />
+            <SpecRow label="Engine No" value={v.engineNumber} mono />
+            <SpecRow label="Fuel / Trans" value={`${v.fuelType} · ${v.transmission}`} />
+            <SpecRow label="Est. Value" value={formatMoney(v.currentEstimatedValue, currency)} mono />
+            <SpecRow label="Insurance Expiry" value={v.insuranceExpiry || 'Not set'} mono />
+            <SpecRow label="NTSA Expiry" value={v.ntsaInspectionExpiry || 'Not set'} mono />
+            <SpecRow label="Next Service" value={`${v.nextServiceOdometerKm.toLocaleString()} km`} mono />
+          </div>
+        </GlassCard>
+
+        <div className="lg:col-span-8 space-y-5">
+          <GlassCard>
+            <h2 className="text-base font-bold text-white mb-3">Driver Assignment History</h2>
+            {!(data.assignments?.length) ? (
+              <p className="text-xs text-slate-400">No drivers assigned yet.</p>
+            ) : (
+              <div className="space-y-2 text-xs">
+                {(data.assignments || []).map((a: any) => (
+                  <div key={a.id} className="flex items-center justify-between py-2 border-b border-white/10">
+                    <div>
+                      <span className="font-semibold text-white">{a.driverName}</span>
+                      <span className="text-slate-400"> · {a.driverPhone}</span>
+                    </div>
+                    <StatusText status={a.isActive ? 'ACTIVE' : 'ENDED'} />
+                  </div>
+                ))}
+              </div>
+            )}
+          </GlassCard>
+
+          <GlassCard>
+            <h2 className="text-base font-bold text-white mb-3">Recent Trips &amp; Fuel</h2>
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
+              <div>
+                <div className="font-semibold text-slate-300 mb-2">Trips ({data.trips?.length ?? 0})</div>
+                {(data.trips || []).slice(0, 5).map((t: any) => (
+                  <div key={t.id} className="py-1.5 border-b border-white/10 flex justify-between">
+                    <span className="text-slate-300">
+                      <Link to={`/app/trips/${t.id}`} className="font-mono-tabular font-semibold text-emerald-400 hover:text-emerald-300 hover:underline">
+                        {t.tripCode}
+                      </Link>{' '}
+                      · {t.destination}
+                    </span>
+                    <StatusText status={t.status} />
+                  </div>
+                ))}
+              </div>
+              <div>
+                <div className="font-semibold text-slate-300 mb-2">Fuel Logs ({data.fuelTransactions?.length ?? 0})</div>
+                {(data.fuelTransactions || []).slice(0, 5).map((f: any) => (
+                  <div key={f.id} className="py-1.5 border-b border-white/10 flex justify-between font-mono-tabular text-slate-200">
+                    <span>{f.station} · {f.litres}L</span>
+                    <span className="text-white font-semibold">{formatMoney(f.totalAmount, currency)}</span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </GlassCard>
+        </div>
+      </div>
+
+      <Modal open={assignOpen} onOpenChange={setAssignOpen} title={`Assign Driver to ${v.registrationNumber}`}>
+        <div className="space-y-4">
+          <div>
+            <FieldLabel>Select Active Driver</FieldLabel>
+            <SelectInput value={selectedDriverId} onChange={(e) => setSelectedDriverId(e.target.value)}>
+              <option value="">Choose driver...</option>
+              {(driversData?.drivers || []).map((d) => (
+                <option key={d.id} value={d.id}>
+                  {d.fullName} ({d.licenceNumber} · {d.availabilityStatus})
+                </option>
+              ))}
+            </SelectInput>
+          </div>
+          <div className="flex justify-end gap-2">
+            <Button variant="ghost" onClick={() => setAssignOpen(false)}>
+              Cancel
+            </Button>
+            <Button
+              variant="emerald"
+              disabled={!selectedDriverId || assignMutation.isPending}
+              onClick={() => assignMutation.mutate()}
+            >
+              Confirm Assignment
+            </Button>
+          </div>
+        </div>
+      </Modal>
+    </div>
+  );
+}
+
+function SpecRow({ label, value, mono = false }: { label: string; value: string; mono?: boolean }) {
+  return (
+    <div className="flex items-center justify-between py-1.5 border-b border-white/10">
+      <span className="text-slate-400">{label}</span>
+      <span className={`font-medium text-white ${mono ? 'font-mono-tabular' : ''}`}>{value}</span>
+    </div>
+  );
+}
