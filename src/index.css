@@ -126,7 +126,15 @@
   backdrop-filter: blur(12px);
 }
 
+.print-receipt-sheet {
+  display: none;
+}
+
 @media print {
+  @page {
+    size: A4 portrait;
+    margin: 10mm;
+  }
   :root {
     color-scheme: light;
   }
@@ -144,5 +152,17 @@
   }
   .no-print {
     display: none !important;
+  }
+  body.printing-receipt > *:not(.print-receipt-sheet) {
+    display: none !important;
+  }
+  body.printing-receipt > .print-receipt-sheet {
+    display: block !important;
+    position: static !important;
+    width: 100% !important;
+    background: #ffffff !important;
+    color: #0f172a !important;
+    margin: 0 !important;
+    padding: 0 !important;
   }
 }

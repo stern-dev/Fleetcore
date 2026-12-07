@@ -5,6 +5,7 @@ import express from 'express';
 import { createServer as createViteServer } from 'vite';
 import { apiV1Router } from './src/server/routes/index.ts';
 import { initWebSocketServer } from './src/server/ws.ts';
+import { ensureVehicleCatalogSeeded } from './src/server/seed.ts';
 
 const PORT = 3000;
 
@@ -67,6 +68,10 @@ async function startServer() {
       res.sendFile(path.join(distDir, 'index.html'));
     });
   }
+
+  await ensureVehicleCatalogSeeded().catch((err) => {
+    console.warn('Vehicle catalog seed deferred:', err);
+  });
 
   server.listen(PORT, '0.0.0.0', () => {
     console.log(`FleetCore server running on http://0.0.0.0:${PORT}`);

@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import type { NextFunction, Request, Response } from 'express';
-import { and, eq } from 'drizzle-orm';
+import { and, eq, or } from 'drizzle-orm';
 import { adminAuth } from '../lib/firebase-admin.ts';
 import { db } from '../db/index.ts';
 import { memberships, organizations, users } from '../db/schema.ts';
@@ -36,6 +36,55 @@ export interface AuthRequest extends Request {
   orgContext?: OrgContext;
 }
 
+export function hashPassword(password: string): string {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(password, salt, 64).toString('hex');
+  return `${salt}:${derived}`;
+}
+
+export function verifyPassword(password: string, storedHash: string): boolean {
+  const parts = storedHash.split(':');
+  if (parts.length !== 2) return false;
+  const [salt, expectedHex] = parts;
+  if (!salt || !expectedHex) return false;
+  try {
+    const derived = crypto.scryptSync(password, salt, 64);
+    const expected = Buffer.from(expectedHex, 'hex');
+    if (derived.length !== expected.length) return false;
+    return crypto.timingSafeEqual(derived, expected);
+  } catch {
+    return false;
+  }
+}
+
+export function hashResetCode(code: string): string {
+  return crypto.createHash('sha256').update(code.trim().toUpperCase()).digest('hex');
+}
+
+export function signAuthToken(payload: { uid: string; email: string; exp: number }): string {
+  const encoded = Buffer.from(JSON.stringify(payload)).toString('base64url');
+  const sig = crypto.createHmac('sha256', DEMO_SIGNING_KEY).update(encoded).digest('base64url');
+  return `fc_auth.${encoded}.${sig}`;
+}
+
+export function verifyAuthToken(token: string): { uid: string; email: string; exp: number } | null {
+  if (!token.startsWith('fc_auth.')) return null;
+  const parts = token.split('.');
+  if (parts.length !== 3) return null;
+  const [, encoded, sig] = parts;
+  const expectedSig = crypto.createHmac('sha256', DEMO_SIGNING_KEY).update(encoded).digest('base64url');
+  const a = Buffer.from(sig);
+  const b = Buffer.from(expectedSig);
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+  try {
+    const parsed = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8'));
+    if (!parsed.exp || Date.now() > parsed.exp) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
 export function signDemoToken(payload: { uid: string; email: string; role: RoleKey; orgId: string; exp: number }): string {
   const encoded = Buffer.from(JSON.stringify(payload)).toString('base64url');
   const sig = crypto.createHmac('sha256', DEMO_SIGNING_KEY).update(encoded).digest('base64url');
@@ -61,27 +110,41 @@ export function verifyDemoToken(token: string): { uid: string; email: string; ro
 }
 
 export async function getOrCreateUser(uid: string, email: string, fullName?: string, avatarUrl?: string) {
-  const safeName = fullName || email.split('@')[0] || 'FleetCore User';
-  const result = await db
+  const normalizedEmail = email.trim().toLowerCase();
+  const safeName = fullName || normalizedEmail.split('@')[0] || 'FleetCore User';
+
+  const [existing] = await db
+    .select()
+    .from(users)
+    .where(or(eq(users.uid, uid), eq(users.email, normalizedEmail)))
+    .limit(1);
+
+  if (existing) {
+    const [updated] = await db
+      .update(users)
+      .set({
+        fullName: existing.fullName && existing.fullName !== 'FleetCore User' ? existing.fullName : safeName,
+        ...(avatarUrl ? { avatarUrl } : {}),
+        authProvider: existing.passwordHash ? 'BOTH' : 'GOOGLE',
+        updatedAt: new Date(),
+      })
+      .where(eq(users.id, existing.id))
+      .returning();
+    return updated;
+  }
+
+  const [inserted] = await db
     .insert(users)
     .values({
       uid,
-      email,
+      email: normalizedEmail,
       fullName: safeName,
       avatarUrl: avatarUrl || null,
+      authProvider: 'GOOGLE',
       emailVerified: true,
     })
-    .onConflictDoUpdate({
-      target: users.uid,
-      set: {
-        email,
-        fullName: safeName,
-        ...(avatarUrl ? { avatarUrl } : {}),
-        updatedAt: new Date(),
-      },
-    })
     .returning();
-  return result[0];
+  return inserted;
 }
 
 export const requireAuth = async (req: AuthRequest, res: Response, next: NextFunction) => {
@@ -116,6 +179,35 @@ export const requireAuth = async (req: AuthRequest, res: Response, next: NextFun
       return next();
     } catch (error) {
       console.error('Demo auth lookup failed:', error);
+      return res.status(500).json({ error: 'Authentication verification failed' });
+    }
+  }
+
+  // Check local PostgreSQL password session token
+  if (token.startsWith('fc_auth.')) {
+    const authPayload = verifyAuthToken(token);
+    if (!authPayload) {
+      return res.status(401).json({ error: 'Unauthorized: Invalid or expired session token' });
+    }
+    try {
+      const [dbUser] = await db.select().from(users).where(eq(users.uid, authPayload.uid)).limit(1);
+      if (!dbUser) {
+        return res.status(401).json({ error: 'Unauthorized: Account not found' });
+      }
+      if (dbUser.status === 'SUSPENDED') {
+        return res.status(403).json({ error: 'Account suspended. Contact your organization administrator.' });
+      }
+      req.authUser = {
+        id: dbUser.id,
+        uid: dbUser.uid,
+        email: dbUser.email,
+        fullName: dbUser.fullName,
+        isSuperAdmin: dbUser.isSuperAdmin,
+        isDemoSession: false,
+      };
+      return next();
+    } catch (error) {
+      console.error('Local auth lookup failed:', error);
       return res.status(500).json({ error: 'Authentication verification failed' });
     }
   }

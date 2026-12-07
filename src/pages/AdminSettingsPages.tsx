@@ -2,34 +2,43 @@ import React, { useEffect, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
 import {
+  ArrowUpRight,
   Bell,
   Building2,
   CheckCheck,
   ChevronDown,
   ChevronRight,
+  Copy,
   CreditCard,
   Globe,
+  KeyRound,
   Layers,
   Plus,
+  Printer,
   RefreshCw,
   ShieldAlert,
   ShieldCheck,
   Smartphone,
   UserPlus,
   Users,
+  X,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext.tsx';
+import { resolveEntityRoute, useCardNavigate } from '../lib/navigation.ts';
 import { formatMoney, ROLE_LABELS, type RoleKey } from '../shared/rbac.ts';
+import { buildInvoiceReceipt, type ReceiptDocument } from '../shared/receipts.ts';
 import {
   MpesaPaymentModal,
   type BillingInvoiceRecord,
 } from '../components/MpesaPaymentModal.tsx';
+import { ReceiptPreviewModal } from '../components/ReceiptPreviewModal.tsx';
 import {
   Button,
   EmptyState,
   FieldLabel,
   GlassCard,
   Input,
+  InteractiveGlassCard,
   MaasaiDivider,
   Modal,
   SelectInput,
@@ -41,6 +50,7 @@ import {
 // ---------------------------------------------------------------------------
 export function NotificationsPage() {
   const { activeOrg, apiFetch } = useAuth();
+  const cardNavigate = useCardNavigate();
   const qc = useQueryClient();
 
   const { data, isLoading } = useQuery({
@@ -165,10 +175,12 @@ export function NotificationsPage() {
             />
           ) : (
             items.map((n) => (
-              <GlassCard
+              <InteractiveGlassCard
                 key={n.id}
+                ariaLabel={`Open ${n.title}`}
+                onClick={() => cardNavigate(resolveEntityRoute(n.entityType, n.entityId))}
                 className={`flex items-start justify-between gap-4 ${
-                  n.isRead ? 'opacity-75' : 'ring-1 ring-emerald-400/40 bg-emerald-500/[0.06]'
+                  n.isRead ? 'opacity-80' : 'ring-1 ring-emerald-400/40 bg-emerald-500/[0.06]'
                 }`}
               >
                 <div className="space-y-1 min-w-0">
@@ -182,7 +194,10 @@ export function NotificationsPage() {
                     </span>
                     {!n.isRead && <span className="text-emerald-400 font-semibold">· Unread</span>}
                   </div>
-                  <h3 className="text-sm font-bold text-white">{n.title}</h3>
+                  <h3 className="text-sm font-bold text-white flex items-center gap-1.5">
+                    <span>{n.title}</span>
+                    <ArrowUpRight className="w-3.5 h-3.5 text-slate-400 group-hover:text-white transition-colors shrink-0" />
+                  </h3>
                   <p className="text-xs text-slate-300 leading-relaxed">{n.message}</p>
                 </div>
                 {!n.isRead && (
@@ -194,7 +209,7 @@ export function NotificationsPage() {
                     Mark read
                   </Button>
                 )}
-              </GlassCard>
+              </InteractiveGlassCard>
             ))
           )}
         </div>
@@ -268,6 +283,11 @@ export function OrganizationSettingsPage() {
   // Invite form state
   const [inviteEmail, setInviteEmail] = useState('');
   const [inviteRole, setInviteRole] = useState<RoleKey>('FLEET_MANAGER');
+  const [recoveryCodeInfo, setRecoveryCodeInfo] = useState<{
+    code: string;
+    email: string;
+    expiresAt: string;
+  } | null>(null);
 
   const { data: orgData } = useQuery({
     queryKey: ['org-current', activeOrg?.id],
@@ -362,6 +382,28 @@ export function OrganizationSettingsPage() {
     },
     onError: (err: Error) => toast.error(err.message),
   });
+
+  const issueRecoveryMutation = useMutation({
+    mutationFn: (id: string) =>
+      apiFetch<{ code: string; email: string; expiresAt: string }>(
+        `/team/members/${id}/reset-code`,
+        { method: 'POST' }
+      ),
+    onSuccess: (res) => {
+      setRecoveryCodeInfo(res);
+      toast.success(`15-minute recovery code issued for ${res.email}`);
+    },
+    onError: (err: Error) => toast.error(err.message),
+  });
+
+  const copyToClipboard = async (value: string, successLabel: string) => {
+    try {
+      await navigator.clipboard.writeText(value);
+      toast.success(successLabel);
+    } catch {
+      toast.info(`Copy code manually: ${value}`);
+    }
+  };
 
   return (
     <div className="space-y-6">
@@ -539,6 +581,50 @@ export function OrganizationSettingsPage() {
                 </Button>
               </div>
 
+              {recoveryCodeInfo && (
+                <GlassCard className="border border-emerald-400/35 bg-emerald-500/10 flex flex-wrap items-center justify-between gap-4">
+                  <div className="space-y-1">
+                    <div className="text-xs font-bold uppercase tracking-wider text-emerald-300">
+                      One-Time Password Recovery Code
+                    </div>
+                    <p className="text-xs text-slate-200">
+                      Share this single-use code with <span className="font-semibold text-white">{recoveryCodeInfo.email}</span>.
+                      Expires at{' '}
+                      <span className="font-mono-tabular">
+                        {new Date(recoveryCodeInfo.expiresAt).toLocaleTimeString()}
+                      </span>
+                      .
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <code className="px-3 py-1.5 rounded-lg bg-slate-950/70 border border-white/15 text-sm font-mono-tabular font-bold tracking-widest text-emerald-300">
+                      {recoveryCodeInfo.code}
+                    </code>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      onClick={() =>
+                        copyToClipboard(
+                          recoveryCodeInfo.code,
+                          `Recovery code copied for ${recoveryCodeInfo.email}`
+                        )
+                      }
+                    >
+                      <Copy className="w-3.5 h-3.5" />
+                      <span>Copy Code</span>
+                    </Button>
+                    <button
+                      type="button"
+                      onClick={() => setRecoveryCodeInfo(null)}
+                      className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-white/10 transition-colors cursor-pointer"
+                      aria-label="Dismiss recovery code"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+                </GlassCard>
+              )}
+
               <GlassCard className="overflow-x-auto p-0">
                 <table className="w-full text-left text-xs">
                   <thead className="border-b border-white/10 bg-white/[0.04] text-slate-400 uppercase">
@@ -547,6 +633,7 @@ export function OrganizationSettingsPage() {
                       <th className="py-3 px-4">Email</th>
                       <th className="py-3 px-4">Assigned Role</th>
                       <th className="py-3 px-4">Status</th>
+                      <th className="py-3 px-4 text-right">Recovery</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-white/10">
@@ -576,6 +663,17 @@ export function OrganizationSettingsPage() {
                         <td className="py-3 px-4">
                           <StatusText status={m.status} />
                         </td>
+                        <td className="py-3 px-4 text-right">
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            disabled={issueRecoveryMutation.isPending}
+                            onClick={() => issueRecoveryMutation.mutate(m.id)}
+                          >
+                            <KeyRound className="w-3.5 h-3.5" />
+                            <span>Recovery Code</span>
+                          </Button>
+                        </td>
                       </tr>
                     ))}
                   </tbody>
@@ -589,15 +687,37 @@ export function OrganizationSettingsPage() {
                 ) : (
                   <div className="divide-y divide-white/10 text-xs">
                     {(teamData?.invitations || []).map((inv) => (
-                      <div key={inv.id} className="py-2.5 flex items-center justify-between gap-4">
-                        <div>
+                      <div key={inv.id} className="py-2.5 flex flex-wrap items-center justify-between gap-4">
+                        <div className="space-y-1">
                           <div className="font-semibold text-white">{inv.email}</div>
                           <div className="text-slate-400">
                             Role: {ROLE_LABELS[inv.role as RoleKey] || inv.role} · Expires{' '}
                             {new Date(inv.expiresAt).toLocaleDateString()}
                           </div>
+                          {inv.status === 'PENDING' && inv.token && (
+                            <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                              <span className="text-slate-400">Invite Code:</span>
+                              <code className="px-2 py-0.5 rounded bg-white/[0.06] border border-white/12 font-mono-tabular text-[11px] text-emerald-300">
+                                {inv.token}
+                              </code>
+                            </div>
+                          )}
                         </div>
-                        <StatusText status={inv.status} />
+                        <div className="flex items-center gap-2">
+                          {inv.status === 'PENDING' && inv.token && (
+                            <Button
+                              variant="outline"
+                              size="sm"
+                              onClick={() =>
+                                copyToClipboard(inv.token, `Invite code copied for ${inv.email}`)
+                              }
+                            >
+                              <Copy className="w-3.5 h-3.5" />
+                              <span>Copy Invite Code</span>
+                            </Button>
+                          )}
+                          <StatusText status={inv.status} />
+                        </div>
                       </div>
                     ))}
                   </div>
@@ -685,11 +805,13 @@ export function OrganizationSettingsPage() {
 // ---------------------------------------------------------------------------
 export function BillingPage() {
   const { activeOrg, can, apiFetch } = useAuth();
+  const cardNavigate = useCardNavigate();
   const qc = useQueryClient();
   const [mpesaPhone, setMpesaPhone] = useState('254712345678');
   const [selectedInvoice, setSelectedInvoice] = useState<BillingInvoiceRecord | null>(null);
   const [modalOpen, setModalOpen] = useState(false);
   const [expandedInvoiceId, setExpandedInvoiceId] = useState<string | null>(null);
+  const [activeReceipt, setActiveReceipt] = useState<ReceiptDocument | null>(null);
 
   const { data, isLoading } = useQuery({
     queryKey: ['billing-overview', activeOrg?.id],
@@ -756,8 +878,15 @@ export function BillingPage() {
       ) : (
         <>
           <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-            <GlassCard className="space-y-1">
-              <div className="text-xs text-slate-400">Current Plan</div>
+            <InteractiveGlassCard
+              ariaLabel="Jump to Subscription Plans"
+              onClick={() => cardNavigate('#billing-plans')}
+              className="space-y-1"
+            >
+              <div className="text-xs text-slate-400 flex items-center justify-between">
+                <span>Current Plan</span>
+                <ArrowUpRight className="w-3.5 h-3.5 text-slate-400 group-hover:text-white transition-colors" />
+              </div>
               <div className="text-lg font-bold text-white">{currentPlan?.name || 'Trial'}</div>
               <div className="text-xs text-emerald-400 font-mono-tabular font-semibold">
                 {currentPlan ? formatMoney(Number(currentPlan.monthlyPriceKes), 'KES') + '/mo' : '—'}
@@ -767,20 +896,34 @@ export function BillingPage() {
                   Period ends {new Date(sub.currentPeriodEnd).toLocaleDateString()}
                 </div>
               )}
-            </GlassCard>
-            <GlassCard className="space-y-1">
-              <div className="text-xs text-slate-400">Active Vehicles / Limit</div>
+            </InteractiveGlassCard>
+            <InteractiveGlassCard
+              ariaLabel="Open Fleet Vehicles"
+              onClick={() => cardNavigate('/app/vehicles', 'vehicles:read', 'Fleet Vehicles')}
+              className="space-y-1"
+            >
+              <div className="text-xs text-slate-400 flex items-center justify-between">
+                <span>Active Vehicles / Limit</span>
+                <ArrowUpRight className="w-3.5 h-3.5 text-slate-400 group-hover:text-white transition-colors" />
+              </div>
               <div className="text-lg font-bold font-mono-tabular text-white">
                 {data?.usage.vehicleCount ?? 0} / {currentPlan?.vehicleLimit ?? '—'}
               </div>
               <div className="text-xs text-slate-300">
                 Status: <StatusText status={sub?.status || 'TRIAL'} />
               </div>
-            </GlassCard>
-            <GlassCard className="space-y-1">
-              <div className="text-xs text-slate-400 flex items-center gap-1.5">
-                <Smartphone className="w-3.5 h-3.5 text-emerald-400" />
-                <span>M-Pesa Daraja Integration</span>
+            </InteractiveGlassCard>
+            <InteractiveGlassCard
+              ariaLabel="Jump to M-Pesa Invoices"
+              onClick={() => cardNavigate('#billing-invoices')}
+              className="space-y-1"
+            >
+              <div className="text-xs text-slate-400 flex items-center justify-between gap-1.5">
+                <span className="flex items-center gap-1.5">
+                  <Smartphone className="w-3.5 h-3.5 text-emerald-400" />
+                  <span>M-Pesa Daraja Integration</span>
+                </span>
+                <ArrowUpRight className="w-3.5 h-3.5 text-slate-400 group-hover:text-white transition-colors" />
               </div>
               <div className="text-sm font-bold text-white">
                 {data?.mpesaConfigured
@@ -790,10 +933,11 @@ export function BillingPage() {
               <div className="text-xs text-slate-400">
                 Subscriptions auto-activate on verified M-Pesa callback.
               </div>
-            </GlassCard>
+            </InteractiveGlassCard>
           </div>
 
-          <GlassCard className="space-y-3">
+          <div id="billing-plans">
+            <GlassCard className="space-y-3">
             <div className="flex flex-wrap items-end justify-between gap-4">
               <div>
                 <h2 className="text-base font-bold text-white">Available FleetCore Tiers</h2>
@@ -857,10 +1001,12 @@ export function BillingPage() {
                 );
               })}
             </div>
-          </GlassCard>
+            </GlassCard>
+          </div>
 
-          <GlassCard className="space-y-3 overflow-x-auto">
-            <h2 className="text-base font-bold text-white">Billing Invoices &amp; M-Pesa Transactions</h2>
+          <div id="billing-invoices">
+            <GlassCard className="space-y-3 overflow-x-auto">
+              <h2 className="text-base font-bold text-white">Billing Invoices &amp; M-Pesa Transactions</h2>
             {(data?.invoices || []).length === 0 ? (
               <p className="text-xs text-slate-400">No subscription invoices issued yet.</p>
             ) : (
@@ -906,6 +1052,22 @@ export function BillingPage() {
                           </td>
                           <td className="py-2.5 text-right whitespace-nowrap">
                             <div className="inline-flex items-center gap-1.5">
+                              <Button
+                                variant="ghost"
+                                size="sm"
+                                onClick={() =>
+                                  setActiveReceipt(
+                                    buildInvoiceReceipt({
+                                      invoice: inv,
+                                      organizationName: activeOrg?.name || 'FleetCore Workspace',
+                                      currency: inv.currency || activeOrg?.currency || 'KES',
+                                    })
+                                  )
+                                }
+                              >
+                                <Printer className="w-3.5 h-3.5" />
+                                <span>Receipt</span>
+                              </Button>
                               {txList.length > 0 && (
                                 <Button
                                   variant="ghost"
@@ -984,7 +1146,8 @@ export function BillingPage() {
                 </tbody>
               </table>
             )}
-          </GlassCard>
+            </GlassCard>
+          </div>
         </>
       )}
 
@@ -996,6 +1159,8 @@ export function BillingPage() {
         mpesaConfigured={Boolean(data?.mpesaConfigured)}
         mpesaEnvironment={mpesaEnvironment}
       />
+
+      <ReceiptPreviewModal receipt={activeReceipt} onClose={() => setActiveReceipt(null)} />
     </div>
   );
 }
@@ -1082,6 +1247,7 @@ export function AuditLogsPage() {
 // ---------------------------------------------------------------------------
 export function SuperAdminPage() {
   const { apiFetch } = useAuth();
+  const cardNavigate = useCardNavigate();
   const qc = useQueryClient();
 
   const { data, isLoading, error } = useQuery({
@@ -1137,39 +1303,64 @@ export function SuperAdminPage() {
       ) : (
         <>
           <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-            <GlassCard>
-              <div className="text-xs text-slate-400 flex items-center gap-1.5">
-                <Globe className="w-3.5 h-3.5 text-emerald-400" />
-                <span>Total Tenants</span>
+            <InteractiveGlassCard
+              ariaLabel="View Tenant Organizations"
+              onClick={() => cardNavigate('#tenant-organizations')}
+            >
+              <div className="text-xs text-slate-400 flex items-center justify-between gap-1.5">
+                <span className="flex items-center gap-1.5">
+                  <Globe className="w-3.5 h-3.5 text-emerald-400" />
+                  <span>Total Tenants</span>
+                </span>
+                <ArrowUpRight className="w-3.5 h-3.5 text-slate-400 group-hover:text-white transition-colors" />
               </div>
               <div className="text-2xl font-bold font-mono-tabular text-white mt-1">
                 {data?.metrics.totalOrganizations ?? 0}
               </div>
-            </GlassCard>
-            <GlassCard>
-              <div className="text-xs text-slate-400">Active Tenants</div>
+            </InteractiveGlassCard>
+            <InteractiveGlassCard
+              ariaLabel="View Active Tenants"
+              onClick={() => cardNavigate('#tenant-organizations')}
+            >
+              <div className="text-xs text-slate-400 flex items-center justify-between">
+                <span>Active Tenants</span>
+                <ArrowUpRight className="w-3.5 h-3.5 text-slate-400 group-hover:text-white transition-colors" />
+              </div>
               <div className="text-2xl font-bold font-mono-tabular text-emerald-400 mt-1">
                 {data?.metrics.activeOrganizations ?? 0}
               </div>
-            </GlassCard>
-            <GlassCard>
-              <div className="text-xs text-slate-400">Registered Fleet Assets</div>
+            </InteractiveGlassCard>
+            <InteractiveGlassCard
+              ariaLabel="Open Fleet Vehicles"
+              onClick={() => cardNavigate('/app/vehicles', 'vehicles:read', 'Fleet Vehicles')}
+            >
+              <div className="text-xs text-slate-400 flex items-center justify-between">
+                <span>Registered Fleet Assets</span>
+                <ArrowUpRight className="w-3.5 h-3.5 text-slate-400 group-hover:text-white transition-colors" />
+              </div>
               <div className="text-2xl font-bold font-mono-tabular text-white mt-1">
                 {data?.metrics.totalVehicles ?? 0}
               </div>
-            </GlassCard>
-            <GlassCard>
-              <div className="text-xs text-slate-400 flex items-center gap-1.5">
-                <Layers className="w-3.5 h-3.5 text-sky-400" />
-                <span>Total Platform Trips</span>
+            </InteractiveGlassCard>
+            <InteractiveGlassCard
+              ariaLabel="Open Trips and Dispatch"
+              onClick={() => cardNavigate('/app/trips', 'trips:read', 'Trips & Dispatch')}
+            >
+              <div className="text-xs text-slate-400 flex items-center justify-between gap-1.5">
+                <span className="flex items-center gap-1.5">
+                  <Layers className="w-3.5 h-3.5 text-sky-400" />
+                  <span>Total Platform Trips</span>
+                </span>
+                <ArrowUpRight className="w-3.5 h-3.5 text-slate-400 group-hover:text-white transition-colors" />
               </div>
               <div className="text-2xl font-bold font-mono-tabular text-white mt-1">
                 {data?.metrics.totalTrips ?? 0}
               </div>
-            </GlassCard>
+            </InteractiveGlassCard>
           </div>
 
-          <GlassCard className="overflow-x-auto p-0">
+          <div id="tenant-organizations">
+            <GlassCard className="overflow-x-auto p-0">
             <div className="p-4 border-b border-white/10 flex items-center justify-between">
               <h2 className="text-sm font-bold text-white">Tenant Organizations</h2>
             </div>
@@ -1221,7 +1412,8 @@ export function SuperAdminPage() {
                 ))}
               </tbody>
             </table>
-          </GlassCard>
+            </GlassCard>
+          </div>
         </>
       )}
     </div>

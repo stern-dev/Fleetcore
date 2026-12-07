@@ -19,6 +19,7 @@ import {
 import { type AuthRequest, requireAuth, requireOrgContext, requirePermission } from '../auth.ts';
 import { createNotificationIfNew, recordAuditLog } from '../audit.ts';
 import { calculateFuelMetrics, haversineDistanceMeters } from '../../shared/rbac.ts';
+import { validateMonotonicOdometer } from '../../shared/fleetIntegrity.ts';
 import { broadcastToOrganization } from '../ws.ts';
 
 export const financeComplianceRouter = Router();
@@ -38,10 +39,12 @@ financeComplianceRouter.get(
           vehicleReg: vehicles.registrationNumber,
           vehicleModel: sql<string>`concat(${vehicles.make}, ' ', ${vehicles.model})`,
           driverName: drivers.fullName,
+          tripCode: trips.tripCode,
         })
         .from(fuelTransactions)
         .innerJoin(vehicles, eq(fuelTransactions.vehicleId, vehicles.id))
         .leftJoin(drivers, eq(fuelTransactions.driverId, drivers.id))
+        .leftJoin(trips, eq(fuelTransactions.tripId, trips.id))
         .where(eq(fuelTransactions.organizationId, orgId))
         .orderBy(desc(fuelTransactions.purchasedAt));
 
@@ -51,6 +54,7 @@ financeComplianceRouter.get(
           vehicleReg: r.vehicleReg,
           vehicleModel: r.vehicleModel,
           driverName: r.driverName,
+          tripCode: r.tripCode,
         })),
       });
     } catch (error) {
@@ -65,7 +69,7 @@ const fuelSchema = z.object({
   driverId: z.string().uuid().optional().nullable(),
   tripId: z.string().uuid().optional().nullable(),
   station: z.string().min(2).max(120),
-  fuelType: z.enum(['Diesel', 'Petrol', 'Electric']).default('Diesel'),
+  fuelType: z.enum(['Diesel', 'Petrol', 'Electric', 'Hybrid']).default('Diesel'),
   litres: z.coerce.number().positive().max(2000),
   unitPrice: z.coerce.number().positive().max(10000),
   odometerKm: z.coerce.number().int().min(0),
@@ -111,10 +115,24 @@ financeComplianceRouter.post(
       }
 
       const lastLog = existingLogs[0];
-      if (lastLog && d.odometerKm < lastLog.odometerKm) {
-        return res.status(400).json({
-          error: `Odometer (${d.odometerKm} km) cannot be lower than last recorded fill (${lastLog.odometerKm} km).`,
-        });
+      const odoCheck = validateMonotonicOdometer(
+        d.odometerKm,
+        veh.currentOdometerKm,
+        lastLog ? lastLog.odometerKm : null
+      );
+      if (!odoCheck.valid) {
+        return res.status(400).json({ error: odoCheck.reason });
+      }
+
+      if (d.tripId) {
+        const [linkedTrip] = await db
+          .select({ id: trips.id })
+          .from(trips)
+          .where(and(eq(trips.id, d.tripId), eq(trips.organizationId, orgId)))
+          .limit(1);
+        if (!linkedTrip) {
+          return res.status(404).json({ error: 'Linked trip not found in this organization' });
+        }
       }
 
       const baseline = veh.category.includes('Heavy') ? 4.0 : veh.category.includes('Van') ? 9.5 : 6.0;
@@ -508,6 +526,14 @@ financeComplianceRouter.post(
         .limit(1);
       if (!veh) return res.status(404).json({ error: 'Vehicle not found' });
 
+      if (d.odometerAtServiceKm !== undefined) {
+        const odoCheck = validateMonotonicOdometer(d.odometerAtServiceKm, veh.currentOdometerKm);
+        if (!odoCheck.valid) {
+          return res.status(400).json({ error: odoCheck.reason });
+        }
+      }
+
+      const resolvedServiceOdometer = d.odometerAtServiceKm ?? veh.currentOdometerKm;
       const totalCost = Math.round((d.labourCost + d.partsCost) * 100) / 100;
       const created = await db.transaction(async (tx) => {
         const [rec] = await tx
@@ -523,7 +549,7 @@ financeComplianceRouter.post(
             labourCost: d.labourCost.toFixed(2),
             partsCost: d.partsCost.toFixed(2),
             totalCost: totalCost.toFixed(2),
-            odometerAtServiceKm: d.odometerAtServiceKm ?? veh.currentOdometerKm,
+            odometerAtServiceKm: resolvedServiceOdometer,
             downtimeHours: d.downtimeHours.toFixed(2),
             invoiceRef: d.invoiceRef ?? null,
             status: d.putVehicleInMaintenance ? 'IN_PROGRESS' : 'REQUESTED',
@@ -531,10 +557,17 @@ financeComplianceRouter.post(
           })
           .returning();
 
+        const vehicleUpdate: Record<string, unknown> = { updatedAt: new Date() };
         if (d.putVehicleInMaintenance) {
+          vehicleUpdate.status = 'Under Maintenance';
+        }
+        if (resolvedServiceOdometer > veh.currentOdometerKm) {
+          vehicleUpdate.currentOdometerKm = resolvedServiceOdometer;
+        }
+        if (d.putVehicleInMaintenance || resolvedServiceOdometer > veh.currentOdometerKm) {
           await tx
             .update(vehicles)
-            .set({ status: 'Under Maintenance', updatedAt: new Date() })
+            .set(vehicleUpdate)
             .where(eq(vehicles.id, veh.id));
         }
         return rec;
@@ -750,6 +783,11 @@ financeComplianceRouter.post(
         .limit(1);
       if (!veh) return res.status(404).json({ error: 'Vehicle not found' });
 
+      const odoCheck = validateMonotonicOdometer(d.odometerKm, veh.currentOdometerKm);
+      if (!odoCheck.valid) {
+        return res.status(400).json({ error: odoCheck.reason });
+      }
+
       const hasAnyFail = d.items.some((item) => item.status === 'FAIL');
       const hasCriticalFailure = d.items.some((item) => item.status === 'FAIL' && item.critical);
       const overallResult = hasAnyFail ? 'FAIL' : 'PASS';
@@ -772,15 +810,19 @@ financeComplianceRouter.post(
           })
           .returning();
 
+        const vehicleUpdate: Record<string, unknown> = { updatedAt: new Date() };
+        if (d.odometerKm > veh.currentOdometerKm) {
+          vehicleUpdate.currentOdometerKm = d.odometerKm;
+        }
         if (hasCriticalFailure) {
+          vehicleUpdate.isSafeToOperate = false;
+          vehicleUpdate.status = 'Out of Service';
+          vehicleUpdate.condition = 'Critical Inspection Failure';
+        }
+        if (hasCriticalFailure || d.odometerKm > veh.currentOdometerKm) {
           await tx
             .update(vehicles)
-            .set({
-              isSafeToOperate: false,
-              status: 'Out of Service',
-              condition: 'Critical Inspection Failure',
-              updatedAt: new Date(),
-            })
+            .set(vehicleUpdate)
             .where(eq(vehicles.id, veh.id));
         }
 

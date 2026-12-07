@@ -9,6 +9,14 @@ import { Archive, ArrowLeft, Download, Plus, Search, Truck, UserCheck } from 'lu
 import { useAuth } from '../context/AuthContext.tsx';
 import { formatMoney } from '../shared/rbac.ts';
 import {
+  findCatalogEntry,
+  getCatalogModelsForMake,
+  getDistinctCatalogMakes,
+  KENYAN_LOGISTICS_CATALOG,
+  type VehicleCatalogItem,
+} from '../shared/vehicleCatalog.ts';
+import { invalidateFleetOdometerQueries } from '../lib/fleetSync.ts';
+import {
   Button,
   EmptyState,
   FieldLabel,
@@ -47,6 +55,9 @@ export function VehiclesListPage() {
   const [sortBy, setSortBy] = useState('createdAt');
   const [page, setPage] = useState(1);
   const [createOpen, setCreateOpen] = useState(searchParams.get('new') === '1');
+  const [customMakeMode, setCustomMakeMode] = useState(false);
+  const [customModelMode, setCustomModelMode] = useState(false);
+  const [specAutoFilledLabel, setSpecAutoFilledLabel] = useState<string | null>(null);
 
   const { data, isLoading } = useQuery({
     queryKey: ['vehicles', activeOrg?.id, search, statusFilter, sortBy, page],
@@ -56,6 +67,16 @@ export function VehiclesListPage() {
       ),
     enabled: Boolean(activeOrg?.id),
   });
+
+  const { data: catalogData } = useQuery({
+    queryKey: ['vehicle-catalog', activeOrg?.id],
+    queryFn: () => apiFetch<{ catalog: VehicleCatalogItem[] }>('/vehicles/catalog'),
+    enabled: Boolean(activeOrg?.id),
+  });
+
+  const catalogItems = catalogData?.catalog?.length
+    ? catalogData.catalog
+    : KENYAN_LOGISTICS_CATALOG;
 
   const form = useForm<RegisterVehicleValues>({
     resolver: zodResolver(registerVehicleSchema),
@@ -74,14 +95,66 @@ export function VehiclesListPage() {
     },
   });
 
+  const selectedMake = form.watch('make');
+  const selectedModel = form.watch('model');
+  const availableMakes = getDistinctCatalogMakes(catalogItems);
+  const modelsForSelectedMake = getCatalogModelsForMake(catalogItems, selectedMake);
+
+  const handleMakeDropdownChange = (val: string) => {
+    setSpecAutoFilledLabel(null);
+    if (val === '__CUSTOM__') {
+      setCustomMakeMode(true);
+      setCustomModelMode(true);
+      form.setValue('make', '', { shouldValidate: false });
+      form.setValue('model', '', { shouldValidate: false });
+      return;
+    }
+    setCustomMakeMode(false);
+    setCustomModelMode(false);
+    form.setValue('make', val, { shouldValidate: true });
+    form.setValue('model', '', { shouldValidate: false });
+  };
+
+  const handleModelDropdownChange = (val: string) => {
+    if (val === '__CUSTOM__') {
+      setCustomModelMode(true);
+      setSpecAutoFilledLabel(null);
+      form.setValue('model', '', { shouldValidate: false });
+      return;
+    }
+    setCustomModelMode(false);
+    form.setValue('model', val, { shouldValidate: true });
+
+    const matched = findCatalogEntry(catalogItems, selectedMake, val);
+    if (matched) {
+      form.setValue('category', matched.defaultCategory, { shouldValidate: true });
+      form.setValue('fuelType', matched.defaultFuelType, { shouldValidate: true });
+      form.setValue('transmission', matched.defaultTransmission, { shouldValidate: true });
+      setSpecAutoFilledLabel(`${matched.make} ${matched.model} · ${matched.segment}`);
+    } else {
+      setSpecAutoFilledLabel(null);
+    }
+  };
+
   const createMutation = useMutation({
     mutationFn: (values: RegisterVehicleValues) =>
-      apiFetch('/vehicles', { method: 'POST', body: JSON.stringify(values) }),
-    onSuccess: () => {
-      toast.success('Vehicle registered to fleet');
+      apiFetch<{ vehicle: any; catalogSaved?: boolean }>('/vehicles', {
+        method: 'POST',
+        body: JSON.stringify(values),
+      }),
+    onSuccess: (res) => {
+      toast.success(
+        res?.catalogSaved
+          ? 'Vehicle registered & custom make/model saved to catalog'
+          : 'Vehicle registered to fleet'
+      );
       qc.invalidateQueries({ queryKey: ['vehicles'] });
+      qc.invalidateQueries({ queryKey: ['vehicle-catalog'] });
       setCreateOpen(false);
       setSearchParams({});
+      setCustomMakeMode(false);
+      setCustomModelMode(false);
+      setSpecAutoFilledLabel(null);
       form.reset();
     },
     onError: (err: Error) => toast.error(err.message),
@@ -276,14 +349,107 @@ export function VehiclesListPage() {
               )}
             </div>
             <div>
-              <FieldLabel>Make</FieldLabel>
-              <Input {...form.register('make')} placeholder="Isuzu" />
+              <div className="flex items-center justify-between gap-2">
+                <FieldLabel>Make (Kenyan Catalog)</FieldLabel>
+                {customMakeMode && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCustomMakeMode(false);
+                      setCustomModelMode(false);
+                      setSpecAutoFilledLabel(null);
+                      form.setValue('make', '');
+                      form.setValue('model', '');
+                    }}
+                    className="text-[11px] font-medium text-emerald-400 hover:text-emerald-300 mb-1 cursor-pointer"
+                  >
+                    Use catalog
+                  </button>
+                )}
+              </div>
+              {customMakeMode ? (
+                <Input
+                  {...form.register('make')}
+                  placeholder="Type custom make (e.g. Leyland)"
+                />
+              ) : (
+                <SelectInput
+                  value={selectedMake}
+                  onChange={(e) => handleMakeDropdownChange(e.target.value)}
+                >
+                  <option value="">Select make...</option>
+                  {availableMakes.map((makeName) => (
+                    <option key={makeName} value={makeName}>
+                      {makeName}
+                    </option>
+                  ))}
+                  <option value="__CUSTOM__">Other / Enter make manually...</option>
+                </SelectInput>
+              )}
+              {form.formState.errors.make && (
+                <p className="text-xs text-rose-400 mt-1">{form.formState.errors.make.message}</p>
+              )}
             </div>
             <div>
-              <FieldLabel>Model</FieldLabel>
-              <Input {...form.register('model')} placeholder="FRR 90" />
+              <div className="flex items-center justify-between gap-2">
+                <FieldLabel>Model</FieldLabel>
+                {customModelMode && !customMakeMode && modelsForSelectedMake.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCustomModelMode(false);
+                      setSpecAutoFilledLabel(null);
+                      form.setValue('model', '');
+                    }}
+                    className="text-[11px] font-medium text-emerald-400 hover:text-emerald-300 mb-1 cursor-pointer"
+                  >
+                    Use {selectedMake} models
+                  </button>
+                )}
+              </div>
+              {customModelMode || (selectedMake && modelsForSelectedMake.length === 0) ? (
+                <Input
+                  {...form.register('model')}
+                  placeholder={selectedMake ? `Type ${selectedMake} model...` : 'Type vehicle model...'}
+                />
+              ) : (
+                <SelectInput
+                  value={selectedModel}
+                  disabled={!selectedMake}
+                  onChange={(e) => handleModelDropdownChange(e.target.value)}
+                >
+                  <option value="">
+                    {selectedMake ? `Select ${selectedMake} model...` : 'Select make first...'}
+                  </option>
+                  {modelsForSelectedMake.map((entry) => (
+                    <option key={`${entry.make}-${entry.model}`} value={entry.model}>
+                      {entry.model}
+                    </option>
+                  ))}
+                  {selectedMake && (
+                    <option value="__CUSTOM__">Other / Enter model manually...</option>
+                  )}
+                </SelectInput>
+              )}
+              {form.formState.errors.model && (
+                <p className="text-xs text-rose-400 mt-1">{form.formState.errors.model.message}</p>
+              )}
             </div>
           </div>
+
+          {(specAutoFilledLabel || customMakeMode || customModelMode) && (
+            <div className="text-xs text-slate-300 px-3 py-2 rounded-lg bg-white/[0.04] border border-white/10">
+              {specAutoFilledLabel ? (
+                <span>
+                  Suggested specs applied for <strong className="text-emerald-300">{specAutoFilledLabel}</strong> (editable below).
+                </span>
+              ) : (
+                <span>
+                  Manual entry active — saving this vehicle will automatically add the new make/model to your organization catalog.
+                </span>
+              )}
+            </div>
+          )}
 
           <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
             <div>
@@ -398,7 +564,7 @@ export function VehicleDetailsPage() {
       }),
     onSuccess: () => {
       toast.success('Driver assigned to vehicle');
-      qc.invalidateQueries({ queryKey: ['vehicle-detail'] });
+      invalidateFleetOdometerQueries(qc);
       setAssignOpen(false);
     },
     onError: (err: Error) => toast.error(err.message),

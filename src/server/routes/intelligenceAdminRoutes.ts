@@ -12,6 +12,7 @@ import {
   inspections,
   invoices,
   maintenanceRecords,
+  maintenanceSchedules,
   mpesaTransactions,
   notificationPreferences,
   notifications,
@@ -58,14 +59,19 @@ intelligenceAdminRouter.get(
       const fromDate = String(req.query.from || '').trim();
       const toDate = String(req.query.to || '').trim();
 
-      const [orgVehicles, orgDrivers, orgTrips, orgFuel, orgExpenses, orgMaintenance] = await Promise.all([
-        db.select().from(vehicles).where(and(eq(vehicles.organizationId, orgId), eq(vehicles.isArchived, false))),
-        db.select().from(drivers).where(eq(drivers.organizationId, orgId)),
-        db.select().from(trips).where(eq(trips.organizationId, orgId)),
-        db.select().from(fuelTransactions).where(eq(fuelTransactions.organizationId, orgId)),
-        db.select().from(expenses).where(eq(expenses.organizationId, orgId)),
-        db.select().from(maintenanceRecords).where(eq(maintenanceRecords.organizationId, orgId)),
-      ]);
+      const [orgVehicles, orgDrivers, orgTrips, orgFuel, orgExpenses, orgMaintenance, orgMaintenanceSchedules] =
+        await Promise.all([
+          db.select().from(vehicles).where(and(eq(vehicles.organizationId, orgId), eq(vehicles.isArchived, false))),
+          db.select().from(drivers).where(eq(drivers.organizationId, orgId)),
+          db.select().from(trips).where(eq(trips.organizationId, orgId)),
+          db.select().from(fuelTransactions).where(eq(fuelTransactions.organizationId, orgId)),
+          db.select().from(expenses).where(eq(expenses.organizationId, orgId)),
+          db.select().from(maintenanceRecords).where(eq(maintenanceRecords.organizationId, orgId)),
+          db
+            .select()
+            .from(maintenanceSchedules)
+            .where(and(eq(maintenanceSchedules.organizationId, orgId), eq(maintenanceSchedules.isActive, true))),
+        ]);
 
       const filteredVehicles = orgVehicles.filter((v) => {
         if (vehicleFilter && v.id !== vehicleFilter) return false;
@@ -110,6 +116,12 @@ intelligenceAdminRouter.get(
         return inDateRange(m.scheduledDate || m.createdAt);
       });
 
+      const filteredSchedules = orgMaintenanceSchedules.filter((s) => {
+        if (vehicleFilter && s.vehicleId !== vehicleFilter) return false;
+        if (departmentFilter && !vehicleIds.has(s.vehicleId)) return false;
+        return true;
+      });
+
       const totalVehicles = filteredVehicles.length;
       const availableVehicles = filteredVehicles.filter((v) => v.status === 'Available').length;
       const onTripVehicles = filteredVehicles.filter((v) => v.status === 'On Trip').length;
@@ -124,9 +136,26 @@ intelligenceAdminRouter.get(
       ).length;
       const utilizationRate = totalVehicles > 0 ? Math.round((utilizedVehicles / totalVehicles) * 100) : 0;
 
+      const totalTrips = filteredTrips.length;
       const activeTrips = filteredTrips.filter((t) => ['APPROVED', 'ASSIGNED', 'IN_PROGRESS'].includes(t.status)).length;
       const completedTrips = filteredTrips.filter((t) => ['COMPLETED', 'REVIEWED'].includes(t.status)).length;
       const totalDistanceKm = filteredTrips.reduce((s, t) => s + (t.distanceTravelledKm || 0), 0);
+
+      const currentMonthPrefix = new Date().toISOString().slice(0, 7);
+      const fuelThisMonthLogs = filteredFuel.filter(
+        (f) => f.purchasedAt.toISOString().slice(0, 7) === currentMonthPrefix
+      );
+      const fuelLitresThisMonth =
+        Math.round(fuelThisMonthLogs.reduce((s, f) => s + Number(f.litres || 0), 0) * 10) / 10;
+      const fuelExpenditureThisMonth =
+        Math.round(fuelThisMonthLogs.reduce((s, f) => s + Number(f.totalAmount || 0), 0) * 100) / 100;
+      const fuelTransactionsThisMonth = fuelThisMonthLogs.length;
+
+      const scheduledMaintenanceCount = filteredSchedules.length;
+      const openMaintenanceCount = filteredMaint.filter(
+        (m) => !['COMPLETED', 'CANCELLED'].includes(m.status)
+      ).length;
+      const upcomingMaintenanceTasks = scheduledMaintenanceCount + openMaintenanceCount;
 
       const fuelExpenditure = filteredFuel.reduce((s, f) => s + Number(f.totalAmount || 0), 0);
       const maintenanceExpenditure = filteredMaint.reduce((s, m) => s + Number(m.totalCost || 0), 0);
@@ -229,9 +258,16 @@ intelligenceAdminRouter.get(
           onTripVehicles,
           maintenanceVehicles,
           totalDrivers: orgDrivers.length,
+          totalTrips,
           activeTrips,
           completedTrips,
           totalDistanceKm,
+          fuelLitresThisMonth,
+          fuelExpenditureThisMonth,
+          fuelTransactionsThisMonth,
+          upcomingMaintenanceTasks,
+          scheduledMaintenanceCount,
+          openMaintenanceCount,
           fuelExpenditure: Math.round(fuelExpenditure * 100) / 100,
           maintenanceExpenditure: Math.round(maintenanceExpenditure * 100) / 100,
           totalOperationalExpenditure: Math.round(totalOperationalExpenditure * 100) / 100,

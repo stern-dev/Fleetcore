@@ -2,9 +2,13 @@ import React, { useState } from 'react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
-import { ArrowLeft, CheckCircle2, Play, Plus, Route, XCircle } from 'lucide-react';
+import { ArrowLeft, CheckCircle2, Play, Plus, Printer, Route, XCircle } from 'lucide-react';
 import { useAuth } from '../context/AuthContext.tsx';
 import { formatMoney } from '../shared/rbac.ts';
+import { validateMonotonicOdometer } from '../shared/fleetIntegrity.ts';
+import { buildTripReceipt, type ReceiptDocument } from '../shared/receipts.ts';
+import { invalidateFleetOdometerQueries } from '../lib/fleetSync.ts';
+import { ReceiptPreviewModal } from '../components/ReceiptPreviewModal.tsx';
 import {
   Button,
   EmptyState,
@@ -22,6 +26,7 @@ export function TripsListPage() {
   const qc = useQueryClient();
   const [statusFilter, setStatusFilter] = useState('ALL');
   const [createOpen, setCreateOpen] = useState(searchParams.get('new') === '1');
+  const [activeReceipt, setActiveReceipt] = useState<ReceiptDocument | null>(null);
 
   const [departureLocation, setDepartureLocation] = useState('Nairobi ICD Embakasi');
   const [destination, setDestination] = useState('Mombasa Port Gate 18');
@@ -140,10 +145,28 @@ export function TripsListPage() {
                     <td className="py-3 px-4">
                       <StatusText status={t.status} />
                     </td>
-                    <td className="py-3 px-4 text-right">
-                      <Link to={`/app/trips/${t.id}`} className="text-emerald-400 font-semibold hover:text-emerald-300 hover:underline">
-                        Open Dispatch
-                      </Link>
+                    <td className="py-3 px-4 text-right whitespace-nowrap">
+                      <div className="inline-flex items-center gap-2 justify-end">
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          onClick={() =>
+                            setActiveReceipt(
+                              buildTripReceipt({
+                                trip: t,
+                                organizationName: activeOrg?.name || 'FleetCore Workspace',
+                                currency: activeOrg?.currency || 'KES',
+                              })
+                            )
+                          }
+                        >
+                          <Printer className="w-3.5 h-3.5" />
+                          <span>Receipt</span>
+                        </Button>
+                        <Link to={`/app/trips/${t.id}`} className="text-emerald-400 font-semibold hover:text-emerald-300 hover:underline">
+                          Open Dispatch
+                        </Link>
+                      </div>
                     </td>
                   </tr>
                 ))}
@@ -208,6 +231,8 @@ export function TripsListPage() {
           </div>
         </form>
       </Modal>
+
+      <ReceiptPreviewModal receipt={activeReceipt} onClose={() => setActiveReceipt(null)} />
     </div>
   );
 }
@@ -222,6 +247,7 @@ export function TripDetailsPage() {
   const [driverId, setDriverId] = useState('');
   const [endOdo, setEndOdo] = useState('');
   const [reason, setReason] = useState('');
+  const [activeReceipt, setActiveReceipt] = useState<ReceiptDocument | null>(null);
 
   const { data, isLoading } = useQuery({
     queryKey: ['trip-detail', activeOrg?.id, id],
@@ -246,8 +272,7 @@ export function TripDetailsPage() {
       apiFetch(`/trips/${id}/transition`, { method: 'POST', body: JSON.stringify(payload) }),
     onSuccess: () => {
       toast.success('Trip workflow updated');
-      qc.invalidateQueries({ queryKey: ['trip-detail'] });
-      qc.invalidateQueries({ queryKey: ['trips'] });
+      invalidateFleetOdometerQueries(qc);
     },
     onError: (err: Error) => toast.error(err.message),
   });
@@ -274,6 +299,26 @@ export function TripDetailsPage() {
             </p>
           </div>
         </div>
+        <Button
+          variant="outline"
+          size="sm"
+          onClick={() =>
+            setActiveReceipt(
+              buildTripReceipt({
+                trip,
+                vehicle: data.vehicle,
+                driver: data.driver,
+                fuelTransactions: data.fuelTransactions,
+                expenses: data.expenses,
+                organizationName: activeOrg?.name || 'FleetCore Workspace',
+                currency,
+              })
+            )
+          }
+        >
+          <Printer className="w-3.5 h-3.5" />
+          <span>Trip Receipt / PDF</span>
+        </Button>
       </div>
 
       {/* Dispatch Workflow Actions */}
@@ -351,7 +396,17 @@ export function TripDetailsPage() {
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-3 border-t border-white/10 items-end">
             <div>
               <FieldLabel>Assign Vehicle (Blocks unsafe/workshop units)</FieldLabel>
-              <SelectInput value={vehicleId} onChange={(e) => setVehicleId(e.target.value)}>
+              <SelectInput
+                value={vehicleId}
+                onChange={(e) => {
+                  const nextVehId = e.target.value;
+                  setVehicleId(nextVehId);
+                  const chosen = (vehData?.vehicles || []).find((v) => v.id === nextVehId);
+                  if (chosen?.assignedDriverId) {
+                    setDriverId(chosen.assignedDriverId);
+                  }
+                }}
+              >
                 <option value="">Select available vehicle...</option>
                 {(vehData?.vehicles || []).map((v) => (
                   <option key={v.id} value={v.id}>
@@ -381,32 +436,45 @@ export function TripDetailsPage() {
           </div>
         )}
 
-        {trip.status === 'IN_PROGRESS' && can('trips:execute') && (
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-3 border-t border-white/10 items-end">
-            <div>
-              <FieldLabel>Ending Odometer (Start: {trip.startOdometerKm ?? 0} km)</FieldLabel>
-              <Input
-                type="number"
-                value={endOdo}
-                onChange={(e) => setEndOdo(e.target.value)}
-                placeholder={String((trip.startOdometerKm ?? 0) + 120)}
-              />
+        {trip.status === 'IN_PROGRESS' && can('trips:execute') && (() => {
+          const minOdo = Math.max(trip.startOdometerKm ?? 0, data.vehicle?.currentOdometerKm ?? 0);
+          const endOdoCheck =
+            endOdo !== ''
+              ? validateMonotonicOdometer(Number(endOdo), data.vehicle?.currentOdometerKm ?? 0, trip.startOdometerKm ?? 0)
+              : null;
+          return (
+            <div className="space-y-2 pt-3 border-t border-white/10">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 items-end">
+                <div>
+                  <FieldLabel>Ending Odometer (Min: {minOdo.toLocaleString()} km)</FieldLabel>
+                  <Input
+                    type="number"
+                    min={minOdo}
+                    value={endOdo}
+                    onChange={(e) => setEndOdo(e.target.value)}
+                    placeholder={String(minOdo + 120)}
+                  />
+                </div>
+                <Button
+                  variant="emerald"
+                  disabled={!endOdo || transitionMutation.isPending || Boolean(endOdoCheck && !endOdoCheck.valid)}
+                  onClick={() =>
+                    transitionMutation.mutate({
+                      targetStatus: 'COMPLETED',
+                      endOdometerKm: Number(endOdo),
+                      completionNotes: 'Trip completed cleanly.',
+                    })
+                  }
+                >
+                  Complete Trip
+                </Button>
+              </div>
+              {endOdoCheck && !endOdoCheck.valid && (
+                <p className="text-xs text-rose-400">{endOdoCheck.reason}</p>
+              )}
             </div>
-            <Button
-              variant="emerald"
-              disabled={!endOdo || transitionMutation.isPending}
-              onClick={() =>
-                transitionMutation.mutate({
-                  targetStatus: 'COMPLETED',
-                  endOdometerKm: Number(endOdo),
-                  completionNotes: 'Trip completed cleanly.',
-                })
-              }
-            >
-              Complete Trip
-            </Button>
-          </div>
-        )}
+          );
+        })()}
       </GlassCard>
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
@@ -456,6 +524,8 @@ export function TripDetailsPage() {
           )}
         </GlassCard>
       </div>
+
+      <ReceiptPreviewModal receipt={activeReceipt} onClose={() => setActiveReceipt(null)} />
     </div>
   );
 }

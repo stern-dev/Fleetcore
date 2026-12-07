@@ -22,11 +22,14 @@ import {
   trips,
   users,
   vehicleAssignments,
+  vehicleCatalog,
   vehicles,
 } from '../db/schema.ts';
 import type { RoleKey } from '../shared/rbac.ts';
+import { buildCatalogScopeKey, KENYAN_LOGISTICS_CATALOG } from '../shared/vehicleCatalog.ts';
 
 let plansSeedPromise: Promise<void> | null = null;
+let catalogSeedPromise: Promise<void> | null = null;
 let demoSeedPromise: Promise<string> | null = null;
 
 export const DEMO_ORG_SLUG = 'savanna-freight-kenya';
@@ -147,8 +150,33 @@ export async function ensurePlansSeeded() {
   await plansSeedPromise;
 }
 
+export async function ensureVehicleCatalogSeeded() {
+  if (!catalogSeedPromise) {
+    catalogSeedPromise = (async () => {
+      const rows = KENYAN_LOGISTICS_CATALOG.map((item) => ({
+        organizationId: null,
+        scopeKey: buildCatalogScopeKey(null, item.make, item.model),
+        make: item.make,
+        model: item.model,
+        defaultCategory: item.defaultCategory,
+        defaultFuelType: item.defaultFuelType,
+        defaultTransmission: item.defaultTransmission,
+        segment: item.segment,
+        isSystem: true,
+      }));
+      await db.insert(vehicleCatalog).values(rows).onConflictDoNothing({
+        target: vehicleCatalog.scopeKey,
+      });
+    })().catch((err) => {
+      catalogSeedPromise = null;
+      throw err;
+    });
+  }
+  await catalogSeedPromise;
+}
+
 export async function ensureDemoWorkspaceSeeded(): Promise<string> {
-  await ensurePlansSeeded();
+  await Promise.all([ensurePlansSeeded(), ensureVehicleCatalogSeeded()]);
 
   if (!demoSeedPromise) {
     demoSeedPromise = (async () => {

@@ -2,8 +2,9 @@ import React, { useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Bar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
 import { toast } from 'sonner';
-import { AlertTriangle, Download, FileText, Printer, Upload } from 'lucide-react';
+import { AlertTriangle, ArrowUpRight, Download, FileText, Printer, Upload } from 'lucide-react';
 import { useAuth } from '../context/AuthContext.tsx';
+import { useCardNavigate } from '../lib/navigation.ts';
 import { formatMoney } from '../shared/rbac.ts';
 import { Button, EmptyState, FieldLabel, GlassCard, Input, SelectInput } from '../components/ui/primitives.tsx';
 
@@ -17,6 +18,7 @@ const CHART_TOOLTIP_STYLE = {
 
 export function AnalyticsPage() {
   const { activeOrg, apiFetch } = useAuth();
+  const cardNavigate = useCardNavigate();
   const [vehicleId, setVehicleId] = useState('');
   const [expenseCategory, setExpenseCategory] = useState('ALL');
   const [from, setFrom] = useState('');
@@ -132,9 +134,26 @@ export function AnalyticsPage() {
                   <p className="text-slate-400 py-4">No vehicle operating cost records match the current filters.</p>
                 ) : (
                   mostExpensiveVehicles.map((v: any) => (
-                    <div key={v.vehicleId} className="p-3 rounded-lg bg-white/[0.04] border border-white/12 flex items-center justify-between">
+                    <div
+                      key={v.vehicleId}
+                      role="button"
+                      tabIndex={0}
+                      onClick={() =>
+                        cardNavigate(`/app/vehicles/${v.vehicleId}`, 'vehicles:read', 'Fleet Vehicles')
+                      }
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          cardNavigate(`/app/vehicles/${v.vehicleId}`, 'vehicles:read', 'Fleet Vehicles');
+                        }
+                      }}
+                      className="p-3 rounded-lg bg-white/[0.04] border border-white/12 flex items-center justify-between hover:bg-white/[0.08] hover:border-white/25 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400 group"
+                    >
                       <div>
-                        <div className="font-mono-tabular font-bold text-emerald-400">{v.registrationNumber}</div>
+                        <div className="font-mono-tabular font-bold text-emerald-400 flex items-center gap-1.5">
+                          <span>{v.registrationNumber}</span>
+                          <ArrowUpRight className="w-3.5 h-3.5 text-slate-400 group-hover:text-white transition-colors" />
+                        </div>
                         <div className="text-slate-300">
                           {v.name} · {v.downtimeHours}h downtime · {v.avgCostPerKm ? `${currency} ${v.avgCostPerKm}/km` : 'No fuel km/L'}
                         </div>

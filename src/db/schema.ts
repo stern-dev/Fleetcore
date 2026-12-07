@@ -508,3 +508,25 @@ export const auditLogs = pgTable('audit_logs', {
   ipAddress: text('ip_address'),
   createdAt: timestamp('created_at').notNull().defaultNow(),
 });
+
+export const vehicleCatalog = pgTable(
+  'vehicle_catalog',
+  {
+    id: serial('id').primaryKey(),
+    organizationId: uuid('organization_id').references(() => organizations.id, { onDelete: 'cascade' }),
+    scopeKey: text('scope_key').notNull().unique(),
+    make: text('make').notNull(),
+    model: text('model').notNull(),
+    defaultCategory: text('default_category').notNull().default('Cargo Truck'),
+    defaultFuelType: text('default_fuel_type').notNull().default('Diesel'),
+    defaultTransmission: text('default_transmission').notNull().default('Manual'),
+    segment: text('segment').notNull().default('Commercial Truck'),
+    isSystem: boolean('is_system').notNull().default(false),
+    createdAt: timestamp('created_at').notNull().defaultNow(),
+  },
+  (table) => [
+    index('vehicle_catalog_make_model_idx').on(table.make, table.model),
+    index('vehicle_catalog_org_idx').on(table.organizationId),
+  ]
+);
+

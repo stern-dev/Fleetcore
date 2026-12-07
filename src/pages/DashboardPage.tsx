@@ -13,10 +13,11 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import { AlertTriangle, ArrowUpRight, Bell, CheckCircle2, Route, Truck, Users } from 'lucide-react';
+import { AlertTriangle, ArrowUpRight, Bell, CheckCircle2, ClipboardList, Fuel, Route, Truck, Users, Wrench } from 'lucide-react';
 import { useAuth } from '../context/AuthContext.tsx';
 import { formatMoney } from '../shared/rbac.ts';
-import { Button, EmptyState, GlassCard, StatusText } from '../components/ui/primitives.tsx';
+import { resolveEntityRoute, useCardNavigate } from '../lib/navigation.ts';
+import { Button, EmptyState, InteractiveGlassCard, StatusText } from '../components/ui/primitives.tsx';
 
 const PIE_COLORS = ['#10B981', '#38BDF8', '#F59E0B', '#F43F5E', '#A78BFA', '#94A3B8'];
 
@@ -31,6 +32,7 @@ const CHART_TOOLTIP_STYLE = {
 export function DashboardPage() {
   const { activeOrg, apiFetch, can } = useAuth();
   const navigate = useNavigate();
+  const cardNavigate = useCardNavigate();
 
   const { data: analytics, isLoading, error } = useQuery({
     queryKey: ['dashboard-analytics', activeOrg?.id],
@@ -55,6 +57,11 @@ export function DashboardPage() {
       <div className="space-y-5">
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
           {[1, 2, 3, 4].map((i) => (
+            <div key={i} className="h-28 rounded-xl bg-white/[0.06] animate-pulse border border-white/10" />
+          ))}
+        </div>
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+          {[5, 6, 7, 8].map((i) => (
             <div key={i} className="h-28 rounded-xl bg-white/[0.06] animate-pulse border border-white/10" />
           ))}
         </div>
@@ -122,10 +129,16 @@ export function DashboardPage() {
 
       {/* KPI Strip */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-        <GlassCard>
-          <div className="flex items-center justify-between text-xs text-slate-300">
+        <InteractiveGlassCard
+          ariaLabel="Open Fleet Vehicles"
+          onClick={() => cardNavigate('/app/vehicles', 'vehicles:read', 'Fleet Vehicles')}
+        >
+          <div className="flex items-center justify-between gap-2 text-xs text-slate-300">
             <span>Fleet Utilization</span>
-            <Truck className="w-4 h-4 text-emerald-400" />
+            <span className="flex items-center gap-1.5 shrink-0">
+              <Truck className="w-4 h-4 text-emerald-400" />
+              <ArrowUpRight className="w-3.5 h-3.5 text-slate-400 transition-transform duration-150 group-hover:text-white group-hover:translate-x-0.5 group-hover:-translate-y-0.5" />
+            </span>
           </div>
           <div className="mt-2 text-2xl font-extrabold font-mono-tabular text-white">
             {kpis?.utilizationRate ?? 0}%
@@ -133,12 +146,18 @@ export function DashboardPage() {
           <div className="mt-1 text-xs text-slate-400 font-mono-tabular">
             {kpis?.availableVehicles ?? 0} available · {kpis?.onTripVehicles ?? 0} on trip · {kpis?.maintenanceVehicles ?? 0} workshop
           </div>
-        </GlassCard>
+        </InteractiveGlassCard>
 
-        <GlassCard>
-          <div className="flex items-center justify-between text-xs text-slate-300">
+        <InteractiveGlassCard
+          ariaLabel="Open Operational Expenses"
+          onClick={() => cardNavigate('/app/expenses', 'expenses:read', 'Operational Expenses')}
+        >
+          <div className="flex items-center justify-between gap-2 text-xs text-slate-300">
             <span>Operational Spend</span>
-            <span className="font-mono-tabular text-amber-400 font-semibold">{currency}</span>
+            <span className="flex items-center gap-1.5 shrink-0">
+              <span className="font-mono-tabular text-amber-400 font-semibold">{currency}</span>
+              <ArrowUpRight className="w-3.5 h-3.5 text-slate-400 transition-transform duration-150 group-hover:text-white group-hover:translate-x-0.5 group-hover:-translate-y-0.5" />
+            </span>
           </div>
           <div className="mt-2 text-2xl font-extrabold font-mono-tabular text-white">
             {formatMoney(kpis?.totalOperationalExpenditure ?? 0, currency)}
@@ -146,12 +165,18 @@ export function DashboardPage() {
           <div className="mt-1 text-xs text-slate-400 font-mono-tabular">
             Fuel {formatMoney(kpis?.fuelExpenditure ?? 0, currency)}
           </div>
-        </GlassCard>
+        </InteractiveGlassCard>
 
-        <GlassCard>
-          <div className="flex items-center justify-between text-xs text-slate-300">
+        <InteractiveGlassCard
+          ariaLabel="Open Trips and Dispatch"
+          onClick={() => cardNavigate('/app/trips', 'trips:read', 'Trips & Dispatch')}
+        >
+          <div className="flex items-center justify-between gap-2 text-xs text-slate-300">
             <span>Dispatch &amp; Distance</span>
-            <Route className="w-4 h-4 text-sky-400" />
+            <span className="flex items-center gap-1.5 shrink-0">
+              <Route className="w-4 h-4 text-sky-400" />
+              <ArrowUpRight className="w-3.5 h-3.5 text-slate-400 transition-transform duration-150 group-hover:text-white group-hover:translate-x-0.5 group-hover:-translate-y-0.5" />
+            </span>
           </div>
           <div className="mt-2 text-2xl font-extrabold font-mono-tabular text-white">
             {(kpis?.totalDistanceKm ?? 0).toLocaleString()} km
@@ -159,12 +184,22 @@ export function DashboardPage() {
           <div className="mt-1 text-xs text-slate-400 font-mono-tabular">
             {kpis?.activeTrips ?? 0} active · {kpis?.completedTrips ?? 0} completed
           </div>
-        </GlassCard>
+        </InteractiveGlassCard>
 
-        <GlassCard>
-          <div className="flex items-center justify-between text-xs text-slate-300">
+        <InteractiveGlassCard
+          ariaLabel={analytics?.fuelAnomaliesCount > 0 ? 'Inspect Fuel Anomalies' : 'Open Drivers'}
+          onClick={() =>
+            analytics?.fuelAnomaliesCount > 0
+              ? cardNavigate('/app/fuel', 'fuel:read', 'Fuel Control')
+              : cardNavigate('/app/drivers', 'drivers:read', 'Drivers')
+          }
+        >
+          <div className="flex items-center justify-between gap-2 text-xs text-slate-300">
             <span>Drivers &amp; Anomalies</span>
-            <Users className="w-4 h-4 text-slate-300" />
+            <span className="flex items-center gap-1.5 shrink-0">
+              <Users className="w-4 h-4 text-slate-300" />
+              <ArrowUpRight className="w-3.5 h-3.5 text-slate-400 transition-transform duration-150 group-hover:text-white group-hover:translate-x-0.5 group-hover:-translate-y-0.5" />
+            </span>
           </div>
           <div className="mt-2 text-2xl font-extrabold font-mono-tabular text-white">
             {kpis?.totalDrivers ?? 0} Drivers
@@ -178,17 +213,95 @@ export function DashboardPage() {
               <span className="text-emerald-400 font-semibold">No active fuel anomalies</span>
             )}
           </div>
-        </GlassCard>
+        </InteractiveGlassCard>
+      </div>
+
+      {/* Operational Summary KPI Row */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+        {[
+          {
+            key: 'active-vehicles',
+            label: 'Active Vehicles',
+            value: (kpis?.activeVehicles ?? 0).toLocaleString(),
+            subtext: `${kpis?.totalVehicles ?? 0} total · ${kpis?.maintenanceVehicles ?? 0} workshop`,
+            to: '/app/vehicles',
+            permission: 'vehicles:read' as const,
+            permissionLabel: 'Fleet Vehicles',
+            icon: Truck,
+            iconTone: 'text-emerald-400',
+          },
+          {
+            key: 'fuel-month',
+            label: 'Fuel Consumption This Month',
+            value: `${Number(kpis?.fuelLitresThisMonth ?? 0).toLocaleString(undefined, { maximumFractionDigits: 1 })} L`,
+            subtext: `${formatMoney(kpis?.fuelExpenditureThisMonth ?? 0, currency)} · ${kpis?.fuelTransactionsThisMonth ?? 0} fills`,
+            to: '/app/fuel',
+            permission: 'fuel:read' as const,
+            permissionLabel: 'Fuel Control',
+            icon: Fuel,
+            iconTone: 'text-amber-400',
+          },
+          {
+            key: 'upcoming-maintenance',
+            label: 'Upcoming Maintenance Tasks',
+            value: (kpis?.upcomingMaintenanceTasks ?? 0).toLocaleString(),
+            subtext: `${kpis?.scheduledMaintenanceCount ?? 0} scheduled · ${kpis?.openMaintenanceCount ?? 0} open workshop`,
+            to: '/app/maintenance',
+            permission: 'maintenance:read' as const,
+            permissionLabel: 'Maintenance & Workshop',
+            icon: Wrench,
+            iconTone: (kpis?.upcomingMaintenanceTasks ?? 0) > 0 ? 'text-rose-400' : 'text-emerald-400',
+          },
+          {
+            key: 'total-trips',
+            label: 'Total Trips',
+            value: (kpis?.totalTrips ?? 0).toLocaleString(),
+            subtext: `${kpis?.activeTrips ?? 0} active · ${kpis?.completedTrips ?? 0} completed`,
+            to: '/app/trips',
+            permission: 'trips:read' as const,
+            permissionLabel: 'Trips & Dispatch',
+            icon: ClipboardList,
+            iconTone: 'text-sky-400',
+          },
+        ].map((card) => {
+          const IconComponent = card.icon;
+          return (
+            <InteractiveGlassCard
+              key={card.key}
+              ariaLabel={`Open ${card.label}`}
+              onClick={() => cardNavigate(card.to, card.permission, card.permissionLabel)}
+            >
+              <div className="flex items-center justify-between gap-2 text-xs text-slate-300">
+                <span className="truncate">{card.label}</span>
+                <span className="flex items-center gap-1.5 shrink-0">
+                  <IconComponent className={`w-4 h-4 ${card.iconTone}`} />
+                  <ArrowUpRight className="w-3.5 h-3.5 text-slate-400 transition-transform duration-150 group-hover:text-white group-hover:translate-x-0.5 group-hover:-translate-y-0.5" />
+                </span>
+              </div>
+              <div className="mt-2 text-2xl font-extrabold font-mono-tabular text-white">
+                {card.value}
+              </div>
+              <div className="mt-1 text-xs text-slate-400 font-mono-tabular truncate">
+                {card.subtext}
+              </div>
+            </InteractiveGlassCard>
+          );
+        })}
       </div>
 
       {/* Charts Row */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-        <GlassCard className="lg:col-span-8">
+        <InteractiveGlassCard
+          className="lg:col-span-8"
+          ariaLabel="Open Analytics for Monthly Expenditure Trend"
+          onClick={() => cardNavigate('/app/analytics', 'analytics:read', 'Analytics')}
+        >
           <div className="flex items-center justify-between mb-4">
             <div>
               <h2 className="text-base font-bold text-white">Monthly Expenditure Trend</h2>
               <p className="text-xs text-slate-400">Aggregated from live PostgreSQL fuel, maintenance &amp; expense records</p>
             </div>
+            <ArrowUpRight className="w-4 h-4 text-slate-400 transition-transform duration-150 group-hover:text-white group-hover:translate-x-0.5 group-hover:-translate-y-0.5 shrink-0" />
           </div>
           {monthlySeries.length === 0 ? (
             <div className="h-64 flex items-center justify-center text-sm text-slate-400">
@@ -224,11 +337,20 @@ export function DashboardPage() {
               </ResponsiveContainer>
             </div>
           )}
-        </GlassCard>
+        </InteractiveGlassCard>
 
-        <GlassCard className="lg:col-span-4">
-          <h2 className="text-base font-bold text-white">Cost Breakdown</h2>
-          <p className="text-xs text-slate-400 mb-3">Approved operational spend by category</p>
+        <InteractiveGlassCard
+          className="lg:col-span-4"
+          ariaLabel="Open Operational Expenses for Cost Breakdown"
+          onClick={() => cardNavigate('/app/expenses', 'expenses:read', 'Operational Expenses')}
+        >
+          <div className="flex items-start justify-between gap-2 mb-3">
+            <div>
+              <h2 className="text-base font-bold text-white">Cost Breakdown</h2>
+              <p className="text-xs text-slate-400">Approved operational spend by category</p>
+            </div>
+            <ArrowUpRight className="w-4 h-4 text-slate-400 transition-transform duration-150 group-hover:text-white group-hover:translate-x-0.5 group-hover:-translate-y-0.5 shrink-0 mt-0.5" />
+          </div>
           {breakdown.length === 0 ? (
             <div className="h-64 flex items-center justify-center text-sm text-slate-400">
               No expense categories recorded.
@@ -267,12 +389,16 @@ export function DashboardPage() {
               </div>
             </>
           )}
-        </GlassCard>
+        </InteractiveGlassCard>
       </div>
 
       {/* Bottom Split: Recent Trips + Live Alerts */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-        <GlassCard className="lg:col-span-7">
+        <InteractiveGlassCard
+          className="lg:col-span-7"
+          ariaLabel="Open Active and Recent Dispatch Trips"
+          onClick={() => cardNavigate('/app/trips', 'trips:read', 'Trips & Dispatch')}
+        >
           <div className="flex items-center justify-between mb-4">
             <h2 className="text-base font-bold text-white">Active &amp; Recent Dispatch Trips</h2>
             <Link to="/app/trips" className="text-xs font-semibold text-emerald-400 hover:text-emerald-300 hover:underline flex items-center gap-1">
@@ -294,7 +420,14 @@ export function DashboardPage() {
                 </thead>
                 <tbody>
                   {recentTrips.map((t) => (
-                    <tr key={t.id} className="border-b border-white/10 hover:bg-white/[0.05]">
+                    <tr
+                      key={t.id}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        cardNavigate(`/app/trips/${t.id}`, 'trips:read', 'Trips & Dispatch');
+                      }}
+                      className="border-b border-white/10 hover:bg-white/[0.06] cursor-pointer transition-colors"
+                    >
                       <td className="py-2.5 pr-3 font-mono-tabular font-semibold">
                         <Link to={`/app/trips/${t.id}`} className="text-emerald-400 hover:text-emerald-300 hover:underline">
                           {t.tripCode}
@@ -315,9 +448,13 @@ export function DashboardPage() {
               </table>
             </div>
           )}
-        </GlassCard>
+        </InteractiveGlassCard>
 
-        <GlassCard className="lg:col-span-5">
+        <InteractiveGlassCard
+          className="lg:col-span-5"
+          ariaLabel="Open Notification Center"
+          onClick={() => cardNavigate('/app/notifications')}
+        >
           <div className="flex items-center justify-between mb-4">
             <h2 className="text-base font-bold text-white">Compliance &amp; System Alerts</h2>
             <Link to="/app/notifications" className="text-xs font-semibold text-emerald-400 hover:text-emerald-300 hover:underline">
@@ -332,20 +469,39 @@ export function DashboardPage() {
           ) : (
             <div className="space-y-3">
               {alerts.map((n) => (
-                <div key={n.id} className="p-3 rounded-lg bg-white/[0.04] border border-white/12">
+                <div
+                  key={n.id}
+                  role="button"
+                  tabIndex={0}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    cardNavigate(resolveEntityRoute(n.entityType, n.entityId));
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      cardNavigate(resolveEntityRoute(n.entityType, n.entityId));
+                    }
+                  }}
+                  className="p-3 rounded-lg bg-white/[0.04] border border-white/12 hover:bg-white/[0.08] hover:border-white/25 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400"
+                >
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-xs font-semibold text-white flex items-center gap-1.5">
                       <Bell className="w-3.5 h-3.5 text-amber-400" />
                       {n.title}
                     </span>
-                    <StatusText status={n.severity} />
+                    <span className="flex items-center gap-1.5 shrink-0">
+                      <StatusText status={n.severity} />
+                      <ArrowUpRight className="w-3.5 h-3.5 text-slate-400" />
+                    </span>
                   </div>
                   <p className="text-xs text-slate-300 mt-1">{n.message}</p>
                 </div>
               ))}
             </div>
           )}
-        </GlassCard>
+        </InteractiveGlassCard>
       </div>
     </div>
   );

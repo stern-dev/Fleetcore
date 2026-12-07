@@ -1,9 +1,22 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
+import { useLocation } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
-import { AlertTriangle, Check, Fuel, Plus, Receipt, X } from 'lucide-react';
+import { AlertTriangle, Check, Fuel, Link2, Plus, Printer, Receipt, X } from 'lucide-react';
 import { useAuth } from '../context/AuthContext.tsx';
 import { formatMoney } from '../shared/rbac.ts';
+import {
+  resolveVehicleDispatchPrefill,
+  validateMonotonicOdometer,
+  type DispatchPrefillVehicle,
+} from '../shared/fleetIntegrity.ts';
+import {
+  buildExpenseReceipt,
+  buildFuelReceipt,
+  type ReceiptDocument,
+} from '../shared/receipts.ts';
+import { invalidateFleetOdometerQueries } from '../lib/fleetSync.ts';
+import { ReceiptPreviewModal } from '../components/ReceiptPreviewModal.tsx';
 import {
   Button,
   EmptyState,
@@ -17,14 +30,29 @@ import {
 
 export function FuelExpensesPage() {
   const { activeOrg, apiFetch, can } = useAuth();
+  const location = useLocation();
   const qc = useQueryClient();
-  const [tab, setTab] = useState<'fuel' | 'expenses'>('fuel');
+  const [tab, setTab] = useState<'fuel' | 'expenses'>(() =>
+    location.pathname.endsWith('/expenses') ? 'expenses' : 'fuel'
+  );
+
+  useEffect(() => {
+    if (location.pathname.endsWith('/expenses')) {
+      setTab('expenses');
+    } else if (location.pathname.endsWith('/fuel')) {
+      setTab('fuel');
+    }
+  }, [location.pathname]);
   const [fuelModal, setFuelModal] = useState(false);
   const [expenseModal, setExpenseModal] = useState(false);
+  const [activeReceipt, setActiveReceipt] = useState<ReceiptDocument | null>(null);
 
   // Fuel state
   const [fVehicleId, setFVehicleId] = useState('');
   const [fDriverId, setFDriverId] = useState('');
+  const [fTripId, setFTripId] = useState('');
+  const [fTripLabel, setFTripLabel] = useState<string | null>(null);
+  const [fPrefillHint, setFPrefillHint] = useState<string | null>(null);
   const [fStation, setFStation] = useState('TotalEnergies Mombasa Rd');
   const [fType, setFType] = useState('Diesel');
   const [fLitres, setFLitres] = useState('');
@@ -36,6 +64,10 @@ export function FuelExpensesPage() {
   const [eAmount, setEAmount] = useState('');
   const [eDate, setEDate] = useState(() => new Date().toISOString().slice(0, 10));
   const [eVehicleId, setEVehicleId] = useState('');
+  const [eDriverId, setEDriverId] = useState('');
+  const [eTripId, setETripId] = useState('');
+  const [eTripLabel, setETripLabel] = useState<string | null>(null);
+  const [ePrefillHint, setEPrefillHint] = useState<string | null>(null);
   const [eDesc, setEDesc] = useState('');
 
   const { data: fuelData } = useQuery({
@@ -62,6 +94,68 @@ export function FuelExpensesPage() {
     enabled: Boolean(activeOrg?.id),
   });
 
+  const vehiclesList: DispatchPrefillVehicle[] = vehData?.vehicles || [];
+  const selectedFuelVehicle = vehiclesList.find((v) => v.id === fVehicleId) || null;
+  const fuelOdoCheck =
+    selectedFuelVehicle && fOdo !== ''
+      ? validateMonotonicOdometer(Number(fOdo), Number(selectedFuelVehicle.currentOdometerKm || 0))
+      : null;
+
+  const handleFuelVehicleChange = (nextVehicleId: string) => {
+    setFVehicleId(nextVehicleId);
+    const veh = vehiclesList.find((v) => v.id === nextVehicleId) || null;
+    const prefill = resolveVehicleDispatchPrefill(veh);
+
+    setFDriverId(prefill.driverId);
+    setFTripId(prefill.tripId);
+    setFType(prefill.fuelType);
+    setFOdo(prefill.odometerKm);
+
+    if (prefill.tripCode) {
+      setFTripLabel(`${prefill.tripCode} · ${prefill.tripDestination} (${prefill.tripStatus})`);
+    } else {
+      setFTripLabel(null);
+    }
+
+    if (prefill.source === 'ACTIVE_TRIP') {
+      setFPrefillHint(
+        `Prefilled from active trip ${prefill.tripCode} (${prefill.driverName || 'Assigned driver'})`
+      );
+    } else if (prefill.source === 'VEHICLE_ASSIGNMENT') {
+      setFPrefillHint(
+        `Prefilled from current vehicle assignment (${prefill.driverName || 'Assigned driver'})`
+      );
+    } else {
+      setFPrefillHint(null);
+    }
+  };
+
+  const handleExpenseVehicleChange = (nextVehicleId: string) => {
+    setEVehicleId(nextVehicleId);
+    const veh = vehiclesList.find((v) => v.id === nextVehicleId) || null;
+    const prefill = resolveVehicleDispatchPrefill(veh);
+
+    setEDriverId(prefill.driverId);
+    setETripId(prefill.tripId);
+    if (prefill.tripCode) {
+      setETripLabel(`${prefill.tripCode} · ${prefill.tripDestination} (${prefill.tripStatus})`);
+    } else {
+      setETripLabel(null);
+    }
+
+    if (prefill.source === 'ACTIVE_TRIP') {
+      setEPrefillHint(
+        `Prefilled from active trip ${prefill.tripCode} (${prefill.driverName || 'Assigned driver'})`
+      );
+    } else if (prefill.source === 'VEHICLE_ASSIGNMENT') {
+      setEPrefillHint(
+        `Prefilled from current vehicle assignment (${prefill.driverName || 'Assigned driver'})`
+      );
+    } else {
+      setEPrefillHint(null);
+    }
+  };
+
   const createFuel = useMutation({
     mutationFn: () =>
       apiFetch('/fuel', {
@@ -69,6 +163,7 @@ export function FuelExpensesPage() {
         body: JSON.stringify({
           vehicleId: fVehicleId,
           driverId: fDriverId || null,
+          tripId: fTripId || null,
           station: fStation,
           fuelType: fType,
           litres: Number(fLitres),
@@ -80,10 +175,17 @@ export function FuelExpensesPage() {
       toast.success(
         res.transaction?.isAnomaly
           ? 'Fuel logged — efficiency anomaly flagged for review'
-          : 'Fuel transaction recorded'
+          : 'Fuel transaction recorded & vehicle odometer synced'
       );
-      qc.invalidateQueries({ queryKey: ['fuel-logs'] });
+      invalidateFleetOdometerQueries(qc);
       setFuelModal(false);
+      setFVehicleId('');
+      setFDriverId('');
+      setFTripId('');
+      setFTripLabel(null);
+      setFPrefillHint(null);
+      setFLitres('');
+      setFOdo('');
     },
     onError: (err: Error) => toast.error(err.message),
   });
@@ -108,13 +210,20 @@ export function FuelExpensesPage() {
           currency: activeOrg?.currency || 'KES',
           expenseDate: eDate,
           vehicleId: eVehicleId || null,
+          driverId: eDriverId || null,
+          tripId: eTripId || null,
           description: eDesc,
         }),
       }),
     onSuccess: () => {
       toast.success('Expense submitted for approval');
-      qc.invalidateQueries({ queryKey: ['expenses-list'] });
+      invalidateFleetOdometerQueries(qc);
       setExpenseModal(false);
+      setEVehicleId('');
+      setEDriverId('');
+      setETripId('');
+      setETripLabel(null);
+      setEPrefillHint(null);
       setEDesc('');
       setEAmount('');
     },
@@ -199,14 +308,19 @@ export function FuelExpensesPage() {
                     <th className="py-3 px-4 font-semibold text-right">Efficiency / Cost</th>
                     <th className="py-3 px-4 font-semibold text-right">Total</th>
                     <th className="py-3 px-4 font-semibold">Status</th>
-                    <th className="py-3 px-4 font-semibold text-right">Review</th>
+                    <th className="py-3 px-4 font-semibold text-right">Actions</th>
                   </tr>
                 </thead>
                 <tbody>
                   {fuelRows.map((f) => (
                     <tr key={f.id} className="border-b border-white/10 hover:bg-white/[0.04]">
                       <td className="py-3 px-4">
-                        <div className="font-mono-tabular font-bold text-emerald-400">{f.vehicleReg}</div>
+                        <div className="font-mono-tabular font-bold text-emerald-400">
+                          {f.vehicleReg}
+                          {f.tripCode ? (
+                            <span className="text-sky-400 font-normal"> · {f.tripCode}</span>
+                          ) : null}
+                        </div>
                         <div className="text-slate-300">{f.station} · {f.driverName || 'Unlinked'}</div>
                         {f.isAnomaly && (
                           <div className="text-[11px] text-rose-400 font-semibold mt-0.5 flex items-center gap-1">
@@ -224,25 +338,43 @@ export function FuelExpensesPage() {
                         {formatMoney(f.totalAmount, currency)}
                       </td>
                       <td className="py-3 px-4"><StatusText status={f.status} /></td>
-                      <td className="py-3 px-4 text-right">
-                        {f.status === 'PENDING' && can('fuel:approve') && (
-                          <div className="inline-flex gap-1">
-                            <button
-                              onClick={() => reviewFuel.mutate({ id: f.id, status: 'APPROVED' })}
-                              className="p-1.5 rounded bg-emerald-500/15 text-emerald-400 hover:bg-emerald-500/25 cursor-pointer"
-                              title="Approve"
-                            >
-                              <Check className="w-3.5 h-3.5" />
-                            </button>
-                            <button
-                              onClick={() => reviewFuel.mutate({ id: f.id, status: 'REJECTED' })}
-                              className="p-1.5 rounded bg-rose-500/15 text-rose-400 hover:bg-rose-500/25 cursor-pointer"
-                              title="Reject"
-                            >
-                              <X className="w-3.5 h-3.5" />
-                            </button>
-                          </div>
-                        )}
+                      <td className="py-3 px-4 text-right whitespace-nowrap">
+                        <div className="inline-flex items-center gap-1.5 justify-end">
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            onClick={() =>
+                              setActiveReceipt(
+                                buildFuelReceipt({
+                                  tx: f,
+                                  organizationName: activeOrg?.name || 'FleetCore Workspace',
+                                  currency,
+                                })
+                              )
+                            }
+                          >
+                            <Printer className="w-3.5 h-3.5" />
+                            <span>Slip</span>
+                          </Button>
+                          {f.status === 'PENDING' && can('fuel:approve') && (
+                            <div className="inline-flex gap-1">
+                              <button
+                                onClick={() => reviewFuel.mutate({ id: f.id, status: 'APPROVED' })}
+                                className="p-1.5 rounded bg-emerald-500/15 text-emerald-400 hover:bg-emerald-500/25 cursor-pointer"
+                                title="Approve"
+                              >
+                                <Check className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                onClick={() => reviewFuel.mutate({ id: f.id, status: 'REJECTED' })}
+                                className="p-1.5 rounded bg-rose-500/15 text-rose-400 hover:bg-rose-500/25 cursor-pointer"
+                                title="Reject"
+                              >
+                                <X className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          )}
+                        </div>
                       </td>
                     </tr>
                   ))}
@@ -264,7 +396,7 @@ export function FuelExpensesPage() {
                   <th className="py-3 px-4 font-semibold">Vehicle / Trip</th>
                   <th className="py-3 px-4 font-semibold text-right">Amount</th>
                   <th className="py-3 px-4 font-semibold">Status</th>
-                  <th className="py-3 px-4 font-semibold text-right">Approval</th>
+                  <th className="py-3 px-4 font-semibold text-right">Actions</th>
                 </tr>
               </thead>
               <tbody>
@@ -287,28 +419,46 @@ export function FuelExpensesPage() {
                       {formatMoney(e.amount, e.currency)}
                     </td>
                     <td className="py-3 px-4"><StatusText status={e.status} /></td>
-                    <td className="py-3 px-4 text-right">
-                      {e.status === 'PENDING' && can('expenses:approve') && (
-                        <div className="inline-flex gap-1">
-                          <button
-                            onClick={() => reviewExpense.mutate({ id: e.id, status: 'APPROVED' })}
-                            className="p-1.5 rounded bg-emerald-500/15 text-emerald-400 hover:bg-emerald-500/25 cursor-pointer"
-                            title="Approve"
-                          >
-                            <Check className="w-3.5 h-3.5" />
-                          </button>
-                          <button
-                            onClick={() => {
-                              const r = prompt('Enter rejection reason:');
-                              if (r) reviewExpense.mutate({ id: e.id, status: 'REJECTED', rejectionReason: r });
-                            }}
-                            className="p-1.5 rounded bg-rose-500/15 text-rose-400 hover:bg-rose-500/25 cursor-pointer"
-                            title="Reject"
-                          >
-                            <X className="w-3.5 h-3.5" />
-                          </button>
-                        </div>
-                      )}
+                    <td className="py-3 px-4 text-right whitespace-nowrap">
+                      <div className="inline-flex items-center gap-1.5 justify-end">
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          onClick={() =>
+                            setActiveReceipt(
+                              buildExpenseReceipt({
+                                expense: e,
+                                organizationName: activeOrg?.name || 'FleetCore Workspace',
+                                currency: e.currency || currency,
+                              })
+                            )
+                          }
+                        >
+                          <Printer className="w-3.5 h-3.5" />
+                          <span>Voucher</span>
+                        </Button>
+                        {e.status === 'PENDING' && can('expenses:approve') && (
+                          <div className="inline-flex gap-1">
+                            <button
+                              onClick={() => reviewExpense.mutate({ id: e.id, status: 'APPROVED' })}
+                              className="p-1.5 rounded bg-emerald-500/15 text-emerald-400 hover:bg-emerald-500/25 cursor-pointer"
+                              title="Approve"
+                            >
+                              <Check className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              onClick={() => {
+                                const r = prompt('Enter rejection reason:');
+                                if (r) reviewExpense.mutate({ id: e.id, status: 'REJECTED', rejectionReason: r });
+                              }}
+                              className="p-1.5 rounded bg-rose-500/15 text-rose-400 hover:bg-rose-500/25 cursor-pointer"
+                              title="Reject"
+                            >
+                              <X className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        )}
+                      </div>
                     </td>
                   </tr>
                 ))}
@@ -323,6 +473,7 @@ export function FuelExpensesPage() {
         <form
           onSubmit={(e) => {
             e.preventDefault();
+            if (fuelOdoCheck && !fuelOdoCheck.valid) return;
             createFuel.mutate();
           }}
           className="space-y-3"
@@ -330,17 +481,21 @@ export function FuelExpensesPage() {
           <div className="grid grid-cols-2 gap-3">
             <div>
               <FieldLabel>Vehicle</FieldLabel>
-              <SelectInput required value={fVehicleId} onChange={(e) => setFVehicleId(e.target.value)}>
+              <SelectInput
+                required
+                value={fVehicleId}
+                onChange={(e) => handleFuelVehicleChange(e.target.value)}
+              >
                 <option value="">Select vehicle...</option>
                 {(vehData?.vehicles || []).map((v) => (
                   <option key={v.id} value={v.id}>
-                    {v.registrationNumber} ({v.currentOdometerKm} km)
+                    {v.registrationNumber} ({Number(v.currentOdometerKm || 0).toLocaleString()} km)
                   </option>
                 ))}
               </SelectInput>
             </div>
             <div>
-              <FieldLabel>Driver</FieldLabel>
+              <FieldLabel>Driver (Auto-prefilled, editable)</FieldLabel>
               <SelectInput value={fDriverId} onChange={(e) => setFDriverId(e.target.value)}>
                 <option value="">Optional...</option>
                 {(drvData?.drivers || []).map((d) => (
@@ -349,6 +504,30 @@ export function FuelExpensesPage() {
               </SelectInput>
             </div>
           </div>
+
+          {(fPrefillHint || fTripLabel) && (
+            <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-lg bg-emerald-500/10 border border-emerald-400/25 text-xs text-slate-200">
+              <div className="flex items-center gap-1.5 min-w-0">
+                <Link2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                <span className="truncate">
+                  {fTripLabel ? `Linked Trip ${fTripLabel}` : fPrefillHint}
+                </span>
+              </div>
+              {fTripId && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setFTripId('');
+                    setFTripLabel(null);
+                  }}
+                  className="text-[11px] font-medium text-slate-300 hover:text-white underline cursor-pointer shrink-0"
+                >
+                  Unlink trip
+                </button>
+              )}
+            </div>
+          )}
+
           <div className="grid grid-cols-2 gap-3">
             <div>
               <FieldLabel>Fuel Station</FieldLabel>
@@ -359,6 +538,8 @@ export function FuelExpensesPage() {
               <SelectInput value={fType} onChange={(e) => setFType(e.target.value)}>
                 <option value="Diesel">Diesel</option>
                 <option value="Petrol">Petrol</option>
+                <option value="Hybrid">Hybrid</option>
+                <option value="Electric">Electric</option>
               </SelectInput>
             </div>
           </div>
@@ -373,12 +554,27 @@ export function FuelExpensesPage() {
             </div>
             <div>
               <FieldLabel>Odometer (km)</FieldLabel>
-              <Input type="number" required value={fOdo} onChange={(e) => setFOdo(e.target.value)} />
+              <Input
+                type="number"
+                required
+                min={selectedFuelVehicle?.currentOdometerKm ?? 0}
+                value={fOdo}
+                onChange={(e) => setFOdo(e.target.value)}
+              />
             </div>
           </div>
+          {fuelOdoCheck && !fuelOdoCheck.valid && (
+            <p className="text-xs text-rose-400">{fuelOdoCheck.reason}</p>
+          )}
           <div className="flex justify-end gap-2 pt-2">
             <Button variant="ghost" onClick={() => setFuelModal(false)}>Cancel</Button>
-            <Button type="submit" variant="emerald" disabled={createFuel.isPending}>Submit Fuel Log</Button>
+            <Button
+              type="submit"
+              variant="emerald"
+              disabled={createFuel.isPending || Boolean(fuelOdoCheck && !fuelOdoCheck.valid)}
+            >
+              Submit Fuel Log
+            </Button>
           </div>
         </form>
       </Modal>
@@ -412,21 +608,55 @@ export function FuelExpensesPage() {
               <Input type="number" step="0.01" required value={eAmount} onChange={(e) => setEAmount(e.target.value)} />
             </div>
           </div>
-          <div className="grid grid-cols-2 gap-3">
+          <div className="grid grid-cols-3 gap-3">
             <div>
               <FieldLabel>Date</FieldLabel>
               <Input type="date" required value={eDate} onChange={(e) => setEDate(e.target.value)} />
             </div>
             <div>
               <FieldLabel>Vehicle (Optional)</FieldLabel>
-              <SelectInput value={eVehicleId} onChange={(e) => setEVehicleId(e.target.value)}>
+              <SelectInput
+                value={eVehicleId}
+                onChange={(e) => handleExpenseVehicleChange(e.target.value)}
+              >
                 <option value="">General Fleet</option>
                 {(vehData?.vehicles || []).map((v) => (
                   <option key={v.id} value={v.id}>{v.registrationNumber}</option>
                 ))}
               </SelectInput>
             </div>
+            <div>
+              <FieldLabel>Driver (Auto-prefilled)</FieldLabel>
+              <SelectInput value={eDriverId} onChange={(e) => setEDriverId(e.target.value)}>
+                <option value="">None / General</option>
+                {(drvData?.drivers || []).map((d) => (
+                  <option key={d.id} value={d.id}>{d.fullName}</option>
+                ))}
+              </SelectInput>
+            </div>
           </div>
+          {(ePrefillHint || eTripLabel) && (
+            <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-lg bg-emerald-500/10 border border-emerald-400/25 text-xs text-slate-200">
+              <div className="flex items-center gap-1.5 min-w-0">
+                <Link2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                <span className="truncate">
+                  {eTripLabel ? `Linked Trip ${eTripLabel}` : ePrefillHint}
+                </span>
+              </div>
+              {eTripId && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setETripId('');
+                    setETripLabel(null);
+                  }}
+                  className="text-[11px] font-medium text-slate-300 hover:text-white underline cursor-pointer shrink-0"
+                >
+                  Unlink trip
+                </button>
+              )}
+            </div>
+          )}
           <div>
             <FieldLabel>Description</FieldLabel>
             <Input required value={eDesc} onChange={(e) => setEDesc(e.target.value)} placeholder="e.g. Nairobi Expressway toll" />
@@ -437,6 +667,8 @@ export function FuelExpensesPage() {
           </div>
         </form>
       </Modal>
+
+      <ReceiptPreviewModal receipt={activeReceipt} onClose={() => setActiveReceipt(null)} />
     </div>
   );
 }

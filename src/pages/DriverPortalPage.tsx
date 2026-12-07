@@ -2,17 +2,57 @@ import React, { useState } from 'react';
 import { Link } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
-import { AlertTriangle, ClipboardCheck, Fuel, LayoutDashboard, Play, Route } from 'lucide-react';
+import {
+  AlertTriangle,
+  ArrowUpRight,
+  CheckCircle2,
+  ClipboardCheck,
+  Fuel,
+  LayoutDashboard,
+  LayoutGrid,
+  Play,
+  Printer,
+  Route,
+  ShieldAlert,
+} from 'lucide-react';
 import { useAuth } from '../context/AuthContext.tsx';
-import { Button, FieldLabel, GlassCard, Input, MaasaiDivider, SelectInput, StatusText } from '../components/ui/primitives.tsx';
+import { useCardNavigate } from '../lib/navigation.ts';
+import { formatMoney } from '../shared/rbac.ts';
+import {
+  resolveVehicleDispatchPrefill,
+  validateMonotonicOdometer,
+} from '../shared/fleetIntegrity.ts';
+import {
+  buildFuelReceipt,
+  buildInspectionReceipt,
+  buildTripReceipt,
+  type ReceiptDocument,
+} from '../shared/receipts.ts';
+import { buildDriverPortalSummary } from '../shared/driverPortalSummary.ts';
+import { invalidateFleetOdometerQueries } from '../lib/fleetSync.ts';
+import { ReceiptPreviewModal } from '../components/ReceiptPreviewModal.tsx';
+import {
+  Button,
+  EmptyState,
+  FieldLabel,
+  GlassCard,
+  Input,
+  InteractiveGlassCard,
+  MaasaiDivider,
+  SelectInput,
+  StatusText,
+} from '../components/ui/primitives.tsx';
 
 export function DriverPortalPage() {
-  const { user, activeOrg, apiFetch } = useAuth();
+  const { user, activeOrg, apiFetch, can } = useAuth();
+  const cardNavigate = useCardNavigate();
   const qc = useQueryClient();
-  const [activeTab, setActiveTab] = useState<'trips' | 'inspect' | 'fuel' | 'incident'>('trips');
+  const [activeTab, setActiveTab] = useState<'summary' | 'trips' | 'inspect' | 'fuel' | 'incident'>('summary');
+  const [activeReceipt, setActiveReceipt] = useState<ReceiptDocument | null>(null);
+  const [lastSubmittedReceipt, setLastSubmittedReceipt] = useState<ReceiptDocument | null>(null);
 
   const [selectedVehicle, setSelectedVehicle] = useState('');
-  const [odo, setOdo] = useState('68500');
+  const [odo, setOdo] = useState('');
   const [station, setStation] = useState('TotalEnergies Mombasa Rd');
   const [litres, setLitres] = useState('');
   const [unitPrice, setUnitPrice] = useState('171.50');
@@ -35,6 +75,49 @@ export function DriverPortalPage() {
     enabled: Boolean(activeOrg?.id),
   });
 
+  const { data: driversData } = useQuery({
+    queryKey: ['driver-drivers', activeOrg?.id],
+    queryFn: () => apiFetch<{ drivers: any[] }>('/drivers'),
+    enabled: Boolean(activeOrg?.id) && can('drivers:read'),
+  });
+
+  const { data: inspData } = useQuery({
+    queryKey: ['inspections', activeOrg?.id],
+    queryFn: () => apiFetch<{ inspections: any[]; incidents: any[] }>('/inspections'),
+    enabled: Boolean(activeOrg?.id) && can('inspections:read'),
+  });
+
+  const { data: fuelData } = useQuery({
+    queryKey: ['fuel-logs', activeOrg?.id],
+    queryFn: () => apiFetch<{ transactions: any[] }>('/fuel'),
+    enabled: Boolean(activeOrg?.id) && can('fuel:read'),
+  });
+
+  const vehicles = vehData?.vehicles || [];
+  const activeVehicleObj = vehicles.find((v) => v.id === selectedVehicle) || null;
+  const dispatchPrefill = resolveVehicleDispatchPrefill(activeVehicleObj);
+  const odoCheck =
+    activeVehicleObj && odo !== ''
+      ? validateMonotonicOdometer(Number(odo), Number(activeVehicleObj.currentOdometerKm || 0))
+      : null;
+
+  const handleSelectVehicle = (nextVehId: string) => {
+    setSelectedVehicle(nextVehId);
+    const veh = vehicles.find((v) => v.id === nextVehId) || null;
+    const prefill = resolveVehicleDispatchPrefill(veh);
+    setOdo(prefill.odometerKm);
+  };
+
+  const openInspectionForVehicle = (vehicleId?: string | null) => {
+    if (vehicleId) handleSelectVehicle(vehicleId);
+    setActiveTab('inspect');
+  };
+
+  const openFuelForVehicle = (vehicleId?: string | null) => {
+    if (vehicleId) handleSelectVehicle(vehicleId);
+    setActiveTab('fuel');
+  };
+
   const tripAction = useMutation({
     mutationFn: ({ id, targetStatus, startOdometerKm, endOdometerKm }: any) =>
       apiFetch(`/trips/${id}/transition`, {
@@ -43,7 +126,7 @@ export function DriverPortalPage() {
       }),
     onSuccess: () => {
       toast.success('Trip status updated');
-      qc.invalidateQueries({ queryKey: ['driver-trips'] });
+      invalidateFleetOdometerQueries(qc);
     },
     onError: (err: Error) => toast.error(err.message),
   });
@@ -54,6 +137,8 @@ export function DriverPortalPage() {
         method: 'POST',
         body: JSON.stringify({
           vehicleId: selectedVehicle,
+          driverId: dispatchPrefill.driverId || null,
+          tripId: dispatchPrefill.tripId || null,
           inspectionType: 'PRE_TRIP',
           odometerKm: Number(odo),
           items: [
@@ -67,8 +152,23 @@ export function DriverPortalPage() {
       if (res.inspection?.hasCriticalFailure) {
         toast.error('Critical defect reported — dispatch blocked for safety');
       } else {
-        toast.success('Pre-trip inspection passed');
+        toast.success('Pre-trip inspection passed & odometer synced');
       }
+      if (res.inspection) {
+        setLastSubmittedReceipt(
+          buildInspectionReceipt({
+            inspection: {
+              ...res.inspection,
+              vehicleReg: activeVehicleObj?.registrationNumber,
+              vehicleModel: activeVehicleObj ? `${activeVehicleObj.make} ${activeVehicleObj.model}` : undefined,
+              driverName: dispatchPrefill.driverName || user?.fullName,
+            },
+            organizationName: activeOrg?.name || 'FleetCore Workspace',
+            currency: activeOrg?.currency || 'KES',
+          })
+        );
+      }
+      invalidateFleetOdometerQueries(qc);
     },
     onError: (err: Error) => toast.error(err.message),
   });
@@ -79,16 +179,33 @@ export function DriverPortalPage() {
         method: 'POST',
         body: JSON.stringify({
           vehicleId: selectedVehicle,
+          driverId: dispatchPrefill.driverId || null,
+          tripId: dispatchPrefill.tripId || null,
           station,
-          fuelType: 'Diesel',
+          fuelType: dispatchPrefill.fuelType,
           litres: Number(litres),
           unitPrice: Number(unitPrice),
           odometerKm: Number(odo),
         }),
       }),
-    onSuccess: () => {
-      toast.success('Fuel fill logged');
+    onSuccess: (res: any) => {
+      toast.success('Fuel fill logged & odometer synced');
+      if (res?.transaction) {
+        setLastSubmittedReceipt(
+          buildFuelReceipt({
+            tx: {
+              ...res.transaction,
+              vehicleReg: activeVehicleObj?.registrationNumber,
+              driverName: dispatchPrefill.driverName || user?.fullName,
+              tripCode: dispatchPrefill.tripCode || null,
+            },
+            organizationName: activeOrg?.name || 'FleetCore Workspace',
+            currency: activeOrg?.currency || 'KES',
+          })
+        );
+      }
       setLitres('');
+      invalidateFleetOdometerQueries(qc);
     },
     onError: (err: Error) => toast.error(err.message),
   });
@@ -115,7 +232,21 @@ export function DriverPortalPage() {
   });
 
   const trips = tripsData?.trips || [];
-  const vehicles = vehData?.vehicles || [];
+  const currency = activeOrg?.currency || 'KES';
+  const summary = buildDriverPortalSummary({
+    user,
+    drivers: driversData?.drivers || [],
+    trips,
+    vehicles,
+    inspections: inspData?.inspections || [],
+    fuelTransactions: fuelData?.transactions || [],
+  });
+
+  const primaryQuickVehicleId =
+    summary.pendingChecklists[0]?.vehicleId ||
+    summary.dailyRoutes.find((t) => t.vehicleId)?.vehicleId ||
+    vehicles[0]?.id ||
+    '';
 
   return (
     <div className="min-h-screen kenya-ambient-bg pb-24 lg:pb-8 text-slate-100">
@@ -132,9 +263,10 @@ export function DriverPortalPage() {
         <MaasaiDivider className="opacity-85" />
       </header>
 
-      <main className="max-w-5xl mx-auto p-4 sm:p-6 space-y-5">
+      <main className="max-w-6xl mx-auto p-4 sm:p-6 space-y-5">
         <div className="hidden lg:flex items-center gap-1.5 p-1 bg-white/[0.06] border border-white/12 rounded-xl w-fit backdrop-blur-md">
           {[
+            { id: 'summary', label: 'Summary' },
             { id: 'trips', label: 'Assigned Trips' },
             { id: 'inspect', label: 'Pre-Trip Check' },
             { id: 'fuel', label: 'Log Fuel' },
@@ -143,7 +275,7 @@ export function DriverPortalPage() {
             <button
               key={t.id}
               onClick={() => setActiveTab(t.id as any)}
-              className={`px-4 py-2 rounded-lg text-xs font-semibold cursor-pointer transition-colors ${
+              className={`px-4 py-2 rounded-lg text-xs font-semibold cursor-pointer transition-colors whitespace-nowrap shrink-0 ${
                 activeTab === t.id
                   ? 'bg-gradient-to-r from-[#006B3F] to-[#059669] text-white shadow'
                   : 'text-slate-300 hover:text-white'
@@ -154,12 +286,469 @@ export function DriverPortalPage() {
           ))}
         </div>
 
+        {activeTab === 'summary' && (
+          <div className="space-y-5">
+            {/* Shift Scope & Quick Launch Header */}
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div>
+                <h1 className="text-xl sm:text-2xl font-bold text-white font-display">
+                  Driver Shift Summary
+                </h1>
+                <p className="text-xs text-slate-300 mt-0.5">
+                  {summary.scopeMode === 'DRIVER_SCOPED' && summary.matchedDriver
+                    ? `Active Driver: ${summary.matchedDriver.fullName} · Licence ${summary.matchedDriver.licenceNumber}`
+                    : 'Manager Fleet Preview · Showing active organization routes, checklists, and fuel logs'}
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <Button
+                  variant="emerald"
+                  size="sm"
+                  onClick={() => openInspectionForVehicle(primaryQuickVehicleId)}
+                >
+                  <ClipboardCheck className="w-3.5 h-3.5" />
+                  <span>Pre-Trip Check</span>
+                </Button>
+                <Button
+                  variant="primary"
+                  size="sm"
+                  onClick={() => openFuelForVehicle(primaryQuickVehicleId)}
+                >
+                  <Fuel className="w-3.5 h-3.5" />
+                  <span>Log Fuel</span>
+                </Button>
+              </div>
+            </div>
+
+            {/* 4-Metric KPI Strip */}
+            <div className="grid grid-cols-2 md:grid-cols-4 gap-3 sm:gap-4">
+              <GlassCard className="p-4 space-y-1">
+                <div className="text-xs text-slate-400">Daily &amp; Active Routes</div>
+                <div className="text-2xl font-bold font-mono-tabular text-white">
+                  {summary.kpis.dailyRoutesCount}
+                </div>
+                <div className="text-xs text-sky-400 font-mono-tabular">
+                  {summary.kpis.activeInTransitCount} active or assigned
+                </div>
+              </GlassCard>
+
+              <GlassCard className="p-4 space-y-1">
+                <div className="text-xs text-slate-400">Pending Checklists</div>
+                <div
+                  className={`text-2xl font-bold font-mono-tabular ${
+                    summary.kpis.pendingChecklistsCount > 0 ? 'text-amber-400' : 'text-emerald-400'
+                  }`}
+                >
+                  {summary.kpis.pendingChecklistsCount}
+                </div>
+                <div className="text-xs text-slate-300">
+                  {summary.kpis.pendingChecklistsCount > 0 ? 'Pre-trip check due' : 'Assigned units cleared'}
+                </div>
+              </GlassCard>
+
+              <GlassCard className="p-4 space-y-1">
+                <div className="text-xs text-slate-400">Fuel Submissions</div>
+                <div className="text-2xl font-bold font-mono-tabular text-white">
+                  {summary.kpis.fuelSubmissionsCount}
+                </div>
+                <div className="text-xs text-slate-300 font-mono-tabular">
+                  {summary.fuelStats.pendingApprovalCount} awaiting approval
+                </div>
+              </GlassCard>
+
+              <GlassCard className="p-4 space-y-1">
+                <div className="text-xs text-slate-400">Fuel Spend (30d)</div>
+                <div className="text-2xl font-bold font-mono-tabular text-emerald-400">
+                  {formatMoney(summary.kpis.fuelSpendTotal, currency)}
+                </div>
+                <div className="text-xs text-slate-300 font-mono-tabular">
+                  {summary.fuelStats.totalLitres.toFixed(1)} L recorded
+                </div>
+              </GlassCard>
+            </div>
+
+            {/* 2-Column Split: Daily Assigned Routes & Pending Checklists */}
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-stretch">
+              {/* Left: Daily Assigned Routes */}
+              <GlassCard className="lg:col-span-7 flex flex-col justify-between space-y-4">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <h2 className="text-base font-bold text-white">Daily Assigned Routes</h2>
+                    <p className="text-xs text-slate-400">
+                      Active dispatches and today&apos;s scheduled corridors
+                    </p>
+                  </div>
+                  <Button variant="ghost" size="sm" onClick={() => setActiveTab('trips')}>
+                    <span>All Trips ({summary.scopedTrips.length})</span>
+                    <ArrowUpRight className="w-3.5 h-3.5" />
+                  </Button>
+                </div>
+
+                {summary.dailyRoutes.length === 0 ? (
+                  <EmptyState
+                    icon={Route}
+                    title="No routes assigned for today"
+                    description="Check the Assigned Trips tab for upcoming or completed dispatch records."
+                    action={
+                      <Button variant="outline" size="sm" onClick={() => setActiveTab('trips')}>
+                        View Assigned Trips
+                      </Button>
+                    }
+                  />
+                ) : (
+                  <div className="space-y-3">
+                    {summary.dailyRoutes.slice(0, 4).map((t) => (
+                      <div
+                        key={t.id}
+                        className="rounded-xl bg-white/[0.04] border border-white/12 p-4 space-y-2.5"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-mono-tabular text-sm font-bold text-emerald-400">
+                            {t.tripCode}
+                          </span>
+                          <StatusText status={t.status} />
+                        </div>
+                        <div className="text-sm font-semibold text-white">
+                          {t.departureLocation} → {t.destination}
+                        </div>
+                        <div className="text-xs text-slate-300">{t.purpose}</div>
+                        <div className="flex flex-wrap items-center gap-2 text-xs font-mono-tabular text-slate-400">
+                          <span>{t.vehicleReg || 'Vehicle Unassigned'}</span>
+                          <span aria-hidden="true">·</span>
+                          <span>{t.driverName || 'Driver Pending'}</span>
+                          {t.plannedDeparture && (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <span>
+                                {new Date(t.plannedDeparture).toLocaleTimeString([], {
+                                  hour: '2-digit',
+                                  minute: '2-digit',
+                                })}
+                              </span>
+                            </>
+                          )}
+                        </div>
+                        <div className="pt-1 flex flex-wrap items-center gap-2">
+                          {t.status === 'ASSIGNED' && (
+                            <Button
+                              variant="emerald"
+                              size="sm"
+                              onClick={() => {
+                                const v = vehicles.find((veh) => veh.id === t.vehicleId);
+                                tripAction.mutate({
+                                  id: t.id,
+                                  targetStatus: 'IN_PROGRESS',
+                                  startOdometerKm: v?.currentOdometerKm ?? undefined,
+                                });
+                              }}
+                              disabled={tripAction.isPending}
+                            >
+                              <Play className="w-3.5 h-3.5" />
+                              <span>Start Trip</span>
+                            </Button>
+                          )}
+                          {t.status === 'IN_PROGRESS' && (
+                            <Button
+                              variant="primary"
+                              size="sm"
+                              onClick={() => {
+                                const v = vehicles.find((veh) => veh.id === t.vehicleId);
+                                const minOdo = Math.max(t.startOdometerKm || 0, v?.currentOdometerKm || 0);
+                                const val = prompt(`Enter ending odometer (min ${minOdo} km):`, String(minOdo + 150));
+                                if (val) {
+                                  tripAction.mutate({
+                                    id: t.id,
+                                    targetStatus: 'COMPLETED',
+                                    endOdometerKm: Number(val),
+                                  });
+                                }
+                              }}
+                              disabled={tripAction.isPending}
+                            >
+                              Complete Trip
+                            </Button>
+                          )}
+                          {t.vehicleId && (
+                            <Button
+                              variant="outline"
+                              size="sm"
+                              onClick={() => openFuelForVehicle(t.vehicleId)}
+                            >
+                              <Fuel className="w-3.5 h-3.5" />
+                              <span>Log Fuel</span>
+                            </Button>
+                          )}
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            onClick={() =>
+                              setActiveReceipt(
+                                buildTripReceipt({
+                                  trip: t,
+                                  organizationName: activeOrg?.name || 'FleetCore Workspace',
+                                  currency,
+                                })
+                              )
+                            }
+                          >
+                            <Printer className="w-3.5 h-3.5" />
+                            <span>Receipt</span>
+                          </Button>
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            onClick={() =>
+                              cardNavigate(`/app/trips/${t.id}`, 'trips:read', 'Trips & Dispatch')
+                            }
+                          >
+                            <span>Dispatch</span>
+                            <ArrowUpRight className="w-3.5 h-3.5" />
+                          </Button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </GlassCard>
+
+              {/* Right: Pending Vehicle Inspection Checklists */}
+              <GlassCard className="lg:col-span-5 flex flex-col justify-between space-y-4">
+                <div className="space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <div>
+                      <h2 className="text-base font-bold text-white">Pending Vehicle Checklists</h2>
+                      <p className="text-xs text-slate-400">
+                        Daily pre-trip safety &amp; defect checks
+                      </p>
+                    </div>
+                    <Button variant="ghost" size="sm" onClick={() => setActiveTab('inspect')}>
+                      <span>Open Form</span>
+                    </Button>
+                  </div>
+
+                  {summary.pendingChecklists.length === 0 ? (
+                    <div className="rounded-xl bg-emerald-500/10 border border-emerald-400/25 p-4 flex items-start gap-3">
+                      <CheckCircle2 className="w-5 h-5 text-emerald-400 shrink-0 mt-0.5" />
+                      <div className="space-y-1 text-xs">
+                        <div className="font-semibold text-emerald-300">All assigned vehicles inspected today</div>
+                        <p className="text-slate-300">
+                          Every unit queued for your routes has passed today&apos;s pre-trip check.
+                        </p>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="space-y-2.5">
+                      {summary.pendingChecklists.map((item) => (
+                        <div
+                          key={item.vehicleId}
+                          className="rounded-xl bg-white/[0.04] border border-white/12 p-3.5 space-y-2"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-mono-tabular text-sm font-bold text-white">
+                              {item.vehicleReg}
+                            </span>
+                            <span
+                              className={`text-xs font-semibold ${
+                                item.severity === 'HIGH' ? 'text-rose-400' : 'text-amber-400'
+                              }`}
+                            >
+                              {item.severity === 'HIGH' ? 'Action Required' : 'Due Today'}
+                            </span>
+                          </div>
+                          <div className="text-xs text-slate-300 flex items-center gap-1.5">
+                            {item.severity === 'HIGH' && (
+                              <ShieldAlert className="w-3.5 h-3.5 text-rose-400 shrink-0" />
+                            )}
+                            <span>{item.reason}</span>
+                          </div>
+                          <div className="flex items-center justify-between gap-2 pt-1">
+                            <span className="text-[11px] font-mono-tabular text-slate-400">
+                              {item.vehicleLabel} · {item.currentOdometerKm.toLocaleString()} km
+                            </span>
+                            <Button
+                              variant="emerald"
+                              size="sm"
+                              onClick={() => openInspectionForVehicle(item.vehicleId)}
+                            >
+                              <ClipboardCheck className="w-3.5 h-3.5" />
+                              <span>Run Checklist</span>
+                            </Button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                {/* Recent Completed Checklists */}
+                {summary.recentInspections.length > 0 && (
+                  <div className="pt-3 border-t border-white/10 space-y-2">
+                    <div className="text-xs font-semibold text-slate-300">
+                      Recent Checklists
+                    </div>
+                    <div className="space-y-1.5">
+                      {summary.recentInspections.slice(0, 3).map((insp) => (
+                        <div
+                          key={insp.id}
+                          className="flex items-center justify-between gap-2 text-xs py-1.5 border-b border-white/10 last:border-b-0"
+                        >
+                          <div className="min-w-0">
+                            <div className="font-mono-tabular font-semibold text-slate-200 truncate">
+                              {insp.vehicleReg} · {Number(insp.odometerKm || 0).toLocaleString()} km
+                            </div>
+                            <div className="text-[11px] text-slate-400">
+                              {insp.inspectionType?.replace(/_/g, ' ')} · <StatusText status={insp.overallResult} />
+                            </div>
+                          </div>
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            onClick={() =>
+                              setActiveReceipt(
+                                buildInspectionReceipt({
+                                  inspection: insp,
+                                  organizationName: activeOrg?.name || 'FleetCore Workspace',
+                                  currency,
+                                })
+                              )
+                            }
+                          >
+                            <Printer className="w-3.5 h-3.5" />
+                            <span>Certificate</span>
+                          </Button>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </GlassCard>
+            </div>
+
+            {/* Full-Width Section: Fuel Log Submission History */}
+            <GlassCard className="p-0 overflow-hidden">
+              <div className="px-5 py-4 border-b border-white/10 flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h2 className="text-base font-bold text-white">Fuel Log Submission History</h2>
+                  <p className="text-xs text-slate-400">
+                    Recent pump receipts, calculated economy (km/L), and finance approval status
+                  </p>
+                </div>
+                <Button
+                  variant="emerald"
+                  size="sm"
+                  onClick={() => openFuelForVehicle(primaryQuickVehicleId)}
+                >
+                  <Fuel className="w-3.5 h-3.5" />
+                  <span>New Fuel Log</span>
+                </Button>
+              </div>
+
+              {summary.recentFuelLogs.length === 0 ? (
+                <div className="p-8 text-center space-y-2">
+                  <p className="text-xs text-slate-400">
+                    No fuel submissions recorded yet for this driver scope.
+                  </p>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={() => openFuelForVehicle(primaryQuickVehicleId)}
+                  >
+                    Submit First Fuel Fill
+                  </Button>
+                </div>
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-xs">
+                    <thead>
+                      <tr className="border-b border-white/10 bg-white/[0.04] text-slate-300">
+                        <th className="py-3 px-4 font-semibold">Vehicle &amp; Station</th>
+                        <th className="py-3 px-4 font-semibold text-right">Litres</th>
+                        <th className="py-3 px-4 font-semibold text-right">Odometer</th>
+                        <th className="py-3 px-4 font-semibold text-right">Economy</th>
+                        <th className="py-3 px-4 font-semibold text-right">Total</th>
+                        <th className="py-3 px-4 font-semibold">Status</th>
+                        <th className="py-3 px-4 font-semibold text-right">Receipt</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {summary.recentFuelLogs.map((tx) => (
+                        <tr key={tx.id} className="border-b border-white/10 hover:bg-white/[0.04]">
+                          <td className="py-3 px-4">
+                            <div className="font-mono-tabular font-bold text-emerald-400">
+                              {tx.vehicleReg}
+                              {tx.tripCode && (
+                                <span className="text-sky-400 font-normal"> · {tx.tripCode}</span>
+                              )}
+                            </div>
+                            <div className="text-slate-300">
+                              {tx.station} ·{' '}
+                              {new Date(tx.purchasedAt || tx.createdAt).toLocaleDateString()}
+                            </div>
+                            {tx.isAnomaly && tx.anomalyReason && (
+                              <div className="text-[11px] text-rose-400 font-semibold mt-0.5">
+                                {tx.anomalyReason}
+                              </div>
+                            )}
+                          </td>
+                          <td className="py-3 px-4 text-right font-mono-tabular text-slate-200">
+                            {Number(tx.litres || 0).toFixed(1)} L
+                          </td>
+                          <td className="py-3 px-4 text-right font-mono-tabular text-slate-200">
+                            {Number(tx.odometerKm || 0).toLocaleString()} km
+                          </td>
+                          <td className="py-3 px-4 text-right font-mono-tabular text-slate-200">
+                            {tx.calculatedEfficiencyKmPerL
+                              ? `${tx.calculatedEfficiencyKmPerL} km/L`
+                              : 'Baseline'}
+                          </td>
+                          <td className="py-3 px-4 text-right font-mono-tabular font-bold text-white">
+                            {formatMoney(tx.totalAmount, currency)}
+                          </td>
+                          <td className="py-3 px-4">
+                            <StatusText status={tx.status} />
+                          </td>
+                          <td className="py-3 px-4 text-right whitespace-nowrap">
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              onClick={() =>
+                                setActiveReceipt(
+                                  buildFuelReceipt({
+                                    tx,
+                                    organizationName: activeOrg?.name || 'FleetCore Workspace',
+                                    currency,
+                                  })
+                                )
+                              }
+                            >
+                              <Printer className="w-3.5 h-3.5" />
+                              <span>Slip</span>
+                            </Button>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </GlassCard>
+          </div>
+        )}
+
         {activeTab === 'trips' && (
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-            {trips.map((t) => (
-              <GlassCard key={t.id} className="space-y-3">
+            {summary.scopedTrips.map((t) => (
+              <InteractiveGlassCard
+                key={t.id}
+                ariaLabel={`Open trip ${t.tripCode}`}
+                onClick={() => cardNavigate(`/app/trips/${t.id}`, 'trips:read', 'Trips & Dispatch')}
+                className="space-y-3"
+              >
                 <div className="flex items-center justify-between">
-                  <span className="font-mono-tabular font-bold text-emerald-400">{t.tripCode}</span>
+                  <span className="font-mono-tabular font-bold text-emerald-400 flex items-center gap-1">
+                    <span>{t.tripCode}</span>
+                    <ArrowUpRight className="w-3.5 h-3.5 text-slate-400 group-hover:text-white transition-colors" />
+                  </span>
                   <StatusText status={t.status} />
                 </div>
                 <div className="text-sm font-semibold text-white">
@@ -170,11 +759,37 @@ export function DriverPortalPage() {
                   Vehicle: {t.vehicleReg || 'Unassigned'} · Driver: {t.driverName || 'Pending'}
                 </div>
 
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={() =>
+                      setActiveReceipt(
+                        buildTripReceipt({
+                          trip: t,
+                          organizationName: activeOrg?.name || 'FleetCore Workspace',
+                          currency: activeOrg?.currency || 'KES',
+                        })
+                      )
+                    }
+                  >
+                    <Printer className="w-3.5 h-3.5" />
+                    <span>Receipt / PDF</span>
+                  </Button>
+                </div>
+
                 {t.status === 'ASSIGNED' && (
                   <Button
                     variant="emerald"
                     className="w-full h-11"
-                    onClick={() => tripAction.mutate({ id: t.id, targetStatus: 'IN_PROGRESS', startOdometerKm: 68200 })}
+                    onClick={() => {
+                      const v = vehicles.find((veh) => veh.id === t.vehicleId);
+                      tripAction.mutate({
+                        id: t.id,
+                        targetStatus: 'IN_PROGRESS',
+                        startOdometerKm: v?.currentOdometerKm ?? undefined,
+                      });
+                    }}
                   >
                     <Play className="w-4 h-4" />
                     <span>Start Trip</span>
@@ -185,7 +800,9 @@ export function DriverPortalPage() {
                     variant="primary"
                     className="w-full h-11"
                     onClick={() => {
-                      const val = prompt('Enter ending odometer (km):', String((t.startOdometerKm || 0) + 150));
+                      const v = vehicles.find((veh) => veh.id === t.vehicleId);
+                      const minOdo = Math.max(t.startOdometerKm || 0, v?.currentOdometerKm || 0);
+                      const val = prompt(`Enter ending odometer (min ${minOdo} km):`, String(minOdo + 150));
                       if (val) {
                         tripAction.mutate({ id: t.id, targetStatus: 'COMPLETED', endOdometerKm: Number(val) });
                       }
@@ -194,7 +811,7 @@ export function DriverPortalPage() {
                     Complete Trip &amp; Log Odometer
                   </Button>
                 )}
-              </GlassCard>
+              </InteractiveGlassCard>
             ))}
           </div>
         )}
@@ -204,16 +821,26 @@ export function DriverPortalPage() {
             <h2 className="text-base font-bold text-white">Quick Pre-Trip Safety Check</h2>
             <div>
               <FieldLabel>Vehicle</FieldLabel>
-              <SelectInput value={selectedVehicle} onChange={(e) => setSelectedVehicle(e.target.value)}>
+              <SelectInput value={selectedVehicle} onChange={(e) => handleSelectVehicle(e.target.value)}>
                 <option value="">Choose assigned vehicle...</option>
                 {vehicles.map((v) => (
-                  <option key={v.id} value={v.id}>{v.registrationNumber} · {v.make}</option>
+                  <option key={v.id} value={v.id}>
+                    {v.registrationNumber} · {v.make} ({Number(v.currentOdometerKm || 0).toLocaleString()} km)
+                  </option>
                 ))}
               </SelectInput>
             </div>
             <div>
               <FieldLabel>Current Odometer (km)</FieldLabel>
-              <Input type="number" value={odo} onChange={(e) => setOdo(e.target.value)} />
+              <Input
+                type="number"
+                min={activeVehicleObj?.currentOdometerKm ?? 0}
+                value={odo}
+                onChange={(e) => setOdo(e.target.value)}
+              />
+              {odoCheck && !odoCheck.valid && (
+                <p className="text-xs text-rose-400 mt-1">{odoCheck.reason}</p>
+              )}
             </div>
             <div className="space-y-2 text-xs">
               {[
@@ -247,11 +874,20 @@ export function DriverPortalPage() {
             <Button
               variant="emerald"
               className="w-full h-12"
-              disabled={!selectedVehicle || submitInspection.isPending}
+              disabled={!selectedVehicle || odo === '' || submitInspection.isPending || Boolean(odoCheck && !odoCheck.valid)}
               onClick={() => submitInspection.mutate()}
             >
               Submit Pre-Trip Inspection
             </Button>
+            {lastSubmittedReceipt?.documentType === 'INSPECTION_CERTIFICATE' && (
+              <div className="flex items-center justify-between gap-3 rounded-lg bg-emerald-500/10 border border-emerald-400/25 px-3 py-2.5 text-xs">
+                <span className="text-emerald-300 font-medium">Certificate {lastSubmittedReceipt.receiptNumber} ready</span>
+                <Button variant="outline" size="sm" onClick={() => setActiveReceipt(lastSubmittedReceipt)}>
+                  <Printer className="w-3.5 h-3.5" />
+                  <span>Print / Share</span>
+                </Button>
+              </div>
+            )}
           </GlassCard>
         )}
 
@@ -260,13 +896,20 @@ export function DriverPortalPage() {
             <h2 className="text-base font-bold text-white">Log Fuel Fill</h2>
             <div>
               <FieldLabel>Vehicle</FieldLabel>
-              <SelectInput value={selectedVehicle} onChange={(e) => setSelectedVehicle(e.target.value)}>
+              <SelectInput value={selectedVehicle} onChange={(e) => handleSelectVehicle(e.target.value)}>
                 <option value="">Choose vehicle...</option>
                 {vehicles.map((v) => (
-                  <option key={v.id} value={v.id}>{v.registrationNumber} ({v.currentOdometerKm} km)</option>
+                  <option key={v.id} value={v.id}>
+                    {v.registrationNumber} ({Number(v.currentOdometerKm || 0).toLocaleString()} km)
+                  </option>
                 ))}
               </SelectInput>
             </div>
+            {dispatchPrefill.tripCode && (
+              <div className="text-xs text-emerald-300 px-3 py-2 rounded-lg bg-emerald-500/10 border border-emerald-400/25">
+                Linked Trip {dispatchPrefill.tripCode} · {dispatchPrefill.driverName || 'Assigned Driver'}
+              </div>
+            )}
             <div>
               <FieldLabel>Station</FieldLabel>
               <Input value={station} onChange={(e) => setStation(e.target.value)} />
@@ -282,17 +925,34 @@ export function DriverPortalPage() {
               </div>
               <div>
                 <FieldLabel>Odometer</FieldLabel>
-                <Input type="number" value={odo} onChange={(e) => setOdo(e.target.value)} />
+                <Input
+                  type="number"
+                  min={activeVehicleObj?.currentOdometerKm ?? 0}
+                  value={odo}
+                  onChange={(e) => setOdo(e.target.value)}
+                />
               </div>
             </div>
+            {odoCheck && !odoCheck.valid && (
+              <p className="text-xs text-rose-400">{odoCheck.reason}</p>
+            )}
             <Button
               variant="emerald"
               className="w-full h-12"
-              disabled={!selectedVehicle || !litres || submitFuel.isPending}
+              disabled={!selectedVehicle || !litres || odo === '' || submitFuel.isPending || Boolean(odoCheck && !odoCheck.valid)}
               onClick={() => submitFuel.mutate()}
             >
               Submit Fuel Receipt
             </Button>
+            {lastSubmittedReceipt?.documentType === 'FUEL_SLIP' && (
+              <div className="flex items-center justify-between gap-3 rounded-lg bg-emerald-500/10 border border-emerald-400/25 px-3 py-2.5 text-xs">
+                <span className="text-emerald-300 font-medium">Fuel Slip {lastSubmittedReceipt.receiptNumber} ready</span>
+                <Button variant="outline" size="sm" onClick={() => setActiveReceipt(lastSubmittedReceipt)}>
+                  <Printer className="w-3.5 h-3.5" />
+                  <span>Print / Share</span>
+                </Button>
+              </div>
+            )}
           </GlassCard>
         )}
 
@@ -332,8 +992,9 @@ export function DriverPortalPage() {
         )}
       </main>
 
-      <nav className="lg:hidden fixed bottom-0 left-0 right-0 z-40 h-16 bg-[#060B14]/95 backdrop-blur-xl border-t border-white/12 grid grid-cols-4 items-center">
+      <nav className="lg:hidden fixed bottom-0 left-0 right-0 z-40 h-16 bg-[#060B14]/95 backdrop-blur-xl border-t border-white/12 grid grid-cols-5 items-center">
         {[
+          { id: 'summary', label: 'Summary', icon: LayoutGrid },
           { id: 'trips', label: 'Trips', icon: Route },
           { id: 'inspect', label: 'Inspect', icon: ClipboardCheck },
           { id: 'fuel', label: 'Fuel', icon: Fuel },
@@ -355,6 +1016,8 @@ export function DriverPortalPage() {
           );
         })}
       </nav>
+
+      <ReceiptPreviewModal receipt={activeReceipt} onClose={() => setActiveReceipt(null)} />
     </div>
   );
 }

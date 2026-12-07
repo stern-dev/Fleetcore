@@ -76,6 +76,51 @@ export function GlassCard({
   return <div className={cn('glass-panel rounded-xl p-5 text-slate-100', className)}>{children}</div>;
 }
 
+export function InteractiveGlassCard({
+  className,
+  children,
+  onClick,
+  ariaLabel,
+}: {
+  className?: string;
+  children: React.ReactNode;
+  onClick?: () => void;
+  ariaLabel?: string;
+}) {
+  const handleClick = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (!onClick) return;
+    const interactiveChild = (e.target as HTMLElement).closest('a, button, input, select, textarea');
+    if (interactiveChild && interactiveChild !== e.currentTarget) {
+      return;
+    }
+    onClick();
+  };
+
+  const handleKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (!onClick) return;
+    if ((e.key === 'Enter' || e.key === ' ') && e.target === e.currentTarget) {
+      e.preventDefault();
+      onClick();
+    }
+  };
+
+  return (
+    <div
+      role="button"
+      tabIndex={0}
+      aria-label={ariaLabel}
+      onClick={handleClick}
+      onKeyDown={handleKeyDown}
+      className={cn(
+        'glass-panel rounded-xl p-5 text-slate-100 cursor-pointer transition-all duration-150 hover:border-white/25 hover:bg-white/[0.04] hover:-translate-y-0.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400 focus-visible:ring-offset-2 focus-visible:ring-offset-[#070D19] group',
+        className
+      )}
+    >
+      {children}
+    </div>
+  );
+}
+
 export const Input = React.forwardRef<HTMLInputElement, React.InputHTMLAttributes<HTMLInputElement>>(
   ({ className, ...props }, ref) => (
     <input

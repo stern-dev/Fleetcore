@@ -1,5 +1,5 @@
 import { Router } from 'express';
-import { and, asc, desc, eq, ilike, inArray, or, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, ilike, inArray, isNull, or, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { db } from '../../db/index.ts';
 import {
@@ -13,11 +13,18 @@ import {
   tripLocations,
   trips,
   vehicleAssignments,
+  vehicleCatalog,
   vehicles,
 } from '../../db/schema.ts';
 import { type AuthRequest, requireAuth, requireOrgContext, requirePermission } from '../auth.ts';
 import { createNotificationIfNew, recordAuditLog } from '../audit.ts';
 import { canTransitionTrip, type TripStatus } from '../../shared/rbac.ts';
+import {
+  pickPriorityActiveTrip,
+  validateMonotonicOdometer,
+} from '../../shared/fleetIntegrity.ts';
+import { buildCatalogScopeKey } from '../../shared/vehicleCatalog.ts';
+import { ensureVehicleCatalogSeeded } from '../seed.ts';
 import { broadcastToOrganization } from '../ws.ts';
 
 export const operationsRouter = Router();
@@ -73,8 +80,86 @@ operationsRouter.get(
       const total = allRows.length;
       const paginated = allRows.slice((page - 1) * limit, page * limit);
 
+      let enrichedVehicles = paginated as Array<Record<string, unknown>>;
+      if (paginated.length > 0) {
+        const vehicleIds = paginated.map((v) => v.id);
+        const [activeTripRows, activeAssignmentRows] = await Promise.all([
+          db
+            .select({
+              id: trips.id,
+              tripCode: trips.tripCode,
+              status: trips.status,
+              destination: trips.destination,
+              vehicleId: trips.vehicleId,
+              driverId: trips.driverId,
+              driverName: drivers.fullName,
+            })
+            .from(trips)
+            .leftJoin(drivers, eq(trips.driverId, drivers.id))
+            .where(
+              and(
+                eq(trips.organizationId, orgId),
+                inArray(trips.vehicleId, vehicleIds),
+                inArray(trips.status, ['APPROVED', 'ASSIGNED', 'IN_PROGRESS'])
+              )
+            )
+            .orderBy(desc(trips.updatedAt)),
+          db
+            .select({
+              vehicleId: vehicleAssignments.vehicleId,
+              driverId: vehicleAssignments.driverId,
+              driverName: drivers.fullName,
+            })
+            .from(vehicleAssignments)
+            .innerJoin(drivers, eq(vehicleAssignments.driverId, drivers.id))
+            .where(
+              and(
+                eq(vehicleAssignments.organizationId, orgId),
+                inArray(vehicleAssignments.vehicleId, vehicleIds),
+                eq(vehicleAssignments.isActive, true)
+              )
+            )
+            .orderBy(desc(vehicleAssignments.createdAt)),
+        ]);
+
+        const tripsByVehicle = new Map<string, typeof activeTripRows>();
+        for (const t of activeTripRows) {
+          if (!t.vehicleId) continue;
+          const list = tripsByVehicle.get(t.vehicleId) || [];
+          list.push(t);
+          tripsByVehicle.set(t.vehicleId, list);
+        }
+
+        const assignmentByVehicle = new Map<string, (typeof activeAssignmentRows)[number]>();
+        for (const a of activeAssignmentRows) {
+          if (!assignmentByVehicle.has(a.vehicleId)) {
+            assignmentByVehicle.set(a.vehicleId, a);
+          }
+        }
+
+        enrichedVehicles = paginated.map((v) => {
+          const bestTrip = pickPriorityActiveTrip(tripsByVehicle.get(v.id) || []);
+          const assignment = assignmentByVehicle.get(v.id) || null;
+          return {
+            ...v,
+            assignedDriverId: bestTrip?.driverId || assignment?.driverId || null,
+            assignedDriverName: bestTrip?.driverName || assignment?.driverName || null,
+            activeTrip: bestTrip
+              ? {
+                  id: bestTrip.id,
+                  tripCode: bestTrip.tripCode,
+                  status: bestTrip.status,
+                  destination: bestTrip.destination,
+                  driverId: bestTrip.driverId,
+                  driverName: bestTrip.driverName,
+                }
+              : null,
+          };
+        });
+      }
+
       res.json({
-        vehicles: paginated,
+        vehicles: enrichedVehicles,
         pagination: { page, limit, total, totalPages: Math.max(1, Math.ceil(total / limit)) },
       });
     } catch (error) {
@@ -158,14 +243,17 @@ operationsRouter.post(
         return res.status(409).json({ error: `Vehicle ${regNormalized} is already registered in this organization.` });
       }
 
+      const cleanMake = parsed.data.make.trim();
+      const cleanModel = parsed.data.model.trim();
+
       const [created] = await db
         .insert(vehicles)
         .values({
           organizationId: orgId,
           departmentId: parsed.data.departmentId ?? null,
           registrationNumber: regNormalized,
-          make: parsed.data.make.trim(),
-          model: parsed.data.model.trim(),
+          make: cleanMake,
+          model: cleanModel,
           year: parsed.data.year,
           category: parsed.data.category,
           chassisNumber: parsed.data.chassisNumber.trim(),
@@ -193,6 +281,35 @@ operationsRouter.post(
         })
         .returning();
 
+      // Auto-save custom make/model into the organization's catalog if not already present
+      await ensureVehicleCatalogSeeded();
+      const systemScopeKey = buildCatalogScopeKey(null, cleanMake, cleanModel);
+      const orgScopeKey = buildCatalogScopeKey(orgId, cleanMake, cleanModel);
+      const existingCatalog = await db
+        .select({ id: vehicleCatalog.id })
+        .from(vehicleCatalog)
+        .where(inArray(vehicleCatalog.scopeKey, [systemScopeKey, orgScopeKey]))
+        .limit(1);
+
+      let catalogSaved = false;
+      if (existingCatalog.length === 0) {
+        await db
+          .insert(vehicleCatalog)
+          .values({
+            organizationId: orgId,
+            scopeKey: orgScopeKey,
+            make: cleanMake,
+            model: cleanModel,
+            defaultCategory: parsed.data.category,
+            defaultFuelType: parsed.data.fuelType,
+            defaultTransmission: parsed.data.transmission,
+            segment: 'Custom Fleet Entry',
+            isSystem: false,
+          })
+          .onConflictDoNothing({ target: vehicleCatalog.scopeKey });
+        catalogSaved = true;
+      }
+
       await recordAuditLog({
         organizationId: orgId,
         userId: req.authUser!.id,
@@ -204,10 +321,33 @@ operationsRouter.post(
         ipAddress: req.ip,
       });
 
-      res.status(201).json({ vehicle: created });
+      res.status(201).json({ vehicle: created, catalogSaved });
     } catch (error) {
       console.error('Create vehicle failed:', error);
       res.status(500).json({ error: 'Unable to register vehicle' });
+    }
+  }
+);
+
+operationsRouter.get(
+  '/vehicles/catalog',
+  requireAuth,
+  requireOrgContext,
+  requirePermission('vehicles:read'),
+  async (req: AuthRequest, res) => {
+    try {
+      await ensureVehicleCatalogSeeded();
+      const orgId = req.orgContext!.organizationId;
+      const rows = await db
+        .select()
+        .from(vehicleCatalog)
+        .where(or(isNull(vehicleCatalog.organizationId), eq(vehicleCatalog.organizationId, orgId)))
+        .orderBy(asc(vehicleCatalog.make), asc(vehicleCatalog.model));
+
+      res.json({ catalog: rows });
+    } catch (error) {
+      console.error('Load vehicle catalog failed:', error);
+      res.status(500).json({ error: 'Unable to load vehicle make/model catalog' });
     }
   }
 );
@@ -945,21 +1085,53 @@ operationsRouter.post(
           if (!chosenVehicleId || !chosenDriverId) {
             throw new Error('VALIDATION:Trip must have an assigned vehicle and driver before starting.');
           }
-          const [veh] = await tx.select().from(vehicles).where(eq(vehicles.id, chosenVehicleId)).limit(1);
-          const startOdo = d.startOdometerKm ?? veh?.currentOdometerKm ?? 0;
+          const [veh] = await tx
+            .select()
+            .from(vehicles)
+            .where(and(eq(vehicles.id, chosenVehicleId), eq(vehicles.organizationId, orgId)))
+            .limit(1);
+          const currentVehOdo = veh?.currentOdometerKm ?? 0;
+          const startOdo = d.startOdometerKm ?? currentVehOdo;
+          if (d.startOdometerKm !== undefined) {
+            const odoCheck = validateMonotonicOdometer(startOdo, currentVehOdo);
+            if (!odoCheck.valid) {
+              throw new Error(`VALIDATION:${odoCheck.reason}`);
+            }
+          }
           updateData.actualDeparture = new Date();
           updateData.startOdometerKm = startOdo;
 
-          await tx.update(vehicles).set({ status: 'On Trip', updatedAt: new Date() }).where(eq(vehicles.id, chosenVehicleId));
+          await tx
+            .update(vehicles)
+            .set({
+              status: 'On Trip',
+              ...(startOdo > currentVehOdo ? { currentOdometerKm: startOdo } : {}),
+              updatedAt: new Date(),
+            })
+            .where(eq(vehicles.id, chosenVehicleId));
           await tx.update(drivers).set({ availabilityStatus: 'On Trip', updatedAt: new Date() }).where(eq(drivers.id, chosenDriverId));
         }
 
         if (target === 'COMPLETED') {
           const startOdo = existing.startOdometerKm ?? 0;
           const endOdo = d.endOdometerKm;
-          if (endOdo === undefined || endOdo < startOdo) {
-            throw new Error(`VALIDATION:Ending odometer must be greater than or equal to start odometer (${startOdo} km).`);
+          let currentVehOdo = 0;
+          if (chosenVehicleId) {
+            const [veh] = await tx
+              .select()
+              .from(vehicles)
+              .where(and(eq(vehicles.id, chosenVehicleId), eq(vehicles.organizationId, orgId)))
+              .limit(1);
+            currentVehOdo = veh?.currentOdometerKm ?? 0;
           }
+          if (endOdo === undefined) {
+            throw new Error(`VALIDATION:Ending odometer is required (minimum ${Math.max(startOdo, currentVehOdo).toLocaleString()} km).`);
+          }
+          const odoCheck = validateMonotonicOdometer(endOdo, currentVehOdo, startOdo);
+          if (!odoCheck.valid) {
+            throw new Error(`VALIDATION:${odoCheck.reason}`);
+          }
+
           const distance = endOdo - startOdo;
           updateData.actualArrival = new Date();
           updateData.endOdometerKm = endOdo;

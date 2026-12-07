@@ -1,9 +1,18 @@
 import React, { useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
-import { CheckCircle2, ClipboardCheck, Plus, ShieldAlert, Wrench } from 'lucide-react';
+import { ArrowUpRight, CheckCircle2, ClipboardCheck, Plus, Printer, ShieldAlert, Wrench } from 'lucide-react';
 import { useAuth } from '../context/AuthContext.tsx';
+import { useCardNavigate } from '../lib/navigation.ts';
 import { formatMoney } from '../shared/rbac.ts';
+import { validateMonotonicOdometer } from '../shared/fleetIntegrity.ts';
+import {
+  buildInspectionReceipt,
+  buildMaintenanceReceipt,
+  type ReceiptDocument,
+} from '../shared/receipts.ts';
+import { invalidateFleetOdometerQueries } from '../lib/fleetSync.ts';
+import { ReceiptPreviewModal } from '../components/ReceiptPreviewModal.tsx';
 import {
   Button,
   EmptyState,
@@ -17,8 +26,10 @@ import {
 
 export function MaintenancePage() {
   const { activeOrg, apiFetch, can } = useAuth();
+  const cardNavigate = useCardNavigate();
   const qc = useQueryClient();
   const [modalOpen, setModalOpen] = useState(false);
+  const [activeReceipt, setActiveReceipt] = useState<ReceiptDocument | null>(null);
 
   const [vehicleId, setVehicleId] = useState('');
   const [type, setType] = useState('PREVENTIVE');
@@ -28,6 +39,7 @@ export function MaintenancePage() {
   const [labourCost, setLabourCost] = useState('0');
   const [partsCost, setPartsCost] = useState('0');
   const [downtimeHours, setDowntimeHours] = useState('4');
+  const [serviceOdometerKm, setServiceOdometerKm] = useState('');
 
   const { data, isLoading } = useQuery({
     queryKey: ['maintenance', activeOrg?.id],
@@ -41,6 +53,12 @@ export function MaintenancePage() {
     enabled: Boolean(activeOrg?.id),
   });
 
+  const selectedMaintVehicle = (vehData?.vehicles || []).find((v) => v.id === vehicleId) || null;
+  const maintOdoCheck =
+    selectedMaintVehicle && serviceOdometerKm !== ''
+      ? validateMonotonicOdometer(Number(serviceOdometerKm), Number(selectedMaintVehicle.currentOdometerKm || 0))
+      : null;
+
   const createMutation = useMutation({
     mutationFn: () =>
       apiFetch('/maintenance/records', {
@@ -53,15 +71,18 @@ export function MaintenancePage() {
           mechanicName,
           labourCost: Number(labourCost),
           partsCost: Number(partsCost),
+          odometerAtServiceKm: serviceOdometerKm ? Number(serviceOdometerKm) : undefined,
           downtimeHours: Number(downtimeHours),
           putVehicleInMaintenance: true,
         }),
       }),
     onSuccess: () => {
-      toast.success('Work order created and vehicle moved to maintenance');
-      qc.invalidateQueries({ queryKey: ['maintenance'] });
+      toast.success('Work order created and vehicle odometer synced');
+      invalidateFleetOdometerQueries(qc);
       setModalOpen(false);
       setTitle('');
+      setVehicleId('');
+      setServiceOdometerKm('');
     },
     onError: (err: Error) => toast.error(err.message),
   });
@@ -70,7 +91,7 @@ export function MaintenancePage() {
     mutationFn: (id: string) => apiFetch(`/maintenance/records/${id}/complete`, { method: 'POST' }),
     onSuccess: () => {
       toast.success('Maintenance completed and vehicle released');
-      qc.invalidateQueries({ queryKey: ['maintenance'] });
+      invalidateFleetOdometerQueries(qc);
     },
     onError: (err: Error) => toast.error(err.message),
   });
@@ -132,17 +153,35 @@ export function MaintenancePage() {
                         {formatMoney(r.totalCost, currency)}
                       </td>
                       <td className="py-3 px-4"><StatusText status={r.status} /></td>
-                      <td className="py-3 px-4 text-right">
-                        {r.status !== 'COMPLETED' && can('maintenance:write') && (
+                      <td className="py-3 px-4 text-right whitespace-nowrap">
+                        <div className="inline-flex items-center gap-1.5 justify-end">
                           <Button
                             size="sm"
-                            variant="outline"
-                            onClick={() => completeMutation.mutate(r.id)}
-                            disabled={completeMutation.isPending}
+                            variant="ghost"
+                            onClick={() =>
+                              setActiveReceipt(
+                                buildMaintenanceReceipt({
+                                  record: r,
+                                  organizationName: activeOrg?.name || 'FleetCore Workspace',
+                                  currency,
+                                })
+                              )
+                            }
                           >
-                            Complete &amp; Clear
+                            <Printer className="w-3.5 h-3.5" />
+                            <span>Job Card</span>
                           </Button>
-                        )}
+                          {r.status !== 'COMPLETED' && can('maintenance:write') && (
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              onClick={() => completeMutation.mutate(r.id)}
+                              disabled={completeMutation.isPending}
+                            >
+                              Complete &amp; Clear
+                            </Button>
+                          )}
+                        </div>
                       </td>
                     </tr>
                   ))}
@@ -163,9 +202,26 @@ export function MaintenancePage() {
             schedules.map((s) => {
               const remainingKm = s.nextDueOdometerKm ? s.nextDueOdometerKm - s.currentOdometerKm : null;
               return (
-                <div key={s.id} className="p-3 rounded-lg bg-white/[0.04] border border-white/12 text-xs">
+                <div
+                  key={s.id}
+                  role="button"
+                  tabIndex={0}
+                  onClick={() =>
+                    cardNavigate(`/app/vehicles/${s.vehicleId}`, 'vehicles:read', 'Fleet Vehicles')
+                  }
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      cardNavigate(`/app/vehicles/${s.vehicleId}`, 'vehicles:read', 'Fleet Vehicles');
+                    }
+                  }}
+                  className="p-3 rounded-lg bg-white/[0.04] border border-white/12 text-xs hover:bg-white/[0.08] hover:border-white/25 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400 group"
+                >
                   <div className="flex justify-between font-semibold">
-                    <span className="font-mono-tabular text-emerald-400">{s.vehicleReg}</span>
+                    <span className="font-mono-tabular text-emerald-400 flex items-center gap-1">
+                      <span>{s.vehicleReg}</span>
+                      <ArrowUpRight className="w-3 h-3 text-slate-400 group-hover:text-white transition-colors" />
+                    </span>
                     {remainingKm !== null && (
                       <span className={remainingKm <= 1000 ? 'text-rose-400' : 'text-emerald-400'}>
                         {remainingKm <= 0 ? 'Overdue' : `${remainingKm.toLocaleString()} km left`}
@@ -187,6 +243,7 @@ export function MaintenancePage() {
         <form
           onSubmit={(e) => {
             e.preventDefault();
+            if (maintOdoCheck && !maintOdoCheck.valid) return;
             createMutation.mutate();
           }}
           className="space-y-3"
@@ -194,10 +251,21 @@ export function MaintenancePage() {
           <div className="grid grid-cols-2 gap-3">
             <div>
               <FieldLabel>Vehicle</FieldLabel>
-              <SelectInput required value={vehicleId} onChange={(e) => setVehicleId(e.target.value)}>
+              <SelectInput
+                required
+                value={vehicleId}
+                onChange={(e) => {
+                  const nextId = e.target.value;
+                  setVehicleId(nextId);
+                  const veh = (vehData?.vehicles || []).find((v) => v.id === nextId);
+                  setServiceOdometerKm(veh ? String(veh.currentOdometerKm ?? 0) : '');
+                }}
+              >
                 <option value="">Select vehicle...</option>
                 {(vehData?.vehicles || []).map((v) => (
-                  <option key={v.id} value={v.id}>{v.registrationNumber} · {v.make}</option>
+                  <option key={v.id} value={v.id}>
+                    {v.registrationNumber} · {v.make} ({Number(v.currentOdometerKm || 0).toLocaleString()} km)
+                  </option>
                 ))}
               </SelectInput>
             </div>
@@ -209,10 +277,25 @@ export function MaintenancePage() {
               </SelectInput>
             </div>
           </div>
-          <div>
-            <FieldLabel>Service Title</FieldLabel>
-            <Input required value={title} onChange={(e) => setTitle(e.target.value)} placeholder="e.g. Rear brake caliper overhaul" />
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <FieldLabel>Service Title</FieldLabel>
+              <Input required value={title} onChange={(e) => setTitle(e.target.value)} placeholder="e.g. Rear brake caliper overhaul" />
+            </div>
+            <div>
+              <FieldLabel>Odometer at Service (km)</FieldLabel>
+              <Input
+                type="number"
+                min={selectedMaintVehicle?.currentOdometerKm ?? 0}
+                value={serviceOdometerKm}
+                onChange={(e) => setServiceOdometerKm(e.target.value)}
+                placeholder="Auto-filled from vehicle"
+              />
+            </div>
           </div>
+          {maintOdoCheck && !maintOdoCheck.valid && (
+            <p className="text-xs text-rose-400">{maintOdoCheck.reason}</p>
+          )}
           <div className="grid grid-cols-2 gap-3">
             <div>
               <FieldLabel>Garage / Workshop</FieldLabel>
@@ -239,10 +322,18 @@ export function MaintenancePage() {
           </div>
           <div className="flex justify-end gap-2 pt-2">
             <Button variant="ghost" onClick={() => setModalOpen(false)}>Cancel</Button>
-            <Button type="submit" variant="emerald" disabled={createMutation.isPending}>Open Work Order</Button>
+            <Button
+              type="submit"
+              variant="emerald"
+              disabled={createMutation.isPending || Boolean(maintOdoCheck && !maintOdoCheck.valid)}
+            >
+              Open Work Order
+            </Button>
           </div>
         </form>
       </Modal>
+
+      <ReceiptPreviewModal receipt={activeReceipt} onClose={() => setActiveReceipt(null)} />
     </div>
   );
 }
@@ -257,11 +348,13 @@ const DEFAULT_CHECKLIST = [
 
 export function InspectionsPage() {
   const { activeOrg, apiFetch, can } = useAuth();
+  const cardNavigate = useCardNavigate();
   const qc = useQueryClient();
   const [inspectOpen, setInspectOpen] = useState(false);
+  const [activeReceipt, setActiveReceipt] = useState<ReceiptDocument | null>(null);
   const [vehicleId, setVehicleId] = useState('');
   const [inspectionType, setInspectionType] = useState('PRE_TRIP');
-  const [odometerKm, setOdometerKm] = useState('65000');
+  const [odometerKm, setOdometerKm] = useState('');
   const [damageNotes, setDamageNotes] = useState('');
   const [items, setItems] = useState(DEFAULT_CHECKLIST);
 
@@ -277,12 +370,20 @@ export function InspectionsPage() {
     enabled: Boolean(activeOrg?.id),
   });
 
+  const selectedInspVehicle = (vehData?.vehicles || []).find((v) => v.id === vehicleId) || null;
+  const inspOdoCheck =
+    selectedInspVehicle && odometerKm !== ''
+      ? validateMonotonicOdometer(Number(odometerKm), Number(selectedInspVehicle.currentOdometerKm || 0))
+      : null;
+
   const submitMutation = useMutation({
     mutationFn: () =>
       apiFetch('/inspections', {
         method: 'POST',
         body: JSON.stringify({
           vehicleId,
+          driverId: selectedInspVehicle?.assignedDriverId || null,
+          tripId: selectedInspVehicle?.activeTrip?.id || null,
           inspectionType,
           odometerKm: Number(odometerKm),
           damageNotes,
@@ -293,10 +394,13 @@ export function InspectionsPage() {
       if (res.inspection?.hasCriticalFailure) {
         toast.error('Critical inspection failure recorded — vehicle flagged Out of Service');
       } else {
-        toast.success('Inspection passed and logged');
+        toast.success('Inspection passed and odometer synced');
       }
-      qc.invalidateQueries({ queryKey: ['inspections'] });
+      invalidateFleetOdometerQueries(qc);
       setInspectOpen(false);
+      setVehicleId('');
+      setOdometerKm('');
+      setDamageNotes('');
     },
     onError: (err: Error) => toast.error(err.message),
   });
@@ -305,7 +409,7 @@ export function InspectionsPage() {
     mutationFn: (id: string) => apiFetch(`/inspections/${id}/clear`, { method: 'POST' }),
     onSuccess: () => {
       toast.success('Vehicle cleared as roadworthy and returned to Available');
-      qc.invalidateQueries({ queryKey: ['inspections'] });
+      invalidateFleetOdometerQueries(qc);
     },
     onError: (err: Error) => toast.error(err.message),
   });
@@ -366,20 +470,38 @@ export function InspectionsPage() {
                       )}
                     </td>
                     <td className="py-3 px-4 text-slate-300 max-w-xs">{i.damageNotes || 'No defects noted'}</td>
-                    <td className="py-3 px-4 text-right">
-                      {i.approvalStatus === 'FLAGGED' && can('inspections:approve') ? (
+                    <td className="py-3 px-4 text-right whitespace-nowrap">
+                      <div className="inline-flex items-center gap-2 justify-end">
                         <Button
                           size="sm"
-                          variant="emerald"
-                          onClick={() => clearMutation.mutate(i.id)}
-                          disabled={clearMutation.isPending}
+                          variant="ghost"
+                          onClick={() =>
+                            setActiveReceipt(
+                              buildInspectionReceipt({
+                                inspection: i,
+                                organizationName: activeOrg?.name || 'FleetCore Workspace',
+                                currency: activeOrg?.currency || 'KES',
+                              })
+                            )
+                          }
                         >
-                          <CheckCircle2 className="w-3.5 h-3.5" />
-                          <span>Clear Safe</span>
+                          <Printer className="w-3.5 h-3.5" />
+                          <span>Certificate</span>
                         </Button>
-                      ) : (
-                        <StatusText status={i.approvalStatus} />
-                      )}
+                        {i.approvalStatus === 'FLAGGED' && can('inspections:approve') ? (
+                          <Button
+                            size="sm"
+                            variant="emerald"
+                            onClick={() => clearMutation.mutate(i.id)}
+                            disabled={clearMutation.isPending}
+                          >
+                            <CheckCircle2 className="w-3.5 h-3.5" />
+                            <span>Clear Safe</span>
+                          </Button>
+                        ) : (
+                          <StatusText status={i.approvalStatus} />
+                        )}
+                      </div>
                     </td>
                   </tr>
                 ))}
@@ -394,10 +516,25 @@ export function InspectionsPage() {
           <h2 className="text-base font-bold text-white mb-3">Roadside &amp; Yard Incidents</h2>
           <div className="space-y-2 text-xs">
             {incidentRows.map((inc) => (
-              <div key={inc.id} className="p-3 rounded-lg bg-white/[0.04] border border-white/12 flex justify-between gap-4">
+              <div
+                key={inc.id}
+                role="button"
+                tabIndex={0}
+                onClick={() =>
+                  cardNavigate(`/app/vehicles/${inc.vehicleId}`, 'vehicles:read', 'Fleet Vehicles')
+                }
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    cardNavigate(`/app/vehicles/${inc.vehicleId}`, 'vehicles:read', 'Fleet Vehicles');
+                  }
+                }}
+                className="p-3 rounded-lg bg-white/[0.04] border border-white/12 flex justify-between gap-4 hover:bg-white/[0.08] hover:border-white/25 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400 group"
+              >
                 <div>
-                  <div className="font-semibold text-white">
-                    {inc.vehicleReg} · {inc.title}
+                  <div className="font-semibold text-white flex items-center gap-1.5">
+                    <span>{inc.vehicleReg} · {inc.title}</span>
+                    <ArrowUpRight className="w-3.5 h-3.5 text-slate-400 group-hover:text-white transition-colors" />
                   </div>
                   <div className="text-slate-300 mt-0.5">{inc.description}</div>
                 </div>
@@ -412,6 +549,7 @@ export function InspectionsPage() {
         <form
           onSubmit={(e) => {
             e.preventDefault();
+            if (inspOdoCheck && !inspOdoCheck.valid) return;
             submitMutation.mutate();
           }}
           className="space-y-4"
@@ -419,10 +557,21 @@ export function InspectionsPage() {
           <div className="grid grid-cols-3 gap-3">
             <div>
               <FieldLabel>Vehicle</FieldLabel>
-              <SelectInput required value={vehicleId} onChange={(e) => setVehicleId(e.target.value)}>
+              <SelectInput
+                required
+                value={vehicleId}
+                onChange={(e) => {
+                  const nextId = e.target.value;
+                  setVehicleId(nextId);
+                  const veh = (vehData?.vehicles || []).find((v) => v.id === nextId);
+                  setOdometerKm(veh ? String(veh.currentOdometerKm ?? 0) : '');
+                }}
+              >
                 <option value="">Select...</option>
                 {(vehData?.vehicles || []).map((v) => (
-                  <option key={v.id} value={v.id}>{v.registrationNumber}</option>
+                  <option key={v.id} value={v.id}>
+                    {v.registrationNumber} ({Number(v.currentOdometerKm || 0).toLocaleString()} km)
+                  </option>
                 ))}
               </SelectInput>
             </div>
@@ -436,9 +585,18 @@ export function InspectionsPage() {
             </div>
             <div>
               <FieldLabel>Odometer (km)</FieldLabel>
-              <Input type="number" required value={odometerKm} onChange={(e) => setOdometerKm(e.target.value)} />
+              <Input
+                type="number"
+                required
+                min={selectedInspVehicle?.currentOdometerKm ?? 0}
+                value={odometerKm}
+                onChange={(e) => setOdometerKm(e.target.value)}
+              />
             </div>
           </div>
+          {inspOdoCheck && !inspOdoCheck.valid && (
+            <p className="text-xs text-rose-400">{inspOdoCheck.reason}</p>
+          )}
 
           <div className="space-y-2">
             <FieldLabel>Checklist Items (Critical items lock vehicle if failed)</FieldLabel>
@@ -483,6 +641,8 @@ export function InspectionsPage() {
           </div>
         </form>
       </Modal>
+
+      <ReceiptPreviewModal receipt={activeReceipt} onClose={() => setActiveReceipt(null)} />
     </div>
   );
 }

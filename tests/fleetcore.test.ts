@@ -8,12 +8,17 @@ import {
 } from '../src/shared/rbac.ts';
 import { getTableConfig } from 'drizzle-orm/pg-core';
 import {
+  hashPassword,
+  hashResetCode,
   requireAuth,
   requireOrgContext,
   requirePermission,
   requireSuperAdmin,
+  signAuthToken,
   signDemoToken,
+  verifyAuthToken,
   verifyDemoToken,
+  verifyPassword,
   type AuthRequest,
 } from '../src/server/auth.ts';
 import {
@@ -23,6 +28,7 @@ import {
   mpesaTransactions,
   organizations,
   users,
+  vehicleCatalog,
 } from '../src/db/schema.ts';
 import { buildRlsMigrationSql, TENANT_SCOPED_TABLES } from '../src/db/schema/rls.ts';
 import { withTenantContext } from '../src/db/index.ts';
@@ -32,6 +38,41 @@ import {
   normalizeKenyanPhone,
   parseDarajaCallbackPayload,
 } from '../src/server/services/mpesa.ts';
+import { resolveEntityRoute } from '../src/lib/navigation.ts';
+import {
+  buildVehicleTelemetryTrails,
+  computeStatusCounts,
+  computeTrafficCorridors,
+  extractCoordinateBounds,
+  filterTrackingVehicles,
+} from '../src/lib/trackingMap.ts';
+import {
+  buildCatalogScopeKey,
+  findCatalogEntry,
+  getCatalogModelsForMake,
+  getDistinctCatalogMakes,
+  KENYAN_LOGISTICS_CATALOG,
+} from '../src/shared/vehicleCatalog.ts';
+import {
+  normalizeFuelTypeForLog,
+  pickPriorityActiveTrip,
+  resolveVehicleDispatchPrefill,
+  validateMonotonicOdometer,
+} from '../src/shared/fleetIntegrity.ts';
+import {
+  buildExpenseReceipt,
+  buildFuelReceipt,
+  buildInspectionReceipt,
+  buildInvoiceReceipt,
+  buildMaintenanceReceipt,
+  buildTripReceipt,
+  buildWhatsAppShareUrl,
+  formatReceiptShareText,
+} from '../src/shared/receipts.ts';
+import {
+  buildDriverPortalSummary,
+  resolveDriverScope,
+} from '../src/shared/driverPortalSummary.ts';
 
 function mockResponse() {
   const res: any = {
@@ -179,6 +220,33 @@ describe('Security: Demo Token HMAC & Tenant Middleware Isolation', () => {
       exp: Date.now() - 1000,
     });
     expect(verifyDemoToken(expired)).toBeNull();
+  });
+
+  it('hashes and verifies scrypt passwords, normalizes reset codes, and verifies auth bearer tokens', () => {
+    const hash = hashPassword('FleetCore#2026');
+    expect(hash.includes(':')).toBe(true);
+    expect(verifyPassword('FleetCore#2026', hash)).toBe(true);
+    expect(verifyPassword('WrongPassword!', hash)).toBe(false);
+    expect(verifyPassword('FleetCore#2026', 'malformed-hash')).toBe(false);
+
+    expect(hashResetCode(' ab12cd34 ')).toBe(hashResetCode('AB12CD34'));
+    expect(hashResetCode('AB12CD34')).not.toBe(hashResetCode('ZZ99YY88'));
+
+    const authToken = signAuthToken({
+      uid: 'email-user-123',
+      email: 'ops@savannafreight.co.ke',
+      exp: Date.now() + 60_000,
+    });
+    expect(authToken.startsWith('fc_auth.')).toBe(true);
+    expect(verifyAuthToken(authToken)?.email).toBe('ops@savannafreight.co.ke');
+    expect(verifyAuthToken(`${authToken.slice(0, -4)}XXXX`)).toBeNull();
+
+    const expiredAuth = signAuthToken({
+      uid: 'email-user-123',
+      email: 'ops@savannafreight.co.ke',
+      exp: Date.now() - 5_000,
+    });
+    expect(verifyAuthToken(expiredAuth)).toBeNull();
   });
 
   it('blocks unauthenticated requests with 401', async () => {
@@ -365,3 +433,465 @@ describe('M-Pesa Daraja STK Push & Billing Schema', () => {
     expect((TENANT_SCOPED_TABLES as readonly string[]).includes('mpesa_transactions')).toBe(true);
   });
 });
+
+describe('Entity & Card Navigation Resolver', () => {
+  it('resolves entity types and IDs to detail routes with permissions', () => {
+    expect(resolveEntityRoute('VEHICLE', 'veh-123')).toEqual({
+      to: '/app/vehicles/veh-123',
+      permission: 'vehicles:read',
+      permissionLabel: 'Fleet Vehicles',
+    });
+    expect(resolveEntityRoute('DRIVER', 'drv-9')).toEqual({
+      to: '/app/drivers/drv-9',
+      permission: 'drivers:read',
+      permissionLabel: 'Drivers',
+    });
+    expect(resolveEntityRoute('TRIP', 'trp-42')).toEqual({
+      to: '/app/trips/trp-42',
+      permission: 'trips:read',
+      permissionLabel: 'Trips & Dispatch',
+    });
+    expect(resolveEntityRoute('FUEL_TRANSACTION', 'f-1').to).toBe('/app/fuel');
+    expect(resolveEntityRoute('EXPENSE', 'e-1').to).toBe('/app/expenses');
+    expect(resolveEntityRoute('MAINTENANCE_SCHEDULE', 'ms-1').to).toBe('/app/maintenance');
+    expect(resolveEntityRoute('INCIDENT', 'inc-1').to).toBe('/app/inspections');
+    expect(resolveEntityRoute('INVOICE', 'inv-1').to).toBe('/app/billing');
+    expect(resolveEntityRoute('UNKNOWN_ENTITY', null).to).toBe('/app/notifications');
+  });
+});
+
+describe('Tracking Map Controls, Traffic Overlay & Auto-Zoom Helpers', () => {
+  const sampleVehicles = [
+    {
+      id: 'v-1',
+      registrationNumber: 'KDK 412T',
+      status: 'On Trip',
+      lastLat: -1.3266,
+      lastLng: 36.8895,
+      lastSpeedKmh: 18,
+    },
+    {
+      id: 'v-2',
+      registrationNumber: 'KDL 809M',
+      status: 'Available',
+      lastLat: -0.3031,
+      lastLng: 36.08,
+      lastSpeedKmh: 0,
+    },
+    {
+      id: 'v-3',
+      registrationNumber: 'KDJ 204Q',
+      status: 'Under Maintenance',
+      lastLat: null,
+      lastLng: null,
+      lastSpeedKmh: 0,
+    },
+  ];
+
+  it('filters vehicles by status and computes accurate status counts', () => {
+    const counts = computeStatusCounts(sampleVehicles);
+    expect(counts.ALL).toBe(3);
+    expect(counts['On Trip']).toBe(1);
+    expect(counts.Available).toBe(1);
+    expect(counts['Under Maintenance']).toBe(1);
+    expect(counts['Out of Service']).toBe(0);
+
+    expect(filterTrackingVehicles(sampleVehicles, 'ALL')).toHaveLength(3);
+    expect(filterTrackingVehicles(sampleVehicles, 'On Trip').map((v) => v.id)).toEqual(['v-1']);
+    expect(filterTrackingVehicles(sampleVehicles, 'Out of Service')).toHaveLength(0);
+  });
+
+  it('extracts bounding coordinates from positioned vehicles with geofence fallback', () => {
+    const vehicleBounds = extractCoordinateBounds(sampleVehicles, [
+      { id: 'gf-1', name: 'ICD Depot', centerLat: -1.32, centerLng: 36.88, radiusMeters: 1200 },
+    ]);
+    expect(vehicleBounds.source).toBe('vehicles');
+    expect(vehicleBounds.points).toHaveLength(2);
+
+    const maintenanceOnly = filterTrackingVehicles(sampleVehicles, 'Under Maintenance');
+    const fallbackBounds = extractCoordinateBounds(maintenanceOnly, [
+      { id: 'gf-1', name: 'ICD Depot', centerLat: -1.32, centerLng: 36.88, radiusMeters: 1200 },
+    ]);
+    expect(fallbackBounds.source).toBe('geofences');
+    expect(fallbackBounds.points).toEqual([[-1.32, 36.88]]);
+  });
+
+  it('adjusts corridor congestion levels using live nearby vehicle telemetry speeds', () => {
+    const corridors = computeTrafficCorridors(sampleVehicles);
+    const mombasaRd = corridors.find((c) => c.id === 'mombasa-rd-icd');
+    expect(mombasaRd).toBeDefined();
+    // 18 km/h live truck near Nairobi ICD drags Mombasa Road into Heavy Congestion (<35 km/h)
+    expect(mombasaRd?.activeVehicleCount).toBe(1);
+    expect(mombasaRd?.level).toBe('HEAVY');
+    expect(mombasaRd?.avgSpeedKmh).toBeLessThan(35);
+  });
+
+  it('builds chronological telemetry trails only for currently filtered vehicles', () => {
+    const pings = [
+      {
+        vehicleId: 'v-1',
+        lat: -1.2921,
+        lng: 36.8219,
+        speedKmh: 45,
+        recordedAt: '2026-12-07T06:00:00Z',
+      },
+      {
+        vehicleId: 'v-1',
+        lat: -1.3105,
+        lng: 36.858,
+        speedKmh: 30,
+        recordedAt: '2026-12-07T06:15:00Z',
+      },
+      {
+        vehicleId: 'v-2',
+        lat: -0.35,
+        lng: 36.1,
+        speedKmh: 62,
+        recordedAt: '2026-12-07T06:10:00Z',
+      },
+    ];
+
+    const onTripOnly = filterTrackingVehicles(sampleVehicles, 'On Trip');
+    const trails = buildVehicleTelemetryTrails(onTripOnly, pings);
+    expect(trails).toHaveLength(1);
+    expect(trails[0].vehicleId).toBe('v-1');
+    // Includes 2 historical pings + current live fix
+    expect(trails[0].points).toEqual([
+      [-1.2921, 36.8219],
+      [-1.3105, 36.858],
+      [-1.3266, 36.8895],
+    ]);
+  });
+});
+
+describe('Kenyan Logistics Vehicle Make & Model Catalog', () => {
+  it('defines vehicle_catalog PostgreSQL schema with scoped uniqueness and spec columns', () => {
+    const cfg = getTableConfig(vehicleCatalog);
+    expect(cfg.columns.some((c) => c.name === 'scope_key')).toBe(true);
+    expect(cfg.columns.some((c) => c.name === 'make')).toBe(true);
+    expect(cfg.columns.some((c) => c.name === 'model')).toBe(true);
+    expect(cfg.columns.some((c) => c.name === 'default_category')).toBe(true);
+    expect(cfg.columns.some((c) => c.name === 'default_fuel_type')).toBe(true);
+    expect(cfg.columns.some((c) => c.name === 'default_transmission')).toBe(true);
+  });
+
+  it('seeds full Kenyan logistics segments and filters models strictly by selected make', () => {
+    const makes = getDistinctCatalogMakes(KENYAN_LOGISTICS_CATALOG);
+    expect(makes).toContain('Isuzu');
+    expect(makes).toContain('Mitsubishi Fuso');
+    expect(makes).toContain('Scania');
+    expect(makes).toContain('Toyota');
+    expect(makes).toContain('Sinotruk Howo');
+
+    const isuzuModels = getCatalogModelsForMake(KENYAN_LOGISTICS_CATALOG, 'Isuzu');
+    expect(isuzuModels.some((m) => m.model === 'FRR 90')).toBe(true);
+    expect(isuzuModels.every((m) => m.make === 'Isuzu')).toBe(true);
+
+    const scaniaModels = getCatalogModelsForMake(KENYAN_LOGISTICS_CATALOG, 'Scania');
+    expect(scaniaModels.some((m) => m.model === 'P410')).toBe(true);
+    expect(scaniaModels.some((m) => m.model === 'FRR 90')).toBe(false);
+  });
+
+  it('auto-resolves vehicle specs by make and model and generates normalized scope keys', () => {
+    const frr = findCatalogEntry(KENYAN_LOGISTICS_CATALOG, 'isuzu', 'frr 90');
+    expect(frr).toBeDefined();
+    expect(frr?.defaultCategory).toBe('Cargo Truck');
+    expect(frr?.defaultFuelType).toBe('Diesel');
+    expect(frr?.defaultTransmission).toBe('Manual');
+
+    const probox = findCatalogEntry(KENYAN_LOGISTICS_CATALOG, 'Toyota', 'Probox');
+    expect(probox?.defaultCategory).toBe('Delivery Van');
+    expect(probox?.defaultFuelType).toBe('Petrol');
+    expect(probox?.defaultTransmission).toBe('Automatic');
+
+    expect(buildCatalogScopeKey(null, ' Isuzu ', ' FRR 90 ')).toBe('SYSTEM::isuzu::frr 90');
+    expect(buildCatalogScopeKey('org-123', 'Leyland', 'Comet')).toBe('org-123::leyland::comet');
+  });
+});
+
+describe('Dispatch Prefill & Monotonic Odometer Integrity', () => {
+  it('prioritizes active trips strictly as IN_PROGRESS > ASSIGNED > APPROVED', () => {
+    const picked = pickPriorityActiveTrip([
+      { id: 't1', status: 'APPROVED' },
+      { id: 't2', status: 'ASSIGNED' },
+      { id: 't3', status: 'IN_PROGRESS' },
+    ]);
+    expect(picked?.id).toBe('t3');
+
+    const pickedAssigned = pickPriorityActiveTrip([
+      { id: 't1', status: 'APPROVED' },
+      { id: 't2', status: 'ASSIGNED' },
+    ]);
+    expect(pickedAssigned?.id).toBe('t2');
+
+    expect(pickPriorityActiveTrip([{ id: 't4', status: 'COMPLETED' }])).toBeNull();
+  });
+
+  it('resolves active trip driver first, falling back to permanent vehicle assignment', () => {
+    const withActiveTrip = resolveVehicleDispatchPrefill({
+      id: 'v1',
+      fuelType: 'Petrol',
+      currentOdometerKm: 74200,
+      assignedDriverId: 'drv-default',
+      assignedDriverName: 'Default Driver',
+      activeTrip: {
+        id: 'trip-99',
+        tripCode: 'TRP-0099',
+        status: 'IN_PROGRESS',
+        destination: 'Mombasa Port',
+        driverId: 'drv-trip',
+        driverName: 'Trip Driver',
+      },
+    });
+    expect(withActiveTrip.source).toBe('ACTIVE_TRIP');
+    expect(withActiveTrip.driverId).toBe('drv-trip');
+    expect(withActiveTrip.tripId).toBe('trip-99');
+    expect(withActiveTrip.tripCode).toBe('TRP-0099');
+    expect(withActiveTrip.fuelType).toBe('Petrol');
+    expect(withActiveTrip.odometerKm).toBe('74200');
+
+    const withPermanentOnly = resolveVehicleDispatchPrefill({
+      id: 'v2',
+      fuelType: 'Hybrid',
+      currentOdometerKm: 41000,
+      assignedDriverId: 'drv-perm',
+      assignedDriverName: 'Permanent Driver',
+      activeTrip: null,
+    });
+    expect(withPermanentOnly.source).toBe('VEHICLE_ASSIGNMENT');
+    expect(withPermanentOnly.driverId).toBe('drv-perm');
+    expect(withPermanentOnly.tripId).toBe('');
+    expect(withPermanentOnly.fuelType).toBe('Hybrid');
+
+    const unassigned = resolveVehicleDispatchPrefill({
+      id: 'v3',
+      fuelType: null,
+      currentOdometerKm: 12000,
+    });
+    expect(unassigned.source).toBe('NONE');
+    expect(unassigned.driverId).toBe('');
+    expect(unassigned.fuelType).toBe('Diesel');
+    expect(normalizeFuelTypeForLog('CNG')).toBe('Diesel');
+  });
+
+  it('rejects odometer readings lower than the vehicle master or last fuel reading', () => {
+    const lowerThanMaster = validateMonotonicOdometer(69999, 70000, 69500);
+    expect(lowerThanMaster.valid).toBe(false);
+    expect(lowerThanMaster.minAllowedKm).toBe(70000);
+    expect(lowerThanMaster.reason).toContain('cannot be lower');
+
+    const lowerThanLastFuel = validateMonotonicOdometer(70400, 70000, 70500);
+    expect(lowerThanLastFuel.valid).toBe(false);
+    expect(lowerThanLastFuel.minAllowedKm).toBe(70500);
+
+    const equalReading = validateMonotonicOdometer(70500, 70000, 70500);
+    expect(equalReading.valid).toBe(true);
+
+    const higherReading = validateMonotonicOdometer(71250, 70000, 70500);
+    expect(higherReading.valid).toBe(true);
+  });
+});
+
+describe('Unified Receipt Print & PDF Share System', () => {
+  it('builds a trip voucher with linked fuel and expense totals and deterministic verification code', () => {
+    const receipt = buildTripReceipt({
+      trip: {
+        id: 'ff3af3ed-1680-445f-a00b-9870f7df24e8',
+        tripCode: 'TRP-2026-102',
+        status: 'COMPLETED',
+        departureLocation: 'Nairobi ICD',
+        destination: 'Eldoret Export Hub',
+        startOdometerKm: 198100,
+        endOdometerKm: 198450,
+        distanceTravelledKm: 350,
+        purpose: 'Cold-chain export cargo',
+      },
+      vehicle: { registrationNumber: 'KDJ 771K', make: 'Isuzu', model: 'FRR 90' },
+      driver: { fullName: 'Hassan Omar' },
+      fuelTransactions: [{ station: 'TotalEnergies', fuelType: 'Diesel', litres: 45, odometerKm: 198300, totalAmount: 7717.5 }],
+      expenses: [{ category: 'Tolls', description: 'Expressway toll', expenseDate: '2026-12-07', amount: 500, currency: 'KES' }],
+      organizationName: 'Savanna Freight Kenya',
+      currency: 'KES',
+    });
+
+    expect(receipt.receiptNumber).toBe('RCP-TRP-2026-102');
+    expect(receipt.fileName).toBe('FleetCore-RCP-TRP-2026-102.pdf');
+    expect(receipt.verificationCode).toMatch(/^FC-[A-Z0-9]{6}$/);
+    expect(receipt.lineItems).toHaveLength(3);
+    expect(receipt.totalDisplay).toContain('8,217.5');
+    expect(receipt.leftSignatureName).toBe('Hassan Omar');
+
+    const shareText = formatReceiptShareText(receipt);
+    expect(shareText).toContain('Savanna Freight Kenya');
+    expect(shareText).toContain('RCP-TRP-2026-102');
+    expect(buildWhatsAppShareUrl(receipt)).toContain('https://wa.me/?text=');
+  });
+
+  it('builds maintenance, fuel, expense, inspection, and M-Pesa invoice receipts cleanly', () => {
+    const maint = buildMaintenanceReceipt({
+      record: {
+        id: '11223344-5566-7788-9900-aabbccddeeff',
+        vehicleReg: 'KDK 204M',
+        title: '60,000 km Preventive Service',
+        garageName: 'AutoXpress Industrial Area',
+        mechanicName: 'Peter Kamau',
+        labourCost: 8500,
+        partsCost: 14500,
+        totalCost: 23000,
+        odometerAtServiceKm: 60400,
+        downtimeHours: 4,
+        status: 'COMPLETED',
+      },
+      organizationName: 'Savanna Freight Kenya',
+    });
+    expect(maint.documentType).toBe('MAINTENANCE_JOB_CARD');
+    expect(maint.totalDisplay).toContain('23,000');
+    expect(maint.lineItems).toHaveLength(2);
+
+    const fuel = buildFuelReceipt({
+      tx: {
+        id: 'abcdef12-3456-7890-abcd-ef1234567890',
+        vehicleReg: 'KDJ 771K',
+        driverName: 'Hassan Omar',
+        tripCode: 'TRP-2026-102',
+        station: 'Shell Westlands',
+        fuelType: 'Diesel',
+        litres: 50,
+        unitPrice: 171.5,
+        totalAmount: 8575,
+        odometerKm: 198450,
+        status: 'APPROVED',
+      },
+      organizationName: 'Savanna Freight Kenya',
+    });
+    expect(fuel.receiptNumber).toBe('FUL-ABCDEF');
+    expect(fuel.totalDisplay).toContain('8,575');
+
+    const expense = buildExpenseReceipt({
+      expense: {
+        id: '99887766-5544-3322-1100-aabbccddeeff',
+        category: 'Parking',
+        description: 'Mombasa Port Gate Overnight',
+        vehicleReg: 'KDJ 771K',
+        amount: 1200,
+        currency: 'KES',
+        status: 'APPROVED',
+        expenseDate: '2026-12-07',
+      },
+      organizationName: 'Savanna Freight Kenya',
+    });
+    expect(expense.receiptNumber).toBe('EXP-998877');
+    expect(expense.totalDisplay).toContain('1,200');
+
+    const insp = buildInspectionReceipt({
+      inspection: {
+        id: '55443322-1100-9988-7766-aabbccddeeff',
+        vehicleReg: 'KDJ 771K',
+        inspectionType: 'PRE_TRIP',
+        odometerKm: 198450,
+        overallResult: 'PASS',
+        approvalStatus: 'CLEARED',
+        hasCriticalFailure: false,
+        items: [{ key: 'brakes', label: 'Brakes', category: 'Brakes', status: 'PASS', critical: true }],
+      },
+      organizationName: 'Savanna Freight Kenya',
+    });
+    expect(insp.totalDisplay).toBe('CLEARED FOR DISPATCH');
+    expect(insp.lineItems[0].amountDisplay).toBe('PASS');
+
+    const invoice = buildInvoiceReceipt({
+      invoice: {
+        id: 'inv-001',
+        invoiceNumber: 'INV-FC-2026-001',
+        amountKes: 15000,
+        currency: 'KES',
+        latestMpesaReceipt: 'UA71K9M2LP',
+        status: 'PAID',
+        issuedAt: '2026-12-01T10:00:00Z',
+        paidAt: '2026-12-01T10:05:00Z',
+      },
+      organizationName: 'Savanna Freight Kenya',
+    });
+    expect(invoice.receiptNumber).toBe('INV-FC-2026-001');
+    expect(invoice.rightSignatureName).toBe('UA71K9M2LP');
+  });
+});
+
+describe('Driver Portal Summary Dashboard Aggregation', () => {
+  const now = new Date('2026-12-07T09:00:00');
+  const drivers = [
+    { id: 'drv-1', userId: 'usr-driver', email: 's.kiprop@savanna.co.ke', fullName: 'Samuel Kiprop', licenceNumber: 'DL-100' },
+    { id: 'drv-2', userId: null, email: 'h.omar@savanna.co.ke', fullName: 'Hassan Omar', licenceNumber: 'DL-200' },
+  ];
+  const vehicles = [
+    { id: 'veh-1', registrationNumber: 'KDA 111A', make: 'Isuzu', model: 'FRR 90', currentOdometerKm: 82000, assignedDriverId: 'drv-1' },
+    { id: 'veh-2', registrationNumber: 'KDB 222B', make: 'Scania', model: 'P410', currentOdometerKm: 198450, assignedDriverId: 'drv-2' },
+    { id: 'veh-3', registrationNumber: 'KDC 333C', make: 'Toyota', model: 'Hiace', currentOdometerKm: 41000, assignedDriverId: 'drv-1' },
+  ];
+  const trips = [
+    { id: 't1', tripCode: 'TRP-101', driverId: 'drv-1', vehicleId: 'veh-1', status: 'ASSIGNED', departureLocation: 'Nairobi', destination: 'Nakuru', plannedDeparture: '2026-12-07T08:00:00' },
+    { id: 't2', tripCode: 'TRP-102', driverId: 'drv-1', vehicleId: 'veh-3', status: 'COMPLETED', departureLocation: 'Nairobi', destination: 'Thika', plannedDeparture: '2026-12-02T08:00:00' },
+    { id: 't3', tripCode: 'TRP-103', driverId: 'drv-2', vehicleId: 'veh-2', status: 'IN_PROGRESS', departureLocation: 'Eldoret', destination: 'Mombasa', plannedDeparture: '2026-12-07T06:00:00' },
+  ];
+  const inspections = [
+    // veh-3 inspected today and passed cleanly; veh-1 has NO inspection today -> pending!
+    { id: 'i1', vehicleId: 'veh-3', vehicleReg: 'KDC 333C', driverId: 'drv-1', inspectionType: 'PRE_TRIP', odometerKm: 41000, overallResult: 'PASS', approvalStatus: 'CLEARED', hasCriticalFailure: false, inspectedAt: '2026-12-07T06:30:00' },
+    // veh-2 has a flagged critical failure
+    { id: 'i2', vehicleId: 'veh-2', vehicleReg: 'KDB 222B', driverId: 'drv-2', inspectionType: 'PRE_TRIP', odometerKm: 198450, overallResult: 'FAIL', approvalStatus: 'FLAGGED', hasCriticalFailure: true, inspectedAt: '2026-12-07T05:30:00' },
+  ];
+  const fuelTransactions = [
+    { id: 'f1', driverId: 'drv-1', vehicleId: 'veh-1', station: 'TotalEnergies', litres: 40, totalAmount: 6860, status: 'PENDING', purchasedAt: '2026-12-07T07:00:00' },
+    { id: 'f2', driverId: 'drv-2', vehicleId: 'veh-2', station: 'Shell', litres: 80, totalAmount: 13720, status: 'APPROVED', purchasedAt: '2026-12-07T05:00:00' },
+  ];
+
+  it('scopes routes, pending checklists, and fuel logs to the matched driver', () => {
+    const scope = resolveDriverScope({ id: 'usr-driver', email: 'other@test.com' }, drivers);
+    expect(scope.scopeMode).toBe('DRIVER_SCOPED');
+    expect(scope.matchedDriver?.id).toBe('drv-1');
+
+    const summary = buildDriverPortalSummary({
+      user: { id: 'usr-driver', email: 's.kiprop@savanna.co.ke' },
+      drivers,
+      trips,
+      vehicles,
+      inspections,
+      fuelTransactions,
+      now,
+    });
+
+    expect(summary.scopeMode).toBe('DRIVER_SCOPED');
+    expect(summary.dailyRoutes.map((t) => t.tripCode)).toEqual(['TRP-101']);
+    expect(summary.scopedTrips).toHaveLength(2);
+    // veh-1 has no inspection today (due for TRP-101), veh-3 already passed today
+    expect(summary.pendingChecklists).toHaveLength(1);
+    expect(summary.pendingChecklists[0].vehicleReg).toBe('KDA 111A');
+    expect(summary.pendingChecklists[0].severity).toBe('HIGH');
+    expect(summary.recentFuelLogs).toHaveLength(1);
+    expect(summary.fuelStats.pendingApprovalCount).toBe(1);
+    expect(summary.kpis.fuelSpendTotal).toBe(6860);
+  });
+
+  it('falls back to Manager Fleet Preview when signed-in user has no driver record', () => {
+    const summary = buildDriverPortalSummary({
+      user: { id: 'usr-manager', email: 'ops@savanna.co.ke', role: 'OPERATIONS_MANAGER' },
+      drivers,
+      trips,
+      vehicles,
+      inspections,
+      fuelTransactions,
+      now,
+    });
+
+    expect(summary.scopeMode).toBe('MANAGER_PREVIEW');
+    expect(summary.dailyRoutes.map((t) => t.tripCode)).toEqual(['TRP-103', 'TRP-101']);
+    // Both veh-1 (not inspected today) and veh-2 (flagged critical defect) appear in pending checklists
+    expect(summary.pendingChecklists).toHaveLength(2);
+    expect(summary.recentFuelLogs).toHaveLength(2);
+    expect(summary.kpis.fuelSpendTotal).toBe(20580);
+  });
+});
+
+
+
+
+

@@ -34,6 +34,20 @@ interface AuthContextValue {
   token: string | null;
   setActiveOrgId: (id: string) => void;
   signInWithGoogle: () => Promise<OrgMembershipSummary[]>;
+  signInWithEmail: (email: string, password: string) => Promise<OrgMembershipSummary[]>;
+  registerWithEmail: (payload: {
+    fullName: string;
+    email: string;
+    password: string;
+    inviteCode?: string;
+  }) => Promise<OrgMembershipSummary[]>;
+  requestPasswordReset: (email: string) => Promise<string>;
+  confirmPasswordReset: (payload: {
+    email: string;
+    code: string;
+    newPassword: string;
+  }) => Promise<OrgMembershipSummary[]>;
+  acceptInvitation: (inviteCode: string) => Promise<OrgMembershipSummary[]>;
   startDemoSession: (role: RoleKey) => Promise<{ role: RoleKey; org: OrgMembershipSummary }>;
   signOut: () => Promise<void>;
   refreshSession: () => Promise<OrgMembershipSummary[]>;
@@ -53,27 +67,35 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const activeOrg = organizations.find((o) => o.id === activeOrgId) || organizations[0] || null;
 
-  const hydrateFromToken = useCallback(async (bearerToken: string) => {
-    const res = await fetch('/api/v1/auth/me', {
-      headers: { Authorization: `Bearer ${bearerToken}` },
-    });
-    if (!res.ok) {
-      throw new Error('Failed to load session profile');
-    }
-    const data = await res.json();
-    setUser(data.user);
-    setOrganizations(data.organizations || []);
-    if (data.organizations?.length > 0) {
-      setActiveOrgId((prev) =>
-        prev && data.organizations.some((o: OrgMembershipSummary) => o.id === prev)
-          ? prev
-          : data.organizations[0].id
-      );
-    } else {
-      setActiveOrgId(null);
-    }
-    return (data.organizations || []) as OrgMembershipSummary[];
-  }, []);
+  const applySessionPayload = useCallback(
+    (data: { token?: string; user: SessionUser; organizations?: OrgMembershipSummary[] }) => {
+      if (data.token) setToken(data.token);
+      setUser(data.user);
+      const orgs = data.organizations || [];
+      setOrganizations(orgs);
+      if (orgs.length > 0) {
+        setActiveOrgId((prev) => (prev && orgs.some((o) => o.id === prev) ? prev : orgs[0].id));
+      } else {
+        setActiveOrgId(null);
+      }
+      return orgs;
+    },
+    []
+  );
+
+  const hydrateFromToken = useCallback(
+    async (bearerToken: string) => {
+      const res = await fetch('/api/v1/auth/me', {
+        headers: { Authorization: `Bearer ${bearerToken}` },
+      });
+      if (!res.ok) {
+        throw new Error('Failed to load session profile');
+      }
+      const data = await res.json();
+      return applySessionPayload(data);
+    },
+    [applySessionPayload]
+  );
 
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, async (fbUser) => {
@@ -102,23 +124,99 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     return hydrateFromToken(idToken);
   }, [hydrateFromToken]);
 
-  const startDemoSession = useCallback(async (role: RoleKey) => {
-    const res = await fetch('/api/v1/auth/demo-session', {
+  const signInWithEmail = useCallback(
+    async (email: string, password: string) => {
+      if (firebaseUser) {
+        await firebaseSignOut(auth);
+      }
+      const res = await fetch('/api/v1/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email, password }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || 'Unable to sign in');
+      }
+      return applySessionPayload(data);
+    },
+    [applySessionPayload, firebaseUser]
+  );
+
+  const registerWithEmail = useCallback(
+    async (payload: { fullName: string; email: string; password: string; inviteCode?: string }) => {
+      if (firebaseUser) {
+        await firebaseSignOut(auth);
+      }
+      const res = await fetch('/api/v1/auth/register', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || 'Unable to create account');
+      }
+      return applySessionPayload(data);
+    },
+    [applySessionPayload, firebaseUser]
+  );
+
+  const requestPasswordReset = useCallback(async (email: string) => {
+    const res = await fetch('/api/v1/auth/password-reset/request', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ role }),
+      body: JSON.stringify({ email }),
     });
+    const data = await res.json().catch(() => ({}));
     if (!res.ok) {
-      const errBody = await res.json().catch(() => ({}));
-      throw new Error(errBody.error || 'Unable to start demo session');
+      throw new Error(data.error || 'Unable to request password recovery');
     }
-    const data = await res.json();
-    setToken(data.token);
-    setUser(data.user);
-    setOrganizations([data.activeOrganization]);
-    setActiveOrgId(data.activeOrganization.id);
-    return { role, org: data.activeOrganization as OrgMembershipSummary };
+    return String(data.message || 'Recovery instructions prepared.');
   }, []);
+
+  const confirmPasswordReset = useCallback(
+    async (payload: { email: string; code: string; newPassword: string }) => {
+      if (firebaseUser) {
+        await firebaseSignOut(auth);
+      }
+      const res = await fetch('/api/v1/auth/password-reset/confirm', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || 'Unable to confirm password reset');
+      }
+      return applySessionPayload(data);
+    },
+    [applySessionPayload, firebaseUser]
+  );
+
+  const startDemoSession = useCallback(
+    async (role: RoleKey) => {
+      if (firebaseUser) {
+        await firebaseSignOut(auth);
+      }
+      const res = await fetch('/api/v1/auth/demo-session', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ role }),
+      });
+      if (!res.ok) {
+        const errBody = await res.json().catch(() => ({}));
+        throw new Error(errBody.error || 'Unable to start demo session');
+      }
+      const data = await res.json();
+      setToken(data.token);
+      setUser(data.user);
+      setOrganizations([data.activeOrganization]);
+      setActiveOrgId(data.activeOrganization.id);
+      return { role, org: data.activeOrganization as OrgMembershipSummary };
+    },
+    [firebaseUser]
+  );
 
   const signOut = useCallback(async () => {
     if (firebaseUser) {
@@ -132,13 +230,45 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const refreshSession = useCallback(async () => {
     let activeToken = token;
-    if (firebaseUser) {
+    if (
+      firebaseUser &&
+      (!activeToken || (!activeToken.startsWith('fc_demo.') && !activeToken.startsWith('fc_auth.')))
+    ) {
       activeToken = await firebaseUser.getIdToken(true);
       setToken(activeToken);
     }
     if (!activeToken) return [];
     return hydrateFromToken(activeToken);
   }, [firebaseUser, hydrateFromToken, token]);
+
+  const acceptInvitation = useCallback(
+    async (inviteCode: string) => {
+      let activeToken = token;
+      if (
+        firebaseUser &&
+        (!activeToken || (!activeToken.startsWith('fc_demo.') && !activeToken.startsWith('fc_auth.')))
+      ) {
+        activeToken = await firebaseUser.getIdToken();
+      }
+      if (!activeToken) {
+        throw new Error('Sign in before accepting an invitation');
+      }
+      const res = await fetch('/api/v1/invitations/accept', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${activeToken}`,
+        },
+        body: JSON.stringify({ inviteCode }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || 'Unable to accept invitation');
+      }
+      return hydrateFromToken(activeToken);
+    },
+    [firebaseUser, hydrateFromToken, token]
+  );
 
   const can = useCallback(
     (permission: Permission) => {
@@ -151,7 +281,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const apiFetch = useCallback(
     async <T = unknown>(path: string, init: RequestInit = {}): Promise<T> => {
       let currentToken = token;
-      if (firebaseUser && (!currentToken || !currentToken.startsWith('fc_demo.'))) {
+      if (
+        firebaseUser &&
+        (!currentToken || (!currentToken.startsWith('fc_demo.') && !currentToken.startsWith('fc_auth.')))
+      ) {
         currentToken = await firebaseUser.getIdToken();
       }
       const headers = new Headers(init.headers || {});
@@ -188,6 +321,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         token,
         setActiveOrgId,
         signInWithGoogle,
+        signInWithEmail,
+        registerWithEmail,
+        requestPasswordReset,
+        confirmPasswordReset,
+        acceptInvitation,
         startDemoSession,
         signOut,
         refreshSession,
