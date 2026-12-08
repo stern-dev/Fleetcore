@@ -16,7 +16,9 @@ import {
   type ReceiptDocument,
 } from '../shared/receipts.ts';
 import { invalidateFleetOdometerQueries } from '../lib/fleetSync.ts';
+import { ReceiptAttachmentInput, ReceiptAttachmentViewer } from '../components/ReceiptAttachmentInput.tsx';
 import { ReceiptPreviewModal } from '../components/ReceiptPreviewModal.tsx';
+import { QueryErrorBanner } from '../components/ErrorBoundary.tsx';
 import {
   Button,
   EmptyState,
@@ -45,6 +47,11 @@ export function FuelExpensesPage() {
   }, [location.pathname]);
   const [fuelModal, setFuelModal] = useState(false);
   const [expenseModal, setExpenseModal] = useState(false);
+  const [fuelReviewTarget, setFuelReviewTarget] = useState<any | null>(null);
+  const [fuelReviewDecision, setFuelReviewDecision] = useState<'APPROVED' | 'REJECTED'>('APPROVED');
+  const [fuelReviewNotes, setFuelReviewNotes] = useState('');
+  const [rejectExpenseTarget, setRejectExpenseTarget] = useState<any | null>(null);
+  const [rejectReason, setRejectReason] = useState('');
   const [activeReceipt, setActiveReceipt] = useState<ReceiptDocument | null>(null);
 
   // Fuel state
@@ -58,6 +65,7 @@ export function FuelExpensesPage() {
   const [fLitres, setFLitres] = useState('');
   const [fUnitPrice, setFUnitPrice] = useState('171.50');
   const [fOdo, setFOdo] = useState('');
+  const [fReceiptUrl, setFReceiptUrl] = useState<string | null>(null);
 
   // Expense state
   const [eCategory, setECategory] = useState('Tolls');
@@ -69,18 +77,21 @@ export function FuelExpensesPage() {
   const [eTripLabel, setETripLabel] = useState<string | null>(null);
   const [ePrefillHint, setEPrefillHint] = useState<string | null>(null);
   const [eDesc, setEDesc] = useState('');
+  const [eReceiptUrl, setEReceiptUrl] = useState<string | null>(null);
 
-  const { data: fuelData } = useQuery({
+  const fuelQuery = useQuery({
     queryKey: ['fuel-logs', activeOrg?.id],
     queryFn: () => apiFetch<{ transactions: any[] }>('/fuel'),
     enabled: Boolean(activeOrg?.id) && can('fuel:read'),
   });
+  const fuelData = fuelQuery.data;
 
-  const { data: expData } = useQuery({
+  const expQuery = useQuery({
     queryKey: ['expenses-list', activeOrg?.id],
     queryFn: () => apiFetch<{ expenses: any[] }>('/expenses'),
     enabled: Boolean(activeOrg?.id) && can('expenses:read'),
   });
+  const expData = expQuery.data;
 
   const { data: vehData } = useQuery({
     queryKey: ['vehicles-fe', activeOrg?.id],
@@ -169,6 +180,7 @@ export function FuelExpensesPage() {
           litres: Number(fLitres),
           unitPrice: Number(fUnitPrice),
           odometerKm: Number(fOdo),
+          receiptUrl: fReceiptUrl || null,
         }),
       }),
     onSuccess: (res: any) => {
@@ -186,15 +198,21 @@ export function FuelExpensesPage() {
       setFPrefillHint(null);
       setFLitres('');
       setFOdo('');
+      setFReceiptUrl(null);
     },
     onError: (err: Error) => toast.error(err.message),
   });
 
   const reviewFuel = useMutation({
-    mutationFn: ({ id, status }: { id: string; status: 'APPROVED' | 'REJECTED' }) =>
-      apiFetch(`/fuel/${id}/review`, { method: 'POST', body: JSON.stringify({ status }) }),
+    mutationFn: ({ id, status, reviewNotes }: { id: string; status: 'APPROVED' | 'REJECTED'; reviewNotes?: string }) =>
+      apiFetch(`/fuel/${id}/review`, {
+        method: 'POST',
+        body: JSON.stringify({ status, reviewNotes }),
+      }),
     onSuccess: () => {
       toast.success('Fuel record updated');
+      setFuelReviewTarget(null);
+      setFuelReviewNotes('');
       qc.invalidateQueries({ queryKey: ['fuel-logs'] });
     },
     onError: (err: Error) => toast.error(err.message),
@@ -213,6 +231,7 @@ export function FuelExpensesPage() {
           driverId: eDriverId || null,
           tripId: eTripId || null,
           description: eDesc,
+          receiptUrl: eReceiptUrl || null,
         }),
       }),
     onSuccess: () => {
@@ -226,6 +245,7 @@ export function FuelExpensesPage() {
       setEPrefillHint(null);
       setEDesc('');
       setEAmount('');
+      setEReceiptUrl(null);
     },
     onError: (err: Error) => toast.error(err.message),
   });
@@ -235,10 +255,27 @@ export function FuelExpensesPage() {
       apiFetch(`/expenses/${id}/review`, { method: 'POST', body: JSON.stringify({ status, rejectionReason }) }),
     onSuccess: () => {
       toast.success('Expense decision saved');
+      setRejectExpenseTarget(null);
+      setRejectReason('');
       qc.invalidateQueries({ queryKey: ['expenses-list'] });
     },
     onError: (err: Error) => toast.error(err.message),
   });
+
+  const openFuelReviewModal = (tx: any, decision: 'APPROVED' | 'REJECTED') => {
+    setFuelReviewTarget(tx);
+    setFuelReviewDecision(decision);
+    setFuelReviewNotes(tx.reviewNotes || '');
+  };
+
+  const fuelNotesTrimmed = fuelReviewNotes.trim();
+  const fuelNotesRequired = Boolean(
+    fuelReviewTarget && (fuelReviewDecision === 'REJECTED' || fuelReviewTarget.isAnomaly)
+  );
+  const fuelNotesInvalid = fuelNotesRequired && fuelNotesTrimmed.length < 3;
+
+  const rejectReasonTrimmed = rejectReason.trim();
+  const rejectReasonInvalid = rejectReasonTrimmed.length > 0 && rejectReasonTrimmed.length < 3;
 
   const currency = activeOrg?.currency || 'KES';
   const fuelRows = fuelData?.transactions || [];
@@ -268,6 +305,15 @@ export function FuelExpensesPage() {
           )}
         </div>
       </div>
+
+      <QueryErrorBanner
+        title="Unable to load fuel and expense ledger"
+        error={fuelQuery.error || expQuery.error}
+        onRetry={() => {
+          if (can('fuel:read')) void fuelQuery.refetch();
+          if (can('expenses:read')) void expQuery.refetch();
+        }}
+      />
 
       {/* Segmented Switch */}
       <div className="flex items-center gap-1 p-1 bg-white/[0.05] border border-white/12 rounded-xl w-fit">
@@ -324,7 +370,12 @@ export function FuelExpensesPage() {
                         <div className="text-slate-300">{f.station} · {f.driverName || 'Unlinked'}</div>
                         {f.isAnomaly && (
                           <div className="text-[11px] text-rose-400 font-semibold mt-0.5 flex items-center gap-1">
-                            <AlertTriangle className="w-3 h-3" /> {f.anomalyReason}
+                            <AlertTriangle className="w-3 h-3 shrink-0" /> {f.anomalyReason}
+                          </div>
+                        )}
+                        {f.reviewNotes && (
+                          <div className="text-[11px] text-slate-300 mt-0.5">
+                            Review note: {f.reviewNotes}
                           </div>
                         )}
                       </td>
@@ -340,6 +391,7 @@ export function FuelExpensesPage() {
                       <td className="py-3 px-4"><StatusText status={f.status} /></td>
                       <td className="py-3 px-4 text-right whitespace-nowrap">
                         <div className="inline-flex items-center gap-1.5 justify-end">
+                          <ReceiptAttachmentViewer receiptUrl={f.receiptUrl} label="Attachment" />
                           <Button
                             size="sm"
                             variant="ghost"
@@ -359,16 +411,18 @@ export function FuelExpensesPage() {
                           {f.status === 'PENDING' && can('fuel:approve') && (
                             <div className="inline-flex gap-1">
                               <button
-                                onClick={() => reviewFuel.mutate({ id: f.id, status: 'APPROVED' })}
+                                type="button"
+                                onClick={() => openFuelReviewModal(f, 'APPROVED')}
                                 className="p-1.5 rounded bg-emerald-500/15 text-emerald-400 hover:bg-emerald-500/25 cursor-pointer"
-                                title="Approve"
+                                title={f.isAnomaly ? 'Review & Approve Anomaly' : 'Approve'}
                               >
                                 <Check className="w-3.5 h-3.5" />
                               </button>
                               <button
-                                onClick={() => reviewFuel.mutate({ id: f.id, status: 'REJECTED' })}
+                                type="button"
+                                onClick={() => openFuelReviewModal(f, 'REJECTED')}
                                 className="p-1.5 rounded bg-rose-500/15 text-rose-400 hover:bg-rose-500/25 cursor-pointer"
-                                title="Reject"
+                                title="Reject with reason"
                               >
                                 <X className="w-3.5 h-3.5" />
                               </button>
@@ -421,6 +475,7 @@ export function FuelExpensesPage() {
                     <td className="py-3 px-4"><StatusText status={e.status} /></td>
                     <td className="py-3 px-4 text-right whitespace-nowrap">
                       <div className="inline-flex items-center gap-1.5 justify-end">
+                        <ReceiptAttachmentViewer receiptUrl={e.receiptUrl} label="Attachment" />
                         <Button
                           size="sm"
                           variant="ghost"
@@ -448,8 +503,8 @@ export function FuelExpensesPage() {
                             </button>
                             <button
                               onClick={() => {
-                                const r = prompt('Enter rejection reason:');
-                                if (r) reviewExpense.mutate({ id: e.id, status: 'REJECTED', rejectionReason: r });
+                                setRejectExpenseTarget(e);
+                                setRejectReason('');
                               }}
                               className="p-1.5 rounded bg-rose-500/15 text-rose-400 hover:bg-rose-500/25 cursor-pointer"
                               title="Reject"
@@ -566,6 +621,11 @@ export function FuelExpensesPage() {
           {fuelOdoCheck && !fuelOdoCheck.valid && (
             <p className="text-xs text-rose-400">{fuelOdoCheck.reason}</p>
           )}
+          <ReceiptAttachmentInput
+            entityType="FUEL"
+            receiptUrl={fReceiptUrl}
+            onChange={setFReceiptUrl}
+          />
           <div className="flex justify-end gap-2 pt-2">
             <Button variant="ghost" onClick={() => setFuelModal(false)}>Cancel</Button>
             <Button
@@ -661,11 +721,210 @@ export function FuelExpensesPage() {
             <FieldLabel>Description</FieldLabel>
             <Input required value={eDesc} onChange={(e) => setEDesc(e.target.value)} placeholder="e.g. Nairobi Expressway toll" />
           </div>
+          <ReceiptAttachmentInput
+            entityType="EXPENSE"
+            receiptUrl={eReceiptUrl}
+            onChange={setEReceiptUrl}
+          />
           <div className="flex justify-end gap-2 pt-2">
             <Button variant="ghost" onClick={() => setExpenseModal(false)}>Cancel</Button>
             <Button type="submit" variant="primary" disabled={createExpense.isPending}>Submit Expense</Button>
           </div>
         </form>
+      </Modal>
+
+      <Modal
+        open={Boolean(fuelReviewTarget)}
+        onOpenChange={(open) => {
+          if (!open) {
+            setFuelReviewTarget(null);
+            setFuelReviewNotes('');
+          }
+        }}
+        title={fuelReviewTarget ? `Review Fuel Fill · ${fuelReviewTarget.vehicleReg}` : 'Review Fuel Transaction'}
+      >
+        {fuelReviewTarget && (
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (fuelNotesInvalid) return;
+              reviewFuel.mutate({
+                id: fuelReviewTarget.id,
+                status: fuelReviewDecision,
+                reviewNotes: fuelNotesTrimmed || undefined,
+              });
+            }}
+            className="space-y-4"
+          >
+            <div className="rounded-xl bg-white/[0.04] border border-white/10 p-3 text-xs space-y-1">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-semibold text-white">
+                  {fuelReviewTarget.station} · {Number(fuelReviewTarget.litres || 0).toFixed(1)} L
+                </span>
+                <span className="font-mono-tabular font-bold text-emerald-400">
+                  {formatMoney(fuelReviewTarget.totalAmount, currency)}
+                </span>
+              </div>
+              <div className="text-slate-300 font-mono-tabular">
+                Odometer: {Number(fuelReviewTarget.odometerKm || 0).toLocaleString()} km
+                {fuelReviewTarget.calculatedEfficiencyKmPerL
+                  ? ` · ${fuelReviewTarget.calculatedEfficiencyKmPerL} km/L`
+                  : ''}
+              </div>
+              {fuelReviewTarget.isAnomaly && (
+                <div className="text-rose-400 font-semibold pt-1 flex items-center gap-1.5">
+                  <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                  <span>{fuelReviewTarget.anomalyReason}</span>
+                </div>
+              )}
+            </div>
+
+            <div>
+              <FieldLabel>Review Decision</FieldLabel>
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => setFuelReviewDecision('APPROVED')}
+                  className={`py-2 px-3 rounded-lg text-xs font-semibold border cursor-pointer transition-colors ${
+                    fuelReviewDecision === 'APPROVED'
+                      ? 'bg-[#006B3F]/30 border-emerald-400 text-emerald-300'
+                      : 'bg-white/[0.04] border-white/12 text-slate-300 hover:text-white'
+                  }`}
+                >
+                  Approve Fuel Fill
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setFuelReviewDecision('REJECTED')}
+                  className={`py-2 px-3 rounded-lg text-xs font-semibold border cursor-pointer transition-colors ${
+                    fuelReviewDecision === 'REJECTED'
+                      ? 'bg-rose-500/25 border-rose-400 text-rose-300'
+                      : 'bg-white/[0.04] border-white/12 text-slate-300 hover:text-white'
+                  }`}
+                >
+                  Reject Fuel Fill
+                </button>
+              </div>
+            </div>
+
+            <div>
+              <FieldLabel>
+                {fuelNotesRequired
+                  ? 'Mandatory Audit Review Note (min 3 characters)'
+                  : 'Review Note (Optional)'}
+              </FieldLabel>
+              <Input
+                required={fuelNotesRequired}
+                value={fuelReviewNotes}
+                onChange={(e) => setFuelReviewNotes(e.target.value)}
+                placeholder={
+                  fuelReviewDecision === 'REJECTED'
+                    ? 'e.g. Pump receipt mismatch or unverified odometer'
+                    : fuelReviewTarget.isAnomaly
+                      ? 'e.g. Verified heavy uphill haul / generator PTO usage'
+                      : 'Optional finance note...'
+                }
+              />
+              {fuelNotesRequired && fuelNotesTrimmed.length > 0 && fuelNotesTrimmed.length < 3 && (
+                <p className="text-xs text-rose-400 mt-1">
+                  Please enter at least 3 characters for this review note.
+                </p>
+              )}
+            </div>
+
+            <div className="flex justify-end gap-2">
+              <Button
+                type="button"
+                variant="ghost"
+                onClick={() => {
+                  setFuelReviewTarget(null);
+                  setFuelReviewNotes('');
+                }}
+              >
+                Cancel
+              </Button>
+              <Button
+                type="submit"
+                variant={fuelReviewDecision === 'REJECTED' ? 'danger' : 'emerald'}
+                disabled={fuelNotesInvalid || reviewFuel.isPending}
+              >
+                {reviewFuel.isPending
+                  ? 'Saving...'
+                  : fuelReviewDecision === 'REJECTED'
+                    ? 'Confirm Rejection'
+                    : fuelReviewTarget.isAnomaly
+                      ? 'Approve Anomaly'
+                      : 'Confirm Approval'}
+              </Button>
+            </div>
+          </form>
+        )}
+      </Modal>
+
+      <Modal
+        open={Boolean(rejectExpenseTarget)}
+        onOpenChange={(open) => {
+          if (!open) {
+            setRejectExpenseTarget(null);
+            setRejectReason('');
+          }
+        }}
+        title="Reject Operational Expense"
+      >
+        {rejectExpenseTarget && (
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (rejectReasonTrimmed.length < 3) return;
+              reviewExpense.mutate({
+                id: rejectExpenseTarget.id,
+                status: 'REJECTED',
+                rejectionReason: rejectReasonTrimmed,
+              });
+            }}
+            className="space-y-4"
+          >
+            <div className="rounded-xl bg-white/[0.04] border border-white/10 p-3 text-xs space-y-1">
+              <div className="font-semibold text-white">
+                {rejectExpenseTarget.category} · {formatMoney(rejectExpenseTarget.amount, rejectExpenseTarget.currency || currency)}
+              </div>
+              <div className="text-slate-300">{rejectExpenseTarget.description}</div>
+            </div>
+
+            <div>
+              <FieldLabel>Rejection Reason (min 3 characters)</FieldLabel>
+              <Input
+                required
+                value={rejectReason}
+                onChange={(e) => setRejectReason(e.target.value)}
+                placeholder="e.g. Missing KRA ETR receipt slip"
+              />
+              {rejectReasonInvalid && (
+                <p className="text-xs text-rose-400 mt-1">Please enter at least 3 characters explaining the rejection.</p>
+              )}
+            </div>
+
+            <div className="flex justify-end gap-2">
+              <Button
+                type="button"
+                variant="ghost"
+                onClick={() => {
+                  setRejectExpenseTarget(null);
+                  setRejectReason('');
+                }}
+              >
+                Cancel
+              </Button>
+              <Button
+                type="submit"
+                variant="danger"
+                disabled={rejectReasonTrimmed.length < 3 || reviewExpense.isPending}
+              >
+                {reviewExpense.isPending ? 'Saving...' : 'Confirm Rejection'}
+              </Button>
+            </div>
+          </form>
+        )}
       </Modal>
 
       <ReceiptPreviewModal receipt={activeReceipt} onClose={() => setActiveReceipt(null)} />

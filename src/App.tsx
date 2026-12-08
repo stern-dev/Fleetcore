@@ -3,6 +3,7 @@ import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { Toaster } from 'sonner';
 import { AuthProvider, useAuth } from './context/AuthContext.tsx';
+import { AppErrorBoundary } from './components/ErrorBoundary.tsx';
 import { AppShell } from './components/AppShell.tsx';
 import { LandingPage } from './pages/LandingPage.tsx';
 import { LoginPage, OnboardingPage } from './pages/AuthPages.tsx';
@@ -52,62 +53,64 @@ function RequireAuthenticated({ children }: { children: React.ReactNode }) {
 
 export default function App() {
   return (
-    <QueryClientProvider client={queryClient}>
-      <AuthProvider>
-        <BrowserRouter>
-          <Routes>
-            <Route path="/" element={<LandingPage />} />
-            <Route path="/login" element={<LoginPage mode="login" />} />
-            <Route path="/register" element={<LoginPage mode="register" />} />
-            <Route path="/recover" element={<LoginPage mode="recover" />} />
-            <Route path="/onboarding" element={<OnboardingPage />} />
+    <AppErrorBoundary>
+      <QueryClientProvider client={queryClient}>
+        <AuthProvider>
+          <BrowserRouter>
+            <Routes>
+              <Route path="/" element={<LandingPage />} />
+              <Route path="/login" element={<LoginPage mode="login" />} />
+              <Route path="/register" element={<LoginPage mode="register" />} />
+              <Route path="/recover" element={<LoginPage mode="recover" />} />
+              <Route path="/onboarding" element={<OnboardingPage />} />
 
-            <Route
-              path="/driver"
-              element={
-                <RequireAuthenticated>
-                  <DriverPortalPage />
-                </RequireAuthenticated>
-              }
-            />
+              <Route
+                path="/driver"
+                element={
+                  <RequireAuthenticated>
+                    <DriverPortalPage />
+                  </RequireAuthenticated>
+                }
+              />
 
-            <Route
-              path="/app"
-              element={
-                <RequireAuthenticated>
-                  <AppShell />
-                </RequireAuthenticated>
-              }
-            >
-              <Route index element={<Navigate to="/app/dashboard" replace />} />
-              <Route path="dashboard" element={<DashboardPage />} />
-              <Route path="vehicles" element={<VehiclesListPage />} />
-              <Route path="vehicles/:id" element={<VehicleDetailsPage />} />
-              <Route path="drivers" element={<DriversListPage />} />
-              <Route path="drivers/:id" element={<DriverDetailsPage />} />
-              <Route path="trips" element={<TripsListPage />} />
-              <Route path="trips/:id" element={<TripDetailsPage />} />
-              <Route path="tracking" element={<TrackingPage />} />
-              <Route path="fuel" element={<FuelExpensesPage />} />
-              <Route path="expenses" element={<FuelExpensesPage />} />
-              <Route path="maintenance" element={<MaintenancePage />} />
-              <Route path="inspections" element={<InspectionsPage />} />
-              <Route path="analytics" element={<AnalyticsPage />} />
-              <Route path="reports" element={<ReportsDocumentsPage />} />
-              <Route path="notifications" element={<NotificationsPage />} />
-              <Route path="settings" element={<OrganizationSettingsPage />} />
-              <Route path="team" element={<OrganizationSettingsPage />} />
-              <Route path="roles" element={<OrganizationSettingsPage />} />
-              <Route path="billing" element={<BillingPage />} />
-              <Route path="audit" element={<AuditLogsPage />} />
-              <Route path="super-admin" element={<SuperAdminPage />} />
-            </Route>
+              <Route
+                path="/app"
+                element={
+                  <RequireAuthenticated>
+                    <AppShell />
+                  </RequireAuthenticated>
+                }
+              >
+                <Route index element={<Navigate to="/app/dashboard" replace />} />
+                <Route path="dashboard" element={<DashboardPage />} />
+                <Route path="vehicles" element={<VehiclesListPage />} />
+                <Route path="vehicles/:id" element={<VehicleDetailsPage />} />
+                <Route path="drivers" element={<DriversListPage />} />
+                <Route path="drivers/:id" element={<DriverDetailsPage />} />
+                <Route path="trips" element={<TripsListPage />} />
+                <Route path="trips/:id" element={<TripDetailsPage />} />
+                <Route path="tracking" element={<TrackingPage />} />
+                <Route path="fuel" element={<FuelExpensesPage />} />
+                <Route path="expenses" element={<FuelExpensesPage />} />
+                <Route path="maintenance" element={<MaintenancePage />} />
+                <Route path="inspections" element={<InspectionsPage />} />
+                <Route path="analytics" element={<AnalyticsPage />} />
+                <Route path="reports" element={<ReportsDocumentsPage />} />
+                <Route path="notifications" element={<NotificationsPage />} />
+                <Route path="settings" element={<OrganizationSettingsPage />} />
+                <Route path="team" element={<OrganizationSettingsPage />} />
+                <Route path="roles" element={<OrganizationSettingsPage />} />
+                <Route path="billing" element={<BillingPage />} />
+                <Route path="audit" element={<AuditLogsPage />} />
+                <Route path="super-admin" element={<SuperAdminPage />} />
+              </Route>
 
-            <Route path="*" element={<Navigate to="/" replace />} />
-          </Routes>
-        </BrowserRouter>
-        <Toaster position="top-right" theme="dark" richColors />
-      </AuthProvider>
-    </QueryClientProvider>
+              <Route path="*" element={<Navigate to="/" replace />} />
+            </Routes>
+          </BrowserRouter>
+          <Toaster position="top-right" theme="dark" richColors />
+        </AuthProvider>
+      </QueryClientProvider>
+    </AppErrorBoundary>
   );
 }

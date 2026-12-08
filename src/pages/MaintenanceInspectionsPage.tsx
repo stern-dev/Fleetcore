@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
-import { ArrowUpRight, CheckCircle2, ClipboardCheck, Plus, Printer, ShieldAlert, Wrench } from 'lucide-react';
+import { Archive, ArrowUpRight, CheckCircle2, ClipboardCheck, Pencil, Plus, Printer, RotateCcw, ShieldAlert, Wrench } from 'lucide-react';
 import { useAuth } from '../context/AuthContext.tsx';
 import { useCardNavigate } from '../lib/navigation.ts';
 import { formatMoney } from '../shared/rbac.ts';
@@ -13,6 +13,7 @@ import {
 } from '../shared/receipts.ts';
 import { invalidateFleetOdometerQueries } from '../lib/fleetSync.ts';
 import { ReceiptPreviewModal } from '../components/ReceiptPreviewModal.tsx';
+import { QueryErrorBanner } from '../components/ErrorBoundary.tsx';
 import {
   Button,
   EmptyState,
@@ -30,6 +31,7 @@ export function MaintenancePage() {
   const qc = useQueryClient();
   const [modalOpen, setModalOpen] = useState(false);
   const [activeReceipt, setActiveReceipt] = useState<ReceiptDocument | null>(null);
+  const [includeArchivedSchedules, setIncludeArchivedSchedules] = useState(false);
 
   const [vehicleId, setVehicleId] = useState('');
   const [type, setType] = useState('PREVENTIVE');
@@ -41,9 +43,23 @@ export function MaintenancePage() {
   const [downtimeHours, setDowntimeHours] = useState('4');
   const [serviceOdometerKm, setServiceOdometerKm] = useState('');
 
-  const { data, isLoading } = useQuery({
-    queryKey: ['maintenance', activeOrg?.id],
-    queryFn: () => apiFetch<{ records: any[]; schedules: any[] }>('/maintenance'),
+  // Recurring service schedule state
+  const [scheduleModalOpen, setScheduleModalOpen] = useState(false);
+  const [editingSchedule, setEditingSchedule] = useState<any | null>(null);
+  const [archiveScheduleTarget, setArchiveScheduleTarget] = useState<any | null>(null);
+  const [schedVehicleId, setSchedVehicleId] = useState('');
+  const [schedServiceType, setSchedServiceType] = useState('');
+  const [schedIntervalKm, setSchedIntervalKm] = useState('10000');
+  const [schedIntervalDays, setSchedIntervalDays] = useState('180');
+  const [schedNextDueKm, setSchedNextDueKm] = useState('');
+  const [schedNextDueDate, setSchedNextDueDate] = useState('');
+
+  const { data, isLoading, error, refetch } = useQuery({
+    queryKey: ['maintenance', activeOrg?.id, includeArchivedSchedules],
+    queryFn: () =>
+      apiFetch<{ records: any[]; schedules: any[] }>(
+        `/maintenance${includeArchivedSchedules ? '?includeArchived=true' : ''}`
+      ),
     enabled: Boolean(activeOrg?.id),
   });
 
@@ -96,6 +112,72 @@ export function MaintenancePage() {
     onError: (err: Error) => toast.error(err.message),
   });
 
+  const saveScheduleMutation = useMutation({
+    mutationFn: () => {
+      const payload = {
+        serviceType: schedServiceType.trim(),
+        intervalKm: schedIntervalKm ? Number(schedIntervalKm) : null,
+        intervalDays: schedIntervalDays ? Number(schedIntervalDays) : null,
+        nextDueOdometerKm: schedNextDueKm !== '' ? Number(schedNextDueKm) : null,
+        nextDueDate: schedNextDueDate || null,
+      };
+      if (editingSchedule) {
+        return apiFetch(`/maintenance/schedules/${editingSchedule.id}`, {
+          method: 'PATCH',
+          body: JSON.stringify(payload),
+        });
+      }
+      return apiFetch('/maintenance/schedules', {
+        method: 'POST',
+        body: JSON.stringify({ vehicleId: schedVehicleId, ...payload }),
+      });
+    },
+    onSuccess: () => {
+      toast.success(editingSchedule ? 'Service schedule updated' : 'Recurring service schedule created');
+      setScheduleModalOpen(false);
+      setEditingSchedule(null);
+      qc.invalidateQueries({ queryKey: ['maintenance'] });
+      invalidateFleetOdometerQueries(qc);
+    },
+    onError: (err: Error) => toast.error(err.message),
+  });
+
+  const toggleArchiveScheduleMutation = useMutation({
+    mutationFn: ({ id, isActive }: { id: string; isActive: boolean }) =>
+      apiFetch(`/maintenance/schedules/${id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ isActive }),
+      }),
+    onSuccess: (_res, vars) => {
+      toast.success(vars.isActive ? 'Service schedule restored' : 'Service schedule archived');
+      setArchiveScheduleTarget(null);
+      qc.invalidateQueries({ queryKey: ['maintenance'] });
+    },
+    onError: (err: Error) => toast.error(err.message),
+  });
+
+  const openCreateScheduleModal = () => {
+    setEditingSchedule(null);
+    setSchedVehicleId('');
+    setSchedServiceType('');
+    setSchedIntervalKm('10000');
+    setSchedIntervalDays('180');
+    setSchedNextDueKm('');
+    setSchedNextDueDate('');
+    setScheduleModalOpen(true);
+  };
+
+  const openEditScheduleModal = (sched: any) => {
+    setEditingSchedule(sched);
+    setSchedVehicleId(sched.vehicleId || '');
+    setSchedServiceType(sched.serviceType || '');
+    setSchedIntervalKm(sched.intervalKm != null ? String(sched.intervalKm) : '');
+    setSchedIntervalDays(sched.intervalDays != null ? String(sched.intervalDays) : '');
+    setSchedNextDueKm(sched.nextDueOdometerKm != null ? String(sched.nextDueOdometerKm) : '');
+    setSchedNextDueDate(sched.nextDueDate || '');
+    setScheduleModalOpen(true);
+  };
+
   const currency = activeOrg?.currency || 'KES';
   const records = data?.records || [];
   const schedules = data?.schedules || [];
@@ -116,6 +198,12 @@ export function MaintenancePage() {
           </Button>
         )}
       </div>
+
+      <QueryErrorBanner
+        title="Unable to load workshop work orders"
+        error={error}
+        onRetry={() => void refetch()}
+      />
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
         <GlassCard className="lg:col-span-8 p-0 overflow-hidden">
@@ -192,12 +280,37 @@ export function MaintenancePage() {
         </GlassCard>
 
         <GlassCard className="lg:col-span-4 space-y-3">
-          <div className="flex items-center justify-between">
-            <h2 className="text-sm font-bold text-white">Service Threshold Reminders</h2>
-            <Wrench className="w-4 h-4 text-amber-400" />
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Wrench className="w-4 h-4 text-amber-400" />
+              <h2 className="text-sm font-bold text-white">Service Schedules</h2>
+            </div>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => setIncludeArchivedSchedules((v) => !v)}
+                className={`px-2 py-1 rounded text-[11px] font-medium border cursor-pointer transition-colors ${
+                  includeArchivedSchedules
+                    ? 'bg-white/15 border-white/25 text-white'
+                    : 'bg-white/[0.04] border-white/10 text-slate-300 hover:text-white'
+                }`}
+              >
+                {includeArchivedSchedules ? 'Showing Archived' : 'Show Archived'}
+              </button>
+              {can('maintenance:write') && (
+                <Button variant="outline" size="sm" onClick={openCreateScheduleModal}>
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>Schedule</span>
+                </Button>
+              )}
+            </div>
           </div>
           {schedules.length === 0 ? (
-            <p className="text-xs text-slate-400">No service schedules configured.</p>
+            <p className="text-xs text-slate-400">
+              {includeArchivedSchedules
+                ? 'No service schedules found.'
+                : 'No active service schedules configured.'}
+            </p>
           ) : (
             schedules.map((s) => {
               const remainingKm = s.nextDueOdometerKm ? s.nextDueOdometerKm - s.currentOdometerKm : null;
@@ -215,23 +328,71 @@ export function MaintenancePage() {
                       cardNavigate(`/app/vehicles/${s.vehicleId}`, 'vehicles:read', 'Fleet Vehicles');
                     }
                   }}
-                  className="p-3 rounded-lg bg-white/[0.04] border border-white/12 text-xs hover:bg-white/[0.08] hover:border-white/25 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400 group"
+                  className={`p-3 rounded-lg border text-xs transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400 group ${
+                    s.isActive
+                      ? 'bg-white/[0.04] border-white/12 hover:bg-white/[0.08] hover:border-white/25'
+                      : 'bg-white/[0.02] border-white/8 opacity-65 hover:opacity-90'
+                  }`}
                 >
-                  <div className="flex justify-between font-semibold">
+                  <div className="flex justify-between items-center gap-2 font-semibold">
                     <span className="font-mono-tabular text-emerald-400 flex items-center gap-1">
                       <span>{s.vehicleReg}</span>
                       <ArrowUpRight className="w-3 h-3 text-slate-400 group-hover:text-white transition-colors" />
                     </span>
-                    {remainingKm !== null && (
+                    {!s.isActive ? (
+                      <span className="text-slate-400">Archived</span>
+                    ) : remainingKm !== null ? (
                       <span className={remainingKm <= 1000 ? 'text-rose-400' : 'text-emerald-400'}>
                         {remainingKm <= 0 ? 'Overdue' : `${remainingKm.toLocaleString()} km left`}
                       </span>
-                    )}
+                    ) : null}
                   </div>
-                  <div className="text-slate-200 mt-1">{s.serviceType}</div>
+                  <div className="text-slate-200 mt-1 font-medium">{s.serviceType}</div>
                   <div className="text-[11px] text-slate-400 mt-1 font-mono-tabular">
-                    Due: {s.nextDueOdometerKm?.toLocaleString()} km · {s.nextDueDate}
+                    Due: {s.nextDueOdometerKm != null ? `${s.nextDueOdometerKm.toLocaleString()} km` : '—'}
+                    {s.nextDueDate ? ` · ${s.nextDueDate}` : ''}
+                    {s.intervalKm ? ` · Every ${Number(s.intervalKm).toLocaleString()} km` : ''}
                   </div>
+                  {can('maintenance:write') && (
+                    <div className="mt-2 pt-2 border-t border-white/10 flex items-center justify-end gap-1.5">
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          openEditScheduleModal(s);
+                        }}
+                        className="inline-flex items-center gap-1 px-2 py-1 rounded bg-white/[0.06] hover:bg-white/[0.12] text-slate-200 text-[11px] cursor-pointer"
+                      >
+                        <Pencil className="w-3 h-3" />
+                        <span>Edit</span>
+                      </button>
+                      {s.isActive ? (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setArchiveScheduleTarget(s);
+                          }}
+                          className="inline-flex items-center gap-1 px-2 py-1 rounded bg-rose-500/15 hover:bg-rose-500/25 text-rose-300 text-[11px] cursor-pointer"
+                        >
+                          <Archive className="w-3 h-3" />
+                          <span>Archive</span>
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            toggleArchiveScheduleMutation.mutate({ id: s.id, isActive: true });
+                          }}
+                          className="inline-flex items-center gap-1 px-2 py-1 rounded bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 text-[11px] cursor-pointer"
+                        >
+                          <RotateCcw className="w-3 h-3" />
+                          <span>Restore</span>
+                        </button>
+                      )}
+                    </div>
+                  )}
                 </div>
               );
             })
@@ -333,6 +494,159 @@ export function MaintenancePage() {
         </form>
       </Modal>
 
+      <Modal
+        open={scheduleModalOpen}
+        onOpenChange={(open) => {
+          setScheduleModalOpen(open);
+          if (!open) setEditingSchedule(null);
+        }}
+        title={editingSchedule ? `Edit Service Schedule · ${editingSchedule.vehicleReg}` : 'New Recurring Service Schedule'}
+      >
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            saveScheduleMutation.mutate();
+          }}
+          className="space-y-3"
+        >
+          {!editingSchedule && (
+            <div>
+              <FieldLabel>Vehicle</FieldLabel>
+              <SelectInput
+                required
+                value={schedVehicleId}
+                onChange={(e) => {
+                  const nextId = e.target.value;
+                  setSchedVehicleId(nextId);
+                  const veh = (vehData?.vehicles || []).find((v) => v.id === nextId);
+                  if (veh) {
+                    const interval = Number(schedIntervalKm || 10000);
+                    setSchedNextDueKm(String(Number(veh.currentOdometerKm || 0) + interval));
+                  }
+                }}
+              >
+                <option value="">Select vehicle...</option>
+                {(vehData?.vehicles || []).map((v) => (
+                  <option key={v.id} value={v.id}>
+                    {v.registrationNumber} · {v.make} ({Number(v.currentOdometerKm || 0).toLocaleString()} km)
+                  </option>
+                ))}
+              </SelectInput>
+            </div>
+          )}
+
+          <div>
+            <FieldLabel>Service Type</FieldLabel>
+            <Input
+              required
+              value={schedServiceType}
+              onChange={(e) => setSchedServiceType(e.target.value)}
+              placeholder="e.g. Major Engine Oil & Filter Service"
+            />
+          </div>
+
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <FieldLabel>Interval (km, min 500)</FieldLabel>
+              <Input
+                type="number"
+                min={500}
+                value={schedIntervalKm}
+                onChange={(e) => setSchedIntervalKm(e.target.value)}
+              />
+            </div>
+            <div>
+              <FieldLabel>Interval (days, min 7)</FieldLabel>
+              <Input
+                type="number"
+                min={7}
+                value={schedIntervalDays}
+                onChange={(e) => setSchedIntervalDays(e.target.value)}
+              />
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <FieldLabel>Next Due Odometer (km)</FieldLabel>
+              <Input
+                type="number"
+                min={0}
+                value={schedNextDueKm}
+                onChange={(e) => setSchedNextDueKm(e.target.value)}
+              />
+            </div>
+            <div>
+              <FieldLabel>Next Due Date</FieldLabel>
+              <Input
+                type="date"
+                value={schedNextDueDate}
+                onChange={(e) => setSchedNextDueDate(e.target.value)}
+              />
+            </div>
+          </div>
+
+          <div className="flex justify-end gap-2 pt-2">
+            <Button
+              type="button"
+              variant="ghost"
+              onClick={() => {
+                setScheduleModalOpen(false);
+                setEditingSchedule(null);
+              }}
+            >
+              Cancel
+            </Button>
+            <Button
+              type="submit"
+              variant="emerald"
+              disabled={saveScheduleMutation.isPending || (!editingSchedule && !schedVehicleId) || schedServiceType.trim().length < 3}
+            >
+              {saveScheduleMutation.isPending
+                ? 'Saving...'
+                : editingSchedule
+                  ? 'Save Changes'
+                  : 'Create Schedule'}
+            </Button>
+          </div>
+        </form>
+      </Modal>
+
+      <Modal
+        open={Boolean(archiveScheduleTarget)}
+        onOpenChange={(open) => {
+          if (!open) setArchiveScheduleTarget(null);
+        }}
+        title={archiveScheduleTarget ? `Archive Schedule · ${archiveScheduleTarget.vehicleReg}` : 'Archive Schedule'}
+      >
+        {archiveScheduleTarget && (
+          <div className="space-y-4">
+            <div className="rounded-xl bg-amber-500/10 border border-amber-400/25 p-3 text-xs text-slate-200 space-y-1">
+              <div className="font-semibold text-amber-300">Archive Service Schedule Reminder</div>
+              <p>
+                Archiving <strong className="text-white">{archiveScheduleTarget.serviceType}</strong> for{' '}
+                <span className="font-mono-tabular font-semibold text-white">{archiveScheduleTarget.vehicleReg}</span> hides it from active service reminders while preserving maintenance history. You can restore it anytime from Show Archived.
+              </p>
+            </div>
+            <div className="flex justify-end gap-2">
+              <Button type="button" variant="ghost" onClick={() => setArchiveScheduleTarget(null)}>
+                Cancel
+              </Button>
+              <Button
+                type="button"
+                variant="danger"
+                disabled={toggleArchiveScheduleMutation.isPending}
+                onClick={() =>
+                  toggleArchiveScheduleMutation.mutate({ id: archiveScheduleTarget.id, isActive: false })
+                }
+              >
+                {toggleArchiveScheduleMutation.isPending ? 'Archiving...' : 'Confirm Archive'}
+              </Button>
+            </div>
+          </div>
+        )}
+      </Modal>
+
       <ReceiptPreviewModal receipt={activeReceipt} onClose={() => setActiveReceipt(null)} />
     </div>
   );
@@ -358,7 +672,7 @@ export function InspectionsPage() {
   const [damageNotes, setDamageNotes] = useState('');
   const [items, setItems] = useState(DEFAULT_CHECKLIST);
 
-  const { data, isLoading } = useQuery({
+  const { data, isLoading, error, refetch } = useQuery({
     queryKey: ['inspections', activeOrg?.id],
     queryFn: () => apiFetch<{ inspections: any[]; incidents: any[] }>('/inspections'),
     enabled: Boolean(activeOrg?.id),
@@ -433,6 +747,12 @@ export function InspectionsPage() {
           </Button>
         )}
       </div>
+
+      <QueryErrorBanner
+        title="Unable to load inspection & incident records"
+        error={error}
+        onRetry={() => void refetch()}
+      />
 
       {isLoading ? (
         <div className="h-48 rounded-xl bg-white/[0.06] animate-pulse border border-white/10" />

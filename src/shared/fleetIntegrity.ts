@@ -1,3 +1,5 @@
+import type { Permission, TripStatus } from './rbac.ts';
+
 export interface DispatchActiveTripContext {
   id: string;
   tripCode: string;
@@ -171,5 +173,84 @@ export function validateMonotonicOdometer(
     valid: true,
     minAllowedKm,
     reason: null,
+  };
+}
+
+const TRIP_TRANSITION_PERMISSIONS: Record<TripStatus, Permission[]> = {
+  REQUESTED: ['trips:approve'],
+  APPROVED: ['trips:approve'],
+  ASSIGNED: ['trips:approve'],
+  IN_PROGRESS: ['trips:execute'],
+  COMPLETED: ['trips:execute'],
+  REVIEWED: ['trips:approve'],
+  REJECTED: ['trips:approve'],
+  CANCELLED: ['trips:approve'],
+};
+
+export function getRequiredTripTransitionPermissions(targetStatus: TripStatus): Permission[] {
+  return TRIP_TRANSITION_PERMISSIONS[targetStatus] ?? ['trips:approve'];
+}
+
+export interface DriverComplianceAssessment {
+  compliant: boolean;
+  requiresOverride: boolean;
+  isLicenceExpired: boolean;
+  isNonActiveStatus: boolean;
+  warnings: string[];
+}
+
+export function assessDriverDispatchCompliance(
+  driver: {
+    fullName?: string | null;
+    licenceExpiry?: string | null;
+    availabilityStatus?: string | null;
+  } | null | undefined,
+  now: Date = new Date()
+): DriverComplianceAssessment {
+  if (!driver) {
+    return {
+      compliant: true,
+      requiresOverride: false,
+      isLicenceExpired: false,
+      isNonActiveStatus: false,
+      warnings: [],
+    };
+  }
+
+  const warnings: string[] = [];
+  let isLicenceExpired = false;
+  let isNonActiveStatus = false;
+
+  const rawExpiry = String(driver.licenceExpiry || '').trim();
+  if (rawExpiry) {
+    const expiryIso = rawExpiry.slice(0, 10);
+    const todayIso = now.toISOString().slice(0, 10);
+    if (/^\d{4}-\d{2}-\d{2}$/.test(expiryIso)) {
+      if (expiryIso < todayIso) {
+        isLicenceExpired = true;
+        warnings.push(`Driving licence expired on ${expiryIso}.`);
+      }
+    } else {
+      const parsed = new Date(rawExpiry);
+      if (!Number.isNaN(parsed.getTime()) && parsed.getTime() < now.getTime()) {
+        isLicenceExpired = true;
+        warnings.push(`Driving licence expired (${rawExpiry}).`);
+      }
+    }
+  }
+
+  const status = String(driver.availabilityStatus || '').trim();
+  if (status && status !== 'Available') {
+    isNonActiveStatus = true;
+    warnings.push(`Driver status is "${status}" instead of Available.`);
+  }
+
+  const compliant = warnings.length === 0;
+  return {
+    compliant,
+    requiresOverride: !compliant,
+    isLicenceExpired,
+    isNonActiveStatus,
+    warnings,
   };
 }

@@ -25,7 +25,8 @@ import {
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext.tsx';
 import { ROLE_LABELS, type RoleKey } from '../shared/rbac.ts';
-import { Button, MaasaiDivider, SelectInput } from './ui/primitives.tsx';
+import { Button, MaasaiDivider } from './ui/primitives.tsx';
+import { WorkspaceSwitcher } from './WorkspaceSwitcher.tsx';
 import { cn } from '../lib/utils.ts';
 
 interface NavItem {
@@ -36,7 +37,7 @@ interface NavItem {
 }
 
 export function AppShell() {
-  const { user, activeOrg, organizations, setActiveOrgId, signOut, startDemoSession, can, apiFetch } = useAuth();
+  const { user, activeOrg, signOut, startDemoSession, can, apiFetch } = useAuth();
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const location = useLocation();
   const navigate = useNavigate();
@@ -94,30 +95,16 @@ export function AppShell() {
         <MaasaiDivider className="mt-3 opacity-90" />
       </div>
 
-      {/* Organization Selector */}
+      {/* Active Organization Summary */}
       <div className="px-4 py-3 border-b border-white/10 bg-white/[0.02]">
         <div className="text-[11px] text-slate-400 mb-1 flex items-center justify-between">
-          <span>Active Organization</span>
+          <span>Active Workspace</span>
           {activeOrg?.isDemo && <span className="text-emerald-400 font-medium">Demo Sandbox</span>}
         </div>
-        {organizations.length > 1 ? (
-          <SelectInput
-            value={activeOrg?.id || ''}
-            onChange={(e) => setActiveOrgId(e.target.value)}
-            className="h-8 text-xs bg-white/10 border-white/15 text-white"
-          >
-            {organizations.map((org) => (
-              <option key={org.id} value={org.id}>
-                {org.name}
-              </option>
-            ))}
-          </SelectInput>
-        ) : (
-          <div className="text-xs font-medium text-white truncate flex items-center gap-1.5">
-            <Building2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-            <span className="truncate">{activeOrg?.name || 'No Organization'}</span>
-          </div>
-        )}
+        <div className="text-xs font-medium text-white truncate flex items-center gap-1.5">
+          <Building2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+          <span className="truncate">{activeOrg?.name || 'No Organization'}</span>
+        </div>
       </div>
 
       {/* Navigation Links */}
@@ -220,19 +207,17 @@ export function AppShell() {
       <div className="flex-1 min-w-0 flex flex-col">
         {/* Top Bar Contract: Breadcrumb trail left + 1-2 contextual actions right */}
         <header className="sticky top-0 z-30 h-14 px-4 sm:px-6 bg-[#070E1C]/75 backdrop-blur-xl border-b border-white/10 flex items-center justify-between gap-4 no-print">
-          <div className="flex items-center gap-3 min-w-0">
+          <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
             <button
               onClick={() => setMobileNavOpen(true)}
-              className="lg:hidden min-h-[40px] min-w-[40px] flex items-center justify-center rounded-lg text-slate-200 hover:bg-white/10 cursor-pointer"
+              className="lg:hidden min-h-[40px] min-w-[40px] flex items-center justify-center rounded-lg text-slate-200 hover:bg-white/10 cursor-pointer shrink-0"
               aria-label="Open navigation"
             >
               <Menu className="w-5 h-5" />
             </button>
-            <div className="flex items-center gap-2 text-sm min-w-0 truncate">
-              <span className="text-slate-400 hidden sm:inline truncate">{activeOrg?.name || 'FleetCore'}</span>
-              <span className="text-slate-600 hidden sm:inline" aria-hidden="true">/</span>
-              <span className="font-semibold text-white truncate">{segmentLabel}</span>
-            </div>
+            <WorkspaceSwitcher />
+            <span className="text-slate-600 hidden sm:inline shrink-0" aria-hidden="true">/</span>
+            <span className="font-semibold text-sm text-white truncate hidden sm:inline">{segmentLabel}</span>
           </div>
 
           <div className="flex items-center gap-2.5 shrink-0">

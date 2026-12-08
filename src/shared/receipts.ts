@@ -262,7 +262,13 @@ export function buildFuelReceipt(params: {
     ],
     totalLabel: 'Total Fuel Amount',
     totalDisplay: formatMoney(total, currency),
-    notes: tx?.isAnomaly && tx?.anomalyReason ? `Anomaly Notice: ${tx.anomalyReason}` : null,
+    notes:
+      [
+        tx?.isAnomaly && tx?.anomalyReason ? `Anomaly Notice: ${tx.anomalyReason}` : null,
+        tx?.reviewNotes ? `Review Note: ${tx.reviewNotes}` : null,
+      ]
+        .filter(Boolean)
+        .join(' · ') || null,
     leftSignatureLabel: 'Driver Sign-Off',
     leftSignatureName: tx?.driverName || 'Driver',
     rightSignatureLabel: 'Finance / Fuel Approver',

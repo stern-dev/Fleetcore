@@ -5,7 +5,7 @@ import { useForm } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
 import { z } from 'zod';
 import { toast } from 'sonner';
-import { Archive, ArrowLeft, Download, Plus, Search, Truck, UserCheck } from 'lucide-react';
+import { Archive, ArrowLeft, Download, Plus, Printer, Search, Truck, UserCheck } from 'lucide-react';
 import { useAuth } from '../context/AuthContext.tsx';
 import { formatMoney } from '../shared/rbac.ts';
 import {
@@ -15,7 +15,17 @@ import {
   KENYAN_LOGISTICS_CATALOG,
   type VehicleCatalogItem,
 } from '../shared/vehicleCatalog.ts';
+import {
+  buildFuelReceipt,
+  buildInspectionReceipt,
+  buildMaintenanceReceipt,
+  buildTripReceipt,
+  type ReceiptDocument,
+} from '../shared/receipts.ts';
 import { invalidateFleetOdometerQueries } from '../lib/fleetSync.ts';
+import { ReceiptAttachmentViewer } from '../components/ReceiptAttachmentInput.tsx';
+import { ReceiptPreviewModal } from '../components/ReceiptPreviewModal.tsx';
+import { QueryErrorBanner } from '../components/ErrorBoundary.tsx';
 import {
   Button,
   EmptyState,
@@ -59,7 +69,7 @@ export function VehiclesListPage() {
   const [customModelMode, setCustomModelMode] = useState(false);
   const [specAutoFilledLabel, setSpecAutoFilledLabel] = useState<string | null>(null);
 
-  const { data, isLoading } = useQuery({
+  const { data, isLoading, error, refetch } = useQuery({
     queryKey: ['vehicles', activeOrg?.id, search, statusFilter, sortBy, page],
     queryFn: () =>
       apiFetch<{ vehicles: any[]; pagination: { page: number; totalPages: number; total: number } }>(
@@ -202,6 +212,12 @@ export function VehiclesListPage() {
           )}
         </div>
       </div>
+
+      <QueryErrorBanner
+        title="Unable to load vehicle registry"
+        error={error}
+        onRetry={() => void refetch()}
+      />
 
       {/* Filters */}
       <GlassCard className="p-4">
@@ -542,9 +558,12 @@ export function VehicleDetailsPage() {
   const qc = useQueryClient();
   const { activeOrg, apiFetch, can } = useAuth();
   const [assignOpen, setAssignOpen] = useState(false);
+  const [archiveOpen, setArchiveOpen] = useState(false);
   const [selectedDriverId, setSelectedDriverId] = useState('');
+  const [historyTab, setHistoryTab] = useState<'trips' | 'fuel' | 'maintenance' | 'inspections'>('trips');
+  const [activeReceipt, setActiveReceipt] = useState<ReceiptDocument | null>(null);
 
-  const { data, isLoading } = useQuery({
+  const { data, isLoading, error, refetch } = useQuery({
     queryKey: ['vehicle-detail', activeOrg?.id, id],
     queryFn: () => apiFetch<any>(`/vehicles/${id}`),
     enabled: Boolean(activeOrg?.id && id),
@@ -578,13 +597,30 @@ export function VehicleDetailsPage() {
       }),
     onSuccess: () => {
       toast.success('Vehicle archived');
+      setArchiveOpen(false);
       navigate('/app/vehicles');
     },
     onError: (err: Error) => toast.error(err.message),
   });
 
-  if (isLoading || !data) {
+  if (isLoading) {
     return <div className="h-64 rounded-xl bg-white/[0.06] animate-pulse border border-white/10" />;
+  }
+
+  if (error || !data) {
+    return (
+      <div className="space-y-4">
+        <Button variant="outline" size="sm" onClick={() => navigate('/app/vehicles')}>
+          <ArrowLeft className="w-3.5 h-3.5" />
+          <span>Back to Registry</span>
+        </Button>
+        <QueryErrorBanner
+          title="Unable to load vehicle profile"
+          error={error || new Error('Vehicle record could not be loaded.')}
+          onRetry={() => void refetch()}
+        />
+      </div>
+    );
   }
 
   const v = data.vehicle;
@@ -615,11 +651,7 @@ export function VehicleDetailsPage() {
             <Button
               variant="outline"
               size="sm"
-              onClick={() => {
-                if (confirm(`Archive ${v.registrationNumber}? Historical records will be preserved.`)) {
-                  archiveMutation.mutate();
-                }
-              }}
+              onClick={() => setArchiveOpen(true)}
             >
               <Archive className="w-3.5 h-3.5" />
               <span>Archive</span>
@@ -670,33 +702,218 @@ export function VehicleDetailsPage() {
             )}
           </GlassCard>
 
-          <GlassCard>
-            <h2 className="text-base font-bold text-white mb-3">Recent Trips &amp; Fuel</h2>
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
+          <GlassCard className="space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
               <div>
-                <div className="font-semibold text-slate-300 mb-2">Trips ({data.trips?.length ?? 0})</div>
-                {(data.trips || []).slice(0, 5).map((t: any) => (
-                  <div key={t.id} className="py-1.5 border-b border-white/10 flex justify-between">
-                    <span className="text-slate-300">
-                      <Link to={`/app/trips/${t.id}`} className="font-mono-tabular font-semibold text-emerald-400 hover:text-emerald-300 hover:underline">
-                        {t.tripCode}
-                      </Link>{' '}
-                      · {t.destination}
-                    </span>
-                    <StatusText status={t.status} />
-                  </div>
-                ))}
+                <h2 className="text-base font-bold text-white">Vehicle Operational History &amp; Receipts</h2>
+                <p className="text-xs text-slate-400">
+                  Trips, fuel slips, workshop job cards, and safety certificates for {v.registrationNumber}
+                </p>
               </div>
-              <div>
-                <div className="font-semibold text-slate-300 mb-2">Fuel Logs ({data.fuelTransactions?.length ?? 0})</div>
-                {(data.fuelTransactions || []).slice(0, 5).map((f: any) => (
-                  <div key={f.id} className="py-1.5 border-b border-white/10 flex justify-between font-mono-tabular text-slate-200">
-                    <span>{f.station} · {f.litres}L</span>
-                    <span className="text-white font-semibold">{formatMoney(f.totalAmount, currency)}</span>
-                  </div>
+              <div className="flex flex-wrap items-center gap-1 p-1 bg-white/[0.05] border border-white/12 rounded-xl">
+                {[
+                  { id: 'trips', label: `Trips (${data.trips?.length ?? 0})` },
+                  { id: 'fuel', label: `Fuel (${data.fuelTransactions?.length ?? 0})` },
+                  { id: 'maintenance', label: `Maintenance (${data.maintenanceRecords?.length ?? 0})` },
+                  { id: 'inspections', label: `Inspections (${data.inspections?.length ?? 0})` },
+                ].map((t) => (
+                  <button
+                    key={t.id}
+                    type="button"
+                    onClick={() => setHistoryTab(t.id as any)}
+                    className={`px-3 py-1 rounded-lg text-xs font-semibold cursor-pointer transition-colors whitespace-nowrap ${
+                      historyTab === t.id
+                        ? 'bg-gradient-to-r from-[#006B3F] to-[#059669] text-white'
+                        : 'text-slate-300 hover:text-white'
+                    }`}
+                  >
+                    {t.label}
+                  </button>
                 ))}
               </div>
             </div>
+
+            {historyTab === 'trips' && (
+              !(data.trips?.length) ? (
+                <p className="text-xs text-slate-400 py-3">No trips recorded for this vehicle yet.</p>
+              ) : (
+                <div className="space-y-2 text-xs">
+                  {(data.trips || []).map((t: any) => (
+                    <div key={t.id} className="py-2 border-b border-white/10 flex flex-wrap items-center justify-between gap-3">
+                      <div className="min-w-0">
+                        <Link
+                          to={`/app/trips/${t.id}`}
+                          className="font-mono-tabular font-semibold text-emerald-400 hover:text-emerald-300 hover:underline"
+                        >
+                          {t.tripCode}
+                        </Link>
+                        <span className="text-slate-200"> · {t.departureLocation} → {t.destination}</span>
+                        <div className="text-[11px] text-slate-400 mt-0.5">
+                          {t.purpose} {t.distanceTravelledKm > 0 ? `· ${t.distanceTravelledKm} km` : ''}
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <StatusText status={t.status} />
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          onClick={() =>
+                            setActiveReceipt(
+                              buildTripReceipt({
+                                trip: t,
+                                vehicle: v,
+                                organizationName: activeOrg?.name || 'FleetCore Workspace',
+                                currency,
+                              })
+                            )
+                          }
+                        >
+                          <Printer className="w-3.5 h-3.5" />
+                          <span>Receipt</span>
+                        </Button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )
+            )}
+
+            {historyTab === 'fuel' && (
+              !(data.fuelTransactions?.length) ? (
+                <p className="text-xs text-slate-400 py-3">No fuel fills logged for this vehicle yet.</p>
+              ) : (
+                <div className="space-y-2 text-xs">
+                  {(data.fuelTransactions || []).map((f: any) => (
+                    <div key={f.id} className="py-2 border-b border-white/10 flex flex-wrap items-center justify-between gap-3">
+                      <div>
+                        <div className="font-semibold text-white">
+                          {f.station} · <span className="font-mono-tabular text-emerald-400">{Number(f.litres || 0).toFixed(1)} L</span>
+                        </div>
+                        <div className="text-[11px] font-mono-tabular text-slate-400">
+                          {Number(f.odometerKm || 0).toLocaleString()} km
+                          {f.calculatedEfficiencyKmPerL ? ` · ${f.calculatedEfficiencyKmPerL} km/L` : ''}
+                        </div>
+                        {f.reviewNotes && (
+                          <div className="text-[11px] text-slate-300 mt-0.5">
+                            Review note: {f.reviewNotes}
+                          </div>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <span className="font-mono-tabular font-semibold text-white">{formatMoney(f.totalAmount, currency)}</span>
+                        <StatusText status={f.status} />
+                        <ReceiptAttachmentViewer receiptUrl={f.receiptUrl} label="Attachment" />
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          onClick={() =>
+                            setActiveReceipt(
+                              buildFuelReceipt({
+                                tx: {
+                                  ...f,
+                                  vehicleReg: f.vehicleReg || v.registrationNumber,
+                                },
+                                organizationName: activeOrg?.name || 'FleetCore Workspace',
+                                currency,
+                              })
+                            )
+                          }
+                        >
+                          <Printer className="w-3.5 h-3.5" />
+                          <span>Slip</span>
+                        </Button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )
+            )}
+
+            {historyTab === 'maintenance' && (
+              !(data.maintenanceRecords?.length) ? (
+                <p className="text-xs text-slate-400 py-3">No maintenance job cards recorded for this vehicle yet.</p>
+              ) : (
+                <div className="space-y-2 text-xs">
+                  {(data.maintenanceRecords || []).map((r: any) => (
+                    <div key={r.id} className="py-2 border-b border-white/10 flex flex-wrap items-center justify-between gap-3">
+                      <div>
+                        <div className="font-semibold text-white">{r.title}</div>
+                        <div className="text-[11px] text-slate-400">
+                          {r.garageName} · {r.maintenanceType} · {r.downtimeHours}h downtime
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <span className="font-mono-tabular font-semibold text-white">{formatMoney(r.totalCost, currency)}</span>
+                        <StatusText status={r.status} />
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          onClick={() =>
+                            setActiveReceipt(
+                              buildMaintenanceReceipt({
+                                record: {
+                                  ...r,
+                                  vehicleReg: r.vehicleReg || v.registrationNumber,
+                                },
+                                organizationName: activeOrg?.name || 'FleetCore Workspace',
+                                currency,
+                              })
+                            )
+                          }
+                        >
+                          <Printer className="w-3.5 h-3.5" />
+                          <span>Job Card</span>
+                        </Button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )
+            )}
+
+            {historyTab === 'inspections' && (
+              !(data.inspections?.length) ? (
+                <p className="text-xs text-slate-400 py-3">No inspections recorded for this vehicle yet.</p>
+              ) : (
+                <div className="space-y-2 text-xs">
+                  {(data.inspections || []).map((insp: any) => (
+                    <div key={insp.id} className="py-2 border-b border-white/10 flex flex-wrap items-center justify-between gap-3">
+                      <div>
+                        <div className="font-semibold text-white font-mono-tabular">
+                          {insp.inspectionType?.replace(/_/g, ' ')} · {Number(insp.odometerKm || 0).toLocaleString()} km
+                        </div>
+                        <div className="text-[11px] text-slate-400">
+                          {insp.damageNotes || 'No defects noted'}
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <StatusText status={insp.overallResult} />
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          onClick={() =>
+                            setActiveReceipt(
+                              buildInspectionReceipt({
+                                inspection: {
+                                  ...insp,
+                                  vehicleReg: insp.vehicleReg || v.registrationNumber,
+                                  vehicleModel: `${v.make} ${v.model}`,
+                                },
+                                organizationName: activeOrg?.name || 'FleetCore Workspace',
+                                currency,
+                              })
+                            )
+                          }
+                        >
+                          <Printer className="w-3.5 h-3.5" />
+                          <span>Certificate</span>
+                        </Button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )
+            )}
           </GlassCard>
         </div>
       </div>
@@ -728,6 +945,31 @@ export function VehicleDetailsPage() {
           </div>
         </div>
       </Modal>
+
+      <Modal open={archiveOpen} onOpenChange={setArchiveOpen} title={`Archive ${v.registrationNumber}`}>
+        <div className="space-y-4">
+          <div className="rounded-xl bg-amber-500/10 border border-amber-400/25 p-3 text-xs text-slate-200 space-y-1">
+            <div className="font-semibold text-amber-300">Confirm Fleet Registry Archive</div>
+            <p>
+              Archiving <span className="font-mono-tabular font-semibold text-white">{v.registrationNumber}</span> ({v.make} {v.model}) marks the unit Inactive and removes it from active dispatch queues while preserving all trips, fuel logs, maintenance, and inspection records.
+            </p>
+          </div>
+          <div className="flex justify-end gap-2">
+            <Button variant="ghost" onClick={() => setArchiveOpen(false)}>
+              Cancel
+            </Button>
+            <Button
+              variant="danger"
+              disabled={archiveMutation.isPending}
+              onClick={() => archiveMutation.mutate()}
+            >
+              {archiveMutation.isPending ? 'Archiving...' : 'Archive Vehicle'}
+            </Button>
+          </div>
+        </div>
+      </Modal>
+
+      <ReceiptPreviewModal receipt={activeReceipt} onClose={() => setActiveReceipt(null)} />
     </div>
   );
 }

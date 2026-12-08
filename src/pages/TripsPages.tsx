@@ -2,13 +2,17 @@ import React, { useState } from 'react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
-import { ArrowLeft, CheckCircle2, Play, Plus, Printer, Route, XCircle } from 'lucide-react';
+import { AlertTriangle, ArrowLeft, CheckCircle2, Play, Plus, Printer, Route, XCircle } from 'lucide-react';
 import { useAuth } from '../context/AuthContext.tsx';
 import { formatMoney } from '../shared/rbac.ts';
-import { validateMonotonicOdometer } from '../shared/fleetIntegrity.ts';
+import {
+  assessDriverDispatchCompliance,
+  validateMonotonicOdometer,
+} from '../shared/fleetIntegrity.ts';
 import { buildTripReceipt, type ReceiptDocument } from '../shared/receipts.ts';
 import { invalidateFleetOdometerQueries } from '../lib/fleetSync.ts';
 import { ReceiptPreviewModal } from '../components/ReceiptPreviewModal.tsx';
+import { QueryErrorBanner } from '../components/ErrorBoundary.tsx';
 import {
   Button,
   EmptyState,
@@ -35,7 +39,7 @@ export function TripsListPage() {
   const [purpose, setPurpose] = useState('');
   const [cargoOrPassengers, setCargoOrPassengers] = useState('');
 
-  const { data, isLoading } = useQuery({
+  const { data, isLoading, error, refetch } = useQuery({
     queryKey: ['trips', activeOrg?.id, statusFilter],
     queryFn: () => apiFetch<{ trips: any[] }>(`/trips?status=${statusFilter}`),
     enabled: Boolean(activeOrg?.id),
@@ -82,6 +86,12 @@ export function TripsListPage() {
           </Button>
         )}
       </div>
+
+      <QueryErrorBanner
+        title="Unable to load dispatch trips"
+        error={error}
+        onRetry={() => void refetch()}
+      />
 
       {/* Segmented Status Filter */}
       <div className="flex flex-wrap items-center gap-1.5 p-1 bg-white/[0.05] border border-white/12 rounded-xl w-fit">
@@ -245,11 +255,13 @@ export function TripDetailsPage() {
 
   const [vehicleId, setVehicleId] = useState('');
   const [driverId, setDriverId] = useState('');
+  const [complianceOverrideConfirmed, setComplianceOverrideConfirmed] = useState(false);
+  const [overrideReason, setOverrideReason] = useState('');
   const [endOdo, setEndOdo] = useState('');
   const [reason, setReason] = useState('');
   const [activeReceipt, setActiveReceipt] = useState<ReceiptDocument | null>(null);
 
-  const { data, isLoading } = useQuery({
+  const { data, isLoading, error, refetch } = useQuery({
     queryKey: ['trip-detail', activeOrg?.id, id],
     queryFn: () => apiFetch<any>(`/trips/${id}`),
     enabled: Boolean(activeOrg?.id && id),
@@ -277,8 +289,24 @@ export function TripDetailsPage() {
     onError: (err: Error) => toast.error(err.message),
   });
 
-  if (isLoading || !data) {
+  if (isLoading) {
     return <div className="h-64 rounded-xl bg-white/[0.06] animate-pulse border border-white/10" />;
+  }
+
+  if (error || !data) {
+    return (
+      <div className="space-y-4">
+        <Button variant="outline" size="sm" onClick={() => navigate('/app/trips')}>
+          <ArrowLeft className="w-3.5 h-3.5" />
+          <span>Back to Trips</span>
+        </Button>
+        <QueryErrorBanner
+          title="Unable to load trip dispatch record"
+          error={error || new Error('Trip record could not be loaded.')}
+          onRetry={() => void refetch()}
+        />
+      </div>
+    );
   }
 
   const trip = data.trip;
@@ -392,49 +420,110 @@ export function TripDetailsPage() {
           </div>
         )}
 
-        {trip.status === 'APPROVED' && can('trips:approve') && (
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-3 border-t border-white/10 items-end">
-            <div>
-              <FieldLabel>Assign Vehicle (Blocks unsafe/workshop units)</FieldLabel>
-              <SelectInput
-                value={vehicleId}
-                onChange={(e) => {
-                  const nextVehId = e.target.value;
-                  setVehicleId(nextVehId);
-                  const chosen = (vehData?.vehicles || []).find((v) => v.id === nextVehId);
-                  if (chosen?.assignedDriverId) {
-                    setDriverId(chosen.assignedDriverId);
+        {trip.status === 'APPROVED' && can('trips:approve') && (() => {
+          const selectedDriver = (drvData?.drivers || []).find((d) => d.id === driverId) || null;
+          const driverCompliance = assessDriverDispatchCompliance(selectedDriver);
+          const blockedByUnconfirmedOverride =
+            Boolean(driverId) && driverCompliance.requiresOverride && !complianceOverrideConfirmed;
+
+          return (
+            <div className="space-y-3 pt-3 border-t border-white/10">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 items-end">
+                <div>
+                  <FieldLabel>Assign Vehicle (Blocks unsafe/workshop units)</FieldLabel>
+                  <SelectInput
+                    value={vehicleId}
+                    onChange={(e) => {
+                      const nextVehId = e.target.value;
+                      setVehicleId(nextVehId);
+                      const chosen = (vehData?.vehicles || []).find((v) => v.id === nextVehId);
+                      if (chosen?.assignedDriverId) {
+                        setDriverId(chosen.assignedDriverId);
+                        setComplianceOverrideConfirmed(false);
+                      }
+                    }}
+                  >
+                    <option value="">Select available vehicle...</option>
+                    {(vehData?.vehicles || []).map((v) => (
+                      <option key={v.id} value={v.id}>
+                        {v.registrationNumber} · {v.make} {v.model} ({v.status})
+                      </option>
+                    ))}
+                  </SelectInput>
+                </div>
+                <div>
+                  <FieldLabel>Assign Driver</FieldLabel>
+                  <SelectInput
+                    value={driverId}
+                    onChange={(e) => {
+                      setDriverId(e.target.value);
+                      setComplianceOverrideConfirmed(false);
+                      setOverrideReason('');
+                    }}
+                  >
+                    <option value="">Select driver...</option>
+                    {(drvData?.drivers || []).map((d) => (
+                      <option key={d.id} value={d.id}>
+                        {d.fullName} ({d.availabilityStatus})
+                      </option>
+                    ))}
+                  </SelectInput>
+                </div>
+                <Button
+                  variant="emerald"
+                  disabled={!vehicleId || !driverId || blockedByUnconfirmedOverride || transitionMutation.isPending}
+                  onClick={() =>
+                    transitionMutation.mutate({
+                      targetStatus: 'ASSIGNED',
+                      vehicleId,
+                      driverId,
+                      ...(driverCompliance.requiresOverride
+                        ? {
+                            complianceOverrideConfirmed: true,
+                            overrideReason: overrideReason.trim() || undefined,
+                          }
+                        : {}),
+                    })
                   }
-                }}
-              >
-                <option value="">Select available vehicle...</option>
-                {(vehData?.vehicles || []).map((v) => (
-                  <option key={v.id} value={v.id}>
-                    {v.registrationNumber} · {v.make} {v.model} ({v.status})
-                  </option>
-                ))}
-              </SelectInput>
+                >
+                  {driverCompliance.requiresOverride ? 'Override & Dispatch' : 'Assign & Dispatch'}
+                </Button>
+              </div>
+
+              {driverId && driverCompliance.requiresOverride && (
+                <div className="rounded-xl bg-amber-500/10 border border-amber-400/30 p-3.5 text-xs space-y-2.5">
+                  <div className="flex items-start gap-2 text-amber-300 font-semibold">
+                    <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                    <div>
+                      <div>Driver Compliance Warning · {selectedDriver?.fullName}</div>
+                      <ul className="list-disc pl-4 mt-1 font-normal text-amber-200 space-y-0.5">
+                        {driverCompliance.warnings.map((w) => (
+                          <li key={w}>{w}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-center pt-1">
+                    <label className="flex items-center gap-2 cursor-pointer text-slate-200 select-none">
+                      <input
+                        type="checkbox"
+                        checked={complianceOverrideConfirmed}
+                        onChange={(e) => setComplianceOverrideConfirmed(e.target.checked)}
+                        className="h-4 w-4 rounded border-white/25 bg-slate-900 accent-amber-500"
+                      />
+                      <span>Confirm manager override to dispatch this driver</span>
+                    </label>
+                    <Input
+                      value={overrideReason}
+                      onChange={(e) => setOverrideReason(e.target.value)}
+                      placeholder="Optional override note for audit log..."
+                    />
+                  </div>
+                </div>
+              )}
             </div>
-            <div>
-              <FieldLabel>Assign Driver</FieldLabel>
-              <SelectInput value={driverId} onChange={(e) => setDriverId(e.target.value)}>
-                <option value="">Select driver...</option>
-                {(drvData?.drivers || []).map((d) => (
-                  <option key={d.id} value={d.id}>
-                    {d.fullName} ({d.availabilityStatus})
-                  </option>
-                ))}
-              </SelectInput>
-            </div>
-            <Button
-              variant="emerald"
-              disabled={!vehicleId || !driverId || transitionMutation.isPending}
-              onClick={() => transitionMutation.mutate({ targetStatus: 'ASSIGNED', vehicleId, driverId })}
-            >
-              Assign &amp; Dispatch
-            </Button>
-          </div>
-        )}
+          );
+        })()}
 
         {trip.status === 'IN_PROGRESS' && can('trips:execute') && (() => {
           const minOdo = Math.max(trip.startOdometerKm ?? 0, data.vehicle?.currentOdometerKm ?? 0);

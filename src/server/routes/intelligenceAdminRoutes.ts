@@ -19,6 +19,7 @@ import {
   organizationSubscriptions,
   organizations,
   subscriptionPlans,
+  tripLocations,
   trips,
   vehicles,
 } from '../../db/schema.ts';
@@ -40,6 +41,7 @@ import {
   queryLiveDarajaStkStatus,
   settleMpesaTransaction,
 } from '../services/mpesa.ts';
+import { buildUtilizationHeatmap } from '../../shared/utilizationHeatmap.ts';
 
 export const intelligenceAdminRouter = Router();
 
@@ -59,19 +61,33 @@ intelligenceAdminRouter.get(
       const fromDate = String(req.query.from || '').trim();
       const toDate = String(req.query.to || '').trim();
 
-      const [orgVehicles, orgDrivers, orgTrips, orgFuel, orgExpenses, orgMaintenance, orgMaintenanceSchedules] =
-        await Promise.all([
-          db.select().from(vehicles).where(and(eq(vehicles.organizationId, orgId), eq(vehicles.isArchived, false))),
-          db.select().from(drivers).where(eq(drivers.organizationId, orgId)),
-          db.select().from(trips).where(eq(trips.organizationId, orgId)),
-          db.select().from(fuelTransactions).where(eq(fuelTransactions.organizationId, orgId)),
-          db.select().from(expenses).where(eq(expenses.organizationId, orgId)),
-          db.select().from(maintenanceRecords).where(eq(maintenanceRecords.organizationId, orgId)),
-          db
-            .select()
-            .from(maintenanceSchedules)
-            .where(and(eq(maintenanceSchedules.organizationId, orgId), eq(maintenanceSchedules.isActive, true))),
-        ]);
+      const [
+        orgVehicles,
+        orgDrivers,
+        orgTrips,
+        orgFuel,
+        orgExpenses,
+        orgMaintenance,
+        orgMaintenanceSchedules,
+        orgTelemetryPings,
+      ] = await Promise.all([
+        db.select().from(vehicles).where(and(eq(vehicles.organizationId, orgId), eq(vehicles.isArchived, false))),
+        db.select().from(drivers).where(eq(drivers.organizationId, orgId)),
+        db.select().from(trips).where(eq(trips.organizationId, orgId)),
+        db.select().from(fuelTransactions).where(eq(fuelTransactions.organizationId, orgId)),
+        db.select().from(expenses).where(eq(expenses.organizationId, orgId)),
+        db.select().from(maintenanceRecords).where(eq(maintenanceRecords.organizationId, orgId)),
+        db
+          .select()
+          .from(maintenanceSchedules)
+          .where(and(eq(maintenanceSchedules.organizationId, orgId), eq(maintenanceSchedules.isActive, true))),
+        db
+          .select()
+          .from(tripLocations)
+          .where(eq(tripLocations.organizationId, orgId))
+          .orderBy(desc(tripLocations.recordedAt))
+          .limit(400),
+      ]);
 
       const filteredVehicles = orgVehicles.filter((v) => {
         if (vehicleFilter && v.id !== vehicleFilter) return false;
@@ -248,6 +264,18 @@ intelligenceAdminRouter.get(
         };
       });
 
+      const filteredTelemetry = orgTelemetryPings.filter((p) => {
+        if (vehicleFilter && p.vehicleId !== vehicleFilter) return false;
+        if (departmentFilter && !vehicleIds.has(p.vehicleId)) return false;
+        return inDateRange(p.recordedAt);
+      });
+
+      const utilizationHeatmap = buildUtilizationHeatmap({
+        vehicles: filteredVehicles,
+        trips: filteredTrips,
+        telemetryPings: filteredTelemetry,
+      });
+
       const anomalies = filteredFuel.filter((f) => f.isAnomaly);
 
       res.json({
@@ -279,6 +307,7 @@ intelligenceAdminRouter.get(
         mostExpensiveVehicles: [...vehiclePerf].sort((a, b) => b.totalOperatingCost - a.totalOperatingCost).slice(0, 5),
         driverPerformance,
         fuelAnomaliesCount: anomalies.length,
+        utilizationHeatmap,
       });
     } catch (error) {
       console.error('Analytics query failed:', error);

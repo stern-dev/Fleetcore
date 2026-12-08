@@ -1,7 +1,9 @@
 import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
+import { useQueryClient } from '@tanstack/react-query';
 import { onAuthStateChanged, signInWithPopup, signOut as firebaseSignOut, type User } from 'firebase/auth';
 import { auth, googleAuthProvider } from '../lib/firebase.ts';
 import { hasPermission, type Permission, type RoleKey } from '../shared/rbac.ts';
+import { readSavedOrgId, resolvePreferredOrgId, writeSavedOrgId } from '../shared/workspaceSwitcher.ts';
 
 export interface OrgMembershipSummary {
   id: string;
@@ -33,6 +35,7 @@ interface AuthContextValue {
   activeOrg: OrgMembershipSummary | null;
   token: string | null;
   setActiveOrgId: (id: string) => void;
+  switchOrganization: (id: string) => OrgMembershipSummary | null;
   signInWithGoogle: () => Promise<OrgMembershipSummary[]>;
   signInWithEmail: (email: string, password: string) => Promise<OrgMembershipSummary[]>;
   registerWithEmail: (payload: {
@@ -50,7 +53,7 @@ interface AuthContextValue {
   acceptInvitation: (inviteCode: string) => Promise<OrgMembershipSummary[]>;
   startDemoSession: (role: RoleKey) => Promise<{ role: RoleKey; org: OrgMembershipSummary }>;
   signOut: () => Promise<void>;
-  refreshSession: () => Promise<OrgMembershipSummary[]>;
+  refreshSession: (preferredOrgId?: string) => Promise<OrgMembershipSummary[]>;
   can: (permission: Permission) => boolean;
   apiFetch: <T = unknown>(path: string, init?: RequestInit) => Promise<T>;
 }
@@ -58,33 +61,59 @@ interface AuthContextValue {
 const AuthContext = createContext<AuthContextValue | null>(null);
 
 export function AuthProvider({ children }: { children: React.ReactNode }) {
+  const queryClient = useQueryClient();
   const [loading, setLoading] = useState(true);
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
   const [token, setToken] = useState<string | null>(null);
   const [user, setUser] = useState<SessionUser | null>(null);
   const [organizations, setOrganizations] = useState<OrgMembershipSummary[]>([]);
-  const [activeOrgId, setActiveOrgId] = useState<string | null>(null);
+  const [activeOrgId, setActiveOrgIdState] = useState<string | null>(null);
 
   const activeOrg = organizations.find((o) => o.id === activeOrgId) || organizations[0] || null;
 
+  const setActiveOrgId = useCallback(
+    (id: string) => {
+      setActiveOrgIdState(id);
+      writeSavedOrgId(user?.uid, id);
+    },
+    [user?.uid]
+  );
+
+  const switchOrganization = useCallback(
+    (id: string): OrgMembershipSummary | null => {
+      const target = organizations.find((o) => o.id === id) || null;
+      if (!target) return null;
+      setActiveOrgIdState(target.id);
+      writeSavedOrgId(user?.uid, target.id);
+      void queryClient.invalidateQueries();
+      return target;
+    },
+    [organizations, queryClient, user?.uid]
+  );
+
   const applySessionPayload = useCallback(
-    (data: { token?: string; user: SessionUser; organizations?: OrgMembershipSummary[] }) => {
+    (data: { token?: string; user: SessionUser; organizations?: OrgMembershipSummary[] }, preferredOrgId?: string) => {
       if (data.token) setToken(data.token);
       setUser(data.user);
       const orgs = data.organizations || [];
       setOrganizations(orgs);
-      if (orgs.length > 0) {
-        setActiveOrgId((prev) => (prev && orgs.some((o) => o.id === prev) ? prev : orgs[0].id));
-      } else {
-        setActiveOrgId(null);
-      }
+      const savedOrgId = readSavedOrgId(data.user.uid);
+      setActiveOrgIdState((prev) => {
+        const nextId = resolvePreferredOrgId(orgs, {
+          explicitOrgId: preferredOrgId,
+          currentOrgId: prev,
+          savedOrgId,
+        });
+        writeSavedOrgId(data.user.uid, nextId);
+        return nextId;
+      });
       return orgs;
     },
     []
   );
 
   const hydrateFromToken = useCallback(
-    async (bearerToken: string) => {
+    async (bearerToken: string, preferredOrgId?: string) => {
       const res = await fetch('/api/v1/auth/me', {
         headers: { Authorization: `Bearer ${bearerToken}` },
       });
@@ -92,7 +121,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         throw new Error('Failed to load session profile');
       }
       const data = await res.json();
-      return applySessionPayload(data);
+      return applySessionPayload(data, preferredOrgId);
     },
     [applySessionPayload]
   );
@@ -212,7 +241,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       setToken(data.token);
       setUser(data.user);
       setOrganizations([data.activeOrganization]);
-      setActiveOrgId(data.activeOrganization.id);
+      setActiveOrgIdState(data.activeOrganization.id);
       return { role, org: data.activeOrganization as OrgMembershipSummary };
     },
     [firebaseUser]
@@ -225,21 +254,24 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     setToken(null);
     setUser(null);
     setOrganizations([]);
-    setActiveOrgId(null);
+    setActiveOrgIdState(null);
   }, [firebaseUser]);
 
-  const refreshSession = useCallback(async () => {
-    let activeToken = token;
-    if (
-      firebaseUser &&
-      (!activeToken || (!activeToken.startsWith('fc_demo.') && !activeToken.startsWith('fc_auth.')))
-    ) {
-      activeToken = await firebaseUser.getIdToken(true);
-      setToken(activeToken);
-    }
-    if (!activeToken) return [];
-    return hydrateFromToken(activeToken);
-  }, [firebaseUser, hydrateFromToken, token]);
+  const refreshSession = useCallback(
+    async (preferredOrgId?: string) => {
+      let activeToken = token;
+      if (
+        firebaseUser &&
+        (!activeToken || (!activeToken.startsWith('fc_demo.') && !activeToken.startsWith('fc_auth.')))
+      ) {
+        activeToken = await firebaseUser.getIdToken(true);
+        setToken(activeToken);
+      }
+      if (!activeToken) return [];
+      return hydrateFromToken(activeToken, preferredOrgId);
+    },
+    [firebaseUser, hydrateFromToken, token]
+  );
 
   const acceptInvitation = useCallback(
     async (inviteCode: string) => {
@@ -265,9 +297,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       if (!res.ok) {
         throw new Error(data.error || 'Unable to accept invitation');
       }
-      return hydrateFromToken(activeToken);
+      if (data.organizationId) {
+        writeSavedOrgId(user?.uid, data.organizationId);
+      }
+      return hydrateFromToken(activeToken, data.organizationId);
     },
-    [firebaseUser, hydrateFromToken, token]
+    [firebaseUser, hydrateFromToken, token, user?.uid]
   );
 
   const can = useCallback(
@@ -320,6 +355,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         activeOrg,
         token,
         setActiveOrgId,
+        switchOrganization,
         signInWithGoogle,
         signInWithEmail,
         registerWithEmail,

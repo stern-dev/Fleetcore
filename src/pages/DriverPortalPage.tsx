@@ -30,7 +30,10 @@ import {
 } from '../shared/receipts.ts';
 import { buildDriverPortalSummary } from '../shared/driverPortalSummary.ts';
 import { invalidateFleetOdometerQueries } from '../lib/fleetSync.ts';
+import { ReceiptAttachmentInput, ReceiptAttachmentViewer } from '../components/ReceiptAttachmentInput.tsx';
 import { ReceiptPreviewModal } from '../components/ReceiptPreviewModal.tsx';
+import { QueryErrorBanner } from '../components/ErrorBoundary.tsx';
+import { WorkspaceSwitcher } from '../components/WorkspaceSwitcher.tsx';
 import {
   Button,
   EmptyState,
@@ -39,6 +42,7 @@ import {
   Input,
   InteractiveGlassCard,
   MaasaiDivider,
+  Modal,
   SelectInput,
   StatusText,
 } from '../components/ui/primitives.tsx';
@@ -56,6 +60,7 @@ export function DriverPortalPage() {
   const [station, setStation] = useState('TotalEnergies Mombasa Rd');
   const [litres, setLitres] = useState('');
   const [unitPrice, setUnitPrice] = useState('171.50');
+  const [fuelReceiptUrl, setFuelReceiptUrl] = useState<string | null>(null);
   const [incidentTitle, setIncidentTitle] = useState('');
   const [incidentDesc, setIncidentDesc] = useState('');
   const [incidentLoc, setIncidentLoc] = useState('');
@@ -63,17 +68,23 @@ export function DriverPortalPage() {
   const [tyresOk, setTyresOk] = useState<'PASS' | 'FAIL'>('PASS');
   const [lightsOk, setLightsOk] = useState<'PASS' | 'FAIL'>('PASS');
 
-  const { data: tripsData } = useQuery({
+  const [completingTrip, setCompletingTrip] = useState<any | null>(null);
+  const [endOdoInput, setEndOdoInput] = useState('');
+  const [completionNotes, setCompletionNotes] = useState('');
+
+  const tripsQuery = useQuery({
     queryKey: ['driver-trips', activeOrg?.id],
     queryFn: () => apiFetch<{ trips: any[] }>('/trips'),
     enabled: Boolean(activeOrg?.id),
   });
+  const tripsData = tripsQuery.data;
 
-  const { data: vehData } = useQuery({
+  const vehQuery = useQuery({
     queryKey: ['driver-vehicles', activeOrg?.id],
     queryFn: () => apiFetch<{ vehicles: any[] }>('/vehicles?limit=50'),
     enabled: Boolean(activeOrg?.id),
   });
+  const vehData = vehQuery.data;
 
   const { data: driversData } = useQuery({
     queryKey: ['driver-drivers', activeOrg?.id],
@@ -81,17 +92,19 @@ export function DriverPortalPage() {
     enabled: Boolean(activeOrg?.id) && can('drivers:read'),
   });
 
-  const { data: inspData } = useQuery({
+  const inspQuery = useQuery({
     queryKey: ['inspections', activeOrg?.id],
     queryFn: () => apiFetch<{ inspections: any[]; incidents: any[] }>('/inspections'),
     enabled: Boolean(activeOrg?.id) && can('inspections:read'),
   });
+  const inspData = inspQuery.data;
 
-  const { data: fuelData } = useQuery({
+  const fuelQuery = useQuery({
     queryKey: ['fuel-logs', activeOrg?.id],
     queryFn: () => apiFetch<{ transactions: any[] }>('/fuel'),
     enabled: Boolean(activeOrg?.id) && can('fuel:read'),
   });
+  const fuelData = fuelQuery.data;
 
   const vehicles = vehData?.vehicles || [];
   const activeVehicleObj = vehicles.find((v) => v.id === selectedVehicle) || null;
@@ -100,6 +113,29 @@ export function DriverPortalPage() {
     activeVehicleObj && odo !== ''
       ? validateMonotonicOdometer(Number(odo), Number(activeVehicleObj.currentOdometerKm || 0))
       : null;
+
+  const completingTripVehicle = completingTrip
+    ? vehicles.find((v) => v.id === completingTrip.vehicleId) || null
+    : null;
+  const completingMinOdo = completingTrip
+    ? Math.max(Number(completingTrip.startOdometerKm || 0), Number(completingTripVehicle?.currentOdometerKm || 0))
+    : 0;
+  const completingOdoCheck =
+    completingTrip && endOdoInput !== ''
+      ? validateMonotonicOdometer(
+          Number(endOdoInput),
+          Number(completingTripVehicle?.currentOdometerKm || 0),
+          Number(completingTrip.startOdometerKm || 0)
+        )
+      : null;
+
+  const openCompleteTripModal = (trip: any) => {
+    const v = vehicles.find((veh) => veh.id === trip.vehicleId);
+    const minOdo = Math.max(Number(trip.startOdometerKm || 0), Number(v?.currentOdometerKm || 0));
+    setCompletingTrip(trip);
+    setEndOdoInput(String(minOdo > 0 ? minOdo + 150 : 150));
+    setCompletionNotes('');
+  };
 
   const handleSelectVehicle = (nextVehId: string) => {
     setSelectedVehicle(nextVehId);
@@ -119,13 +155,22 @@ export function DriverPortalPage() {
   };
 
   const tripAction = useMutation({
-    mutationFn: ({ id, targetStatus, startOdometerKm, endOdometerKm }: any) =>
+    mutationFn: ({ id, targetStatus, startOdometerKm, endOdometerKm, completionNotes: notes }: any) =>
       apiFetch(`/trips/${id}/transition`, {
         method: 'POST',
-        body: JSON.stringify({ targetStatus, startOdometerKm, endOdometerKm }),
+        body: JSON.stringify({
+          targetStatus,
+          startOdometerKm,
+          endOdometerKm,
+          completionNotes: notes || undefined,
+        }),
       }),
-    onSuccess: () => {
+    onSuccess: (_data, variables) => {
       toast.success('Trip status updated');
+      if (variables?.targetStatus === 'COMPLETED') {
+        setCompletingTrip(null);
+        setCompletionNotes('');
+      }
       invalidateFleetOdometerQueries(qc);
     },
     onError: (err: Error) => toast.error(err.message),
@@ -186,6 +231,7 @@ export function DriverPortalPage() {
           litres: Number(litres),
           unitPrice: Number(unitPrice),
           odometerKm: Number(odo),
+          receiptUrl: fuelReceiptUrl || null,
         }),
       }),
     onSuccess: (res: any) => {
@@ -205,6 +251,7 @@ export function DriverPortalPage() {
         );
       }
       setLitres('');
+      setFuelReceiptUrl(null);
       invalidateFleetOdometerQueries(qc);
     },
     onError: (err: Error) => toast.error(err.message),
@@ -251,11 +298,15 @@ export function DriverPortalPage() {
   return (
     <div className="min-h-screen kenya-ambient-bg pb-24 lg:pb-8 text-slate-100">
       <header className="sticky top-0 z-30 bg-[#060B14]/85 backdrop-blur-xl border-b border-white/10 text-white">
-        <div className="h-14 px-4 flex items-center justify-between">
-          <div className="min-w-0">
-            <div className="text-sm font-bold truncate font-display">Driver Portal · {user?.fullName}</div>
+        <div className="h-14 px-4 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <WorkspaceSwitcher />
+            <span className="text-slate-600 hidden sm:inline shrink-0" aria-hidden="true">/</span>
+            <div className="text-sm font-bold truncate font-display hidden sm:block">
+              Driver Portal · {user?.fullName}
+            </div>
           </div>
-          <Link to="/app/dashboard" className="text-xs font-medium text-emerald-400 hover:text-emerald-300 flex items-center gap-1 whitespace-nowrap">
+          <Link to="/app/dashboard" className="text-xs font-medium text-emerald-400 hover:text-emerald-300 flex items-center gap-1 whitespace-nowrap shrink-0">
             <LayoutDashboard className="w-3.5 h-3.5" />
             <span>Console</span>
           </Link>
@@ -264,6 +315,16 @@ export function DriverPortalPage() {
       </header>
 
       <main className="max-w-6xl mx-auto p-4 sm:p-6 space-y-5">
+        <QueryErrorBanner
+          title="Unable to sync driver portal records"
+          error={tripsQuery.error || vehQuery.error || inspQuery.error || fuelQuery.error}
+          onRetry={() => {
+            void tripsQuery.refetch();
+            void vehQuery.refetch();
+            if (can('inspections:read')) void inspQuery.refetch();
+            if (can('fuel:read')) void fuelQuery.refetch();
+          }}
+        />
         <div className="hidden lg:flex items-center gap-1.5 p-1 bg-white/[0.06] border border-white/12 rounded-xl w-fit backdrop-blur-md">
           {[
             { id: 'summary', label: 'Summary' },
@@ -451,18 +512,7 @@ export function DriverPortalPage() {
                             <Button
                               variant="primary"
                               size="sm"
-                              onClick={() => {
-                                const v = vehicles.find((veh) => veh.id === t.vehicleId);
-                                const minOdo = Math.max(t.startOdometerKm || 0, v?.currentOdometerKm || 0);
-                                const val = prompt(`Enter ending odometer (min ${minOdo} km):`, String(minOdo + 150));
-                                if (val) {
-                                  tripAction.mutate({
-                                    id: t.id,
-                                    targetStatus: 'COMPLETED',
-                                    endOdometerKm: Number(val),
-                                  });
-                                }
-                              }}
+                              onClick={() => openCompleteTripModal(t)}
                               disabled={tripAction.isPending}
                             >
                               Complete Trip
@@ -689,6 +739,11 @@ export function DriverPortalPage() {
                                 {tx.anomalyReason}
                               </div>
                             )}
+                            {tx.reviewNotes && (
+                              <div className="text-[11px] text-slate-300 mt-0.5">
+                                Review note: {tx.reviewNotes}
+                              </div>
+                            )}
                           </td>
                           <td className="py-3 px-4 text-right font-mono-tabular text-slate-200">
                             {Number(tx.litres || 0).toFixed(1)} L
@@ -708,22 +763,25 @@ export function DriverPortalPage() {
                             <StatusText status={tx.status} />
                           </td>
                           <td className="py-3 px-4 text-right whitespace-nowrap">
-                            <Button
-                              variant="ghost"
-                              size="sm"
-                              onClick={() =>
-                                setActiveReceipt(
-                                  buildFuelReceipt({
-                                    tx,
-                                    organizationName: activeOrg?.name || 'FleetCore Workspace',
-                                    currency,
-                                  })
-                                )
-                              }
-                            >
-                              <Printer className="w-3.5 h-3.5" />
-                              <span>Slip</span>
-                            </Button>
+                            <div className="inline-flex items-center gap-1 justify-end">
+                              <ReceiptAttachmentViewer receiptUrl={tx.receiptUrl} label="Attachment" />
+                              <Button
+                                variant="ghost"
+                                size="sm"
+                                onClick={() =>
+                                  setActiveReceipt(
+                                    buildFuelReceipt({
+                                      tx,
+                                      organizationName: activeOrg?.name || 'FleetCore Workspace',
+                                      currency,
+                                    })
+                                  )
+                                }
+                              >
+                                <Printer className="w-3.5 h-3.5" />
+                                <span>Slip</span>
+                              </Button>
+                            </div>
                           </td>
                         </tr>
                       ))}
@@ -763,15 +821,16 @@ export function DriverPortalPage() {
                   <Button
                     variant="outline"
                     size="sm"
-                    onClick={() =>
+                    onClick={(e) => {
+                      e.stopPropagation();
                       setActiveReceipt(
                         buildTripReceipt({
                           trip: t,
                           organizationName: activeOrg?.name || 'FleetCore Workspace',
                           currency: activeOrg?.currency || 'KES',
                         })
-                      )
-                    }
+                      );
+                    }}
                   >
                     <Printer className="w-3.5 h-3.5" />
                     <span>Receipt / PDF</span>
@@ -782,7 +841,8 @@ export function DriverPortalPage() {
                   <Button
                     variant="emerald"
                     className="w-full h-11"
-                    onClick={() => {
+                    onClick={(e) => {
+                      e.stopPropagation();
                       const v = vehicles.find((veh) => veh.id === t.vehicleId);
                       tripAction.mutate({
                         id: t.id,
@@ -799,13 +859,9 @@ export function DriverPortalPage() {
                   <Button
                     variant="primary"
                     className="w-full h-11"
-                    onClick={() => {
-                      const v = vehicles.find((veh) => veh.id === t.vehicleId);
-                      const minOdo = Math.max(t.startOdometerKm || 0, v?.currentOdometerKm || 0);
-                      const val = prompt(`Enter ending odometer (min ${minOdo} km):`, String(minOdo + 150));
-                      if (val) {
-                        tripAction.mutate({ id: t.id, targetStatus: 'COMPLETED', endOdometerKm: Number(val) });
-                      }
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      openCompleteTripModal(t);
                     }}
                   >
                     Complete Trip &amp; Log Odometer
@@ -936,6 +992,11 @@ export function DriverPortalPage() {
             {odoCheck && !odoCheck.valid && (
               <p className="text-xs text-rose-400">{odoCheck.reason}</p>
             )}
+            <ReceiptAttachmentInput
+              entityType="FUEL"
+              receiptUrl={fuelReceiptUrl}
+              onChange={setFuelReceiptUrl}
+            />
             <Button
               variant="emerald"
               className="w-full h-12"
@@ -1016,6 +1077,79 @@ export function DriverPortalPage() {
           );
         })}
       </nav>
+
+      <Modal
+        open={Boolean(completingTrip)}
+        onOpenChange={(open) => {
+          if (!open) setCompletingTrip(null);
+        }}
+        title={completingTrip ? `Complete Trip ${completingTrip.tripCode}` : 'Complete Trip'}
+      >
+        {completingTrip && (
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (!endOdoInput || (completingOdoCheck && !completingOdoCheck.valid)) return;
+              tripAction.mutate({
+                id: completingTrip.id,
+                targetStatus: 'COMPLETED',
+                endOdometerKm: Number(endOdoInput),
+                completionNotes: completionNotes.trim() || undefined,
+              });
+            }}
+            className="space-y-4"
+          >
+            <div className="rounded-xl bg-white/[0.04] border border-white/10 p-3 text-xs space-y-1">
+              <div className="font-semibold text-white">
+                {completingTrip.departureLocation} → {completingTrip.destination}
+              </div>
+              <div className="text-slate-300 font-mono-tabular">
+                {completingTrip.vehicleReg || completingTripVehicle?.registrationNumber || 'Assigned Unit'} · Minimum allowed: {completingMinOdo.toLocaleString()} km
+              </div>
+            </div>
+
+            <div>
+              <FieldLabel>Ending Odometer (km)</FieldLabel>
+              <Input
+                type="number"
+                required
+                min={completingMinOdo}
+                value={endOdoInput}
+                onChange={(e) => setEndOdoInput(e.target.value)}
+              />
+              {completingOdoCheck && !completingOdoCheck.valid && (
+                <p className="text-xs text-rose-400 mt-1">{completingOdoCheck.reason}</p>
+              )}
+            </div>
+
+            <div>
+              <FieldLabel>Trip Completion Notes (Optional)</FieldLabel>
+              <Input
+                value={completionNotes}
+                onChange={(e) => setCompletionNotes(e.target.value)}
+                placeholder="e.g. Cargo signed off at Mombasa gate"
+              />
+            </div>
+
+            <div className="flex justify-end gap-2 pt-1">
+              <Button type="button" variant="ghost" onClick={() => setCompletingTrip(null)}>
+                Cancel
+              </Button>
+              <Button
+                type="submit"
+                variant="emerald"
+                disabled={
+                  !endOdoInput ||
+                  tripAction.isPending ||
+                  Boolean(completingOdoCheck && !completingOdoCheck.valid)
+                }
+              >
+                {tripAction.isPending ? 'Completing...' : 'Complete & Sync Odometer'}
+              </Button>
+            </div>
+          </form>
+        )}
+      </Modal>
 
       <ReceiptPreviewModal receipt={activeReceipt} onClose={() => setActiveReceipt(null)} />
     </div>

@@ -309,6 +309,7 @@ export const fuelTransactions = pgTable('fuel_transactions', {
   anomalyReason: text('anomaly_reason'),
   receiptUrl: text('receipt_url'),
   status: text('status').notNull().default('PENDING'),
+  reviewNotes: text('review_notes'),
   approvedByUserId: integer('approved_by_user_id').references(() => users.id, { onDelete: 'set null' }),
   purchasedAt: timestamp('purchased_at').notNull().defaultNow(),
   createdAt: timestamp('created_at').notNull().defaultNow(),

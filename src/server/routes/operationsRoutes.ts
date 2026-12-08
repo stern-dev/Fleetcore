@@ -18,11 +18,14 @@ import {
 } from '../../db/schema.ts';
 import { type AuthRequest, requireAuth, requireOrgContext, requirePermission } from '../auth.ts';
 import { createNotificationIfNew, recordAuditLog } from '../audit.ts';
-import { canTransitionTrip, type TripStatus } from '../../shared/rbac.ts';
+import { canTransitionTrip, hasPermission, type TripStatus } from '../../shared/rbac.ts';
 import {
+  assessDriverDispatchCompliance,
+  getRequiredTripTransitionPermissions,
   pickPriorityActiveTrip,
   validateMonotonicOdometer,
 } from '../../shared/fleetIntegrity.ts';
+import { verifyTenantEntityRefs } from '../tenantGuards.ts';
 import { buildCatalogScopeKey } from '../../shared/vehicleCatalog.ts';
 import { ensureVehicleCatalogSeeded } from '../seed.ts';
 import { broadcastToOrganization } from '../ws.ts';
@@ -168,6 +171,37 @@ operationsRouter.get(
     }
   }
 );
+
+const vehicleUpdateSchema = z.object({
+  registrationNumber: z.string().min(3).max(24).optional(),
+  make: z.string().min(1).max(60).optional(),
+  model: z.string().min(1).max(60).optional(),
+  year: z.coerce.number().int().min(1980).max(2030).optional(),
+  category: z.string().min(2).max(50).optional(),
+  chassisNumber: z.string().min(3).max(64).optional(),
+  engineNumber: z.string().min(3).max(64).optional(),
+  fuelType: z.enum(['Diesel', 'Petrol', 'Hybrid', 'Electric']).optional(),
+  transmission: z.enum(['Manual', 'Automatic']).optional(),
+  departmentId: z.string().uuid().optional().nullable(),
+  purchaseDate: z.string().optional().nullable(),
+  purchasePrice: z.coerce.number().min(0).optional(),
+  currentEstimatedValue: z.coerce.number().min(0).optional(),
+  currentOdometerKm: z.coerce.number().int().min(0).optional(),
+  condition: z.string().optional(),
+  status: z
+    .enum(['Available', 'Assigned', 'On Trip', 'Under Maintenance', 'Inactive', 'Out of Service'])
+    .optional(),
+  insuranceProvider: z.string().optional().nullable(),
+  insurancePolicyNo: z.string().optional().nullable(),
+  insuranceExpiry: z.string().optional().nullable(),
+  ntsaInspectionExpiry: z.string().optional().nullable(),
+  serviceIntervalKm: z.coerce.number().int().min(1000).optional(),
+  nextServiceOdometerKm: z.coerce.number().int().min(0).optional(),
+  nextServiceDate: z.string().optional().nullable(),
+  photoUrl: z.string().optional().nullable(),
+  isArchived: z.boolean().optional(),
+  isSafeToOperate: z.boolean().optional(),
+});
 
 const vehicleSchema = z.object({
   registrationNumber: z.string().min(3).max(24),
@@ -430,7 +464,7 @@ operationsRouter.patch(
   requireOrgContext,
   requirePermission('vehicles:write'),
   async (req: AuthRequest, res) => {
-    const parsed = vehicleSchema.partial().extend({ isArchived: z.boolean().optional(), isSafeToOperate: z.boolean().optional() }).safeParse(req.body);
+    const parsed = vehicleUpdateSchema.safeParse(req.body);
     if (!parsed.success) {
       return res.status(400).json({ error: 'Invalid vehicle update', details: parsed.error.flatten() });
     }
@@ -615,6 +649,20 @@ operationsRouter.get(
   }
 );
 
+const driverUpdateSchema = z.object({
+  fullName: z.string().min(2).max(100).optional(),
+  email: z.string().email().optional().nullable(),
+  phone: z.string().min(6).max(30).optional(),
+  nationalId: z.string().max(30).optional().nullable(),
+  emergencyContactName: z.string().max(100).optional().nullable(),
+  emergencyContactPhone: z.string().max(30).optional().nullable(),
+  licenceNumber: z.string().min(4).max(40).optional(),
+  licenceClass: z.string().min(1).max(20).optional(),
+  licenceExpiry: z.string().min(8).optional(),
+  availabilityStatus: z.enum(['Available', 'Assigned', 'On Trip', 'Off Duty', 'Suspended']).optional(),
+  departmentId: z.string().uuid().optional().nullable(),
+});
+
 const driverSchema = z.object({
   fullName: z.string().min(2).max(100),
   email: z.string().email().optional().nullable(),
@@ -762,7 +810,7 @@ operationsRouter.patch(
   requireOrgContext,
   requirePermission('drivers:write'),
   async (req: AuthRequest, res) => {
-    const parsed = driverSchema.partial().safeParse(req.body);
+    const parsed = driverUpdateSchema.safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ error: 'Invalid driver update' });
 
     try {
@@ -928,6 +976,15 @@ operationsRouter.post(
         return res.status(400).json({ error: 'Planned arrival must be after planned departure' });
       }
 
+      const refCheck = await verifyTenantEntityRefs(orgId, {
+        departmentId: d.departmentId,
+        vehicleId: d.vehicleId,
+        driverId: d.driverId,
+      });
+      if (!refCheck.ok) {
+        return res.status(refCheck.status).json({ error: refCheck.error });
+      }
+
       const tripCode = `TRP-${new Date().getFullYear()}-${Math.floor(100 + Math.random() * 899)}`;
       const [created] = await db
         .insert(trips)
@@ -979,6 +1036,8 @@ const transitionSchema = z.object({
   endOdometerKm: z.coerce.number().int().min(0).optional(),
   rejectionReason: z.string().optional(),
   completionNotes: z.string().optional(),
+  complianceOverrideConfirmed: z.boolean().optional(),
+  overrideReason: z.string().max(300).optional(),
 });
 
 operationsRouter.post(
@@ -996,6 +1055,16 @@ operationsRouter.post(
       const d = parsed.data;
       const target = d.targetStatus as TripStatus;
 
+      const requiredPerms = getRequiredTripTransitionPermissions(target);
+      const hasTargetPermission = requiredPerms.some((perm) =>
+        hasPermission(req.orgContext!.role, perm, req.orgContext!.customPermissions)
+      );
+      if (!hasTargetPermission) {
+        return res.status(403).json({
+          error: `Forbidden: Missing permission (${requiredPerms.join(' or ')}) to transition trip to ${target}`,
+        });
+      }
+
       const [existing] = await db
         .select()
         .from(trips)
@@ -1009,6 +1078,8 @@ operationsRouter.post(
           error: `Invalid state transition from ${existing.status} to ${target}`,
         });
       }
+
+      let complianceWarnings: string[] = [];
 
       const result = await db.transaction(async (tx) => {
         const updateData: Record<string, unknown> = { status: target, updatedAt: new Date() };
@@ -1075,6 +1146,16 @@ operationsRouter.post(
             throw new Error(`VALIDATION:Driver ${drv.fullName} is already assigned to an active trip.`);
           }
 
+          const driverCompliance = assessDriverDispatchCompliance(drv);
+          if (driverCompliance.requiresOverride) {
+            if (d.complianceOverrideConfirmed === false) {
+              throw new Error(
+                `VALIDATION:Driver ${drv.fullName} has compliance warnings: ${driverCompliance.warnings.join(' ')}`
+              );
+            }
+            complianceWarnings = driverCompliance.warnings;
+          }
+
           updateData.vehicleId = veh.id;
           updateData.driverId = drv.id;
           await tx.update(vehicles).set({ status: 'Assigned', updatedAt: new Date() }).where(eq(vehicles.id, veh.id));
@@ -1090,7 +1171,15 @@ operationsRouter.post(
             .from(vehicles)
             .where(and(eq(vehicles.id, chosenVehicleId), eq(vehicles.organizationId, orgId)))
             .limit(1);
-          const currentVehOdo = veh?.currentOdometerKm ?? 0;
+          if (!veh) {
+            throw new Error('VALIDATION:Assigned vehicle not found in this organization.');
+          }
+          if (!veh.isSafeToOperate || veh.status === 'Under Maintenance' || veh.status === 'Out of Service') {
+            throw new Error(
+              `VALIDATION:Vehicle ${veh.registrationNumber} is flagged unsafe or under maintenance and cannot start dispatch.`
+            );
+          }
+          const currentVehOdo = veh.currentOdometerKm ?? 0;
           const startOdo = d.startOdometerKm ?? currentVehOdo;
           if (d.startOdometerKm !== undefined) {
             const odoCheck = validateMonotonicOdometer(startOdo, currentVehOdo);
@@ -1154,10 +1243,30 @@ operationsRouter.post(
 
         if (target === 'CANCELLED') {
           if (chosenVehicleId) {
-            await tx.update(vehicles).set({ status: 'Available', updatedAt: new Date() }).where(eq(vehicles.id, chosenVehicleId));
+            const [veh] = await tx
+              .select()
+              .from(vehicles)
+              .where(and(eq(vehicles.id, chosenVehicleId), eq(vehicles.organizationId, orgId)))
+              .limit(1);
+            if (
+              veh &&
+              veh.isSafeToOperate &&
+              veh.status !== 'Under Maintenance' &&
+              veh.status !== 'Out of Service' &&
+              veh.status !== 'Inactive'
+            ) {
+              await tx.update(vehicles).set({ status: 'Available', updatedAt: new Date() }).where(eq(vehicles.id, chosenVehicleId));
+            }
           }
           if (chosenDriverId) {
-            await tx.update(drivers).set({ availabilityStatus: 'Available', updatedAt: new Date() }).where(eq(drivers.id, chosenDriverId));
+            const [drv] = await tx
+              .select()
+              .from(drivers)
+              .where(and(eq(drivers.id, chosenDriverId), eq(drivers.organizationId, orgId)))
+              .limit(1);
+            if (drv && (drv.availabilityStatus === 'Assigned' || drv.availabilityStatus === 'On Trip')) {
+              await tx.update(drivers).set({ availabilityStatus: 'Available', updatedAt: new Date() }).where(eq(drivers.id, chosenDriverId));
+            }
           }
         }
 
@@ -1178,7 +1287,17 @@ operationsRouter.post(
         entityType: 'TRIP',
         entityId: result.id,
         previousValues: { status: existing.status },
-        newValues: { status: result.status, distanceTravelledKm: result.distanceTravelledKm },
+        newValues: {
+          status: result.status,
+          distanceTravelledKm: result.distanceTravelledKm,
+          ...(complianceWarnings.length > 0
+            ? {
+                complianceWarnings,
+                complianceOverrideConfirmed: Boolean(d.complianceOverrideConfirmed),
+                overrideReason: d.overrideReason?.trim() || null,
+              }
+            : {}),
+        },
         ipAddress: req.ip,
       });
 
@@ -1196,7 +1315,7 @@ operationsRouter.post(
       }
 
       broadcastToOrganization(orgId, { type: 'trip:updated', payload: result });
-      res.json({ trip: result });
+      res.json({ trip: result, complianceWarnings });
     } catch (error: any) {
       if (typeof error?.message === 'string' && error.message.startsWith('VALIDATION:')) {
         return res.status(400).json({ error: error.message.replace('VALIDATION:', '') });

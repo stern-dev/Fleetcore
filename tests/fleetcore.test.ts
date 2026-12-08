@@ -54,6 +54,8 @@ import {
   KENYAN_LOGISTICS_CATALOG,
 } from '../src/shared/vehicleCatalog.ts';
 import {
+  assessDriverDispatchCompliance,
+  getRequiredTripTransitionPermissions,
   normalizeFuelTypeForLog,
   pickPriorityActiveTrip,
   resolveVehicleDispatchPrefill,
@@ -73,6 +75,25 @@ import {
   buildDriverPortalSummary,
   resolveDriverScope,
 } from '../src/shared/driverPortalSummary.ts';
+import { isSafeHttpOrRelativeUrl } from '../src/server/tenantGuards.ts';
+import {
+  buildDashboardStorageKey,
+  canPreviewDashboardRoles,
+  collectRequiredDataFeeds,
+  DASHBOARD_WIDGETS,
+  getDefaultRoleLayout,
+  moveWidgetInLayout,
+  resolveDashboardLayout,
+  ROLE_DASHBOARD_PRESETS,
+  toggleWidgetVisibility,
+} from '../src/shared/dashboardWidgets.ts';
+import { buildUtilizationHeatmap } from '../src/shared/utilizationHeatmap.ts';
+import {
+  buildActiveOrgStorageKey,
+  formatWorkspaceSwitchMessage,
+  resolvePreferredOrgId,
+  resolveWorkspaceSwitchRedirect,
+} from '../src/shared/workspaceSwitcher.ts';
 
 function mockResponse() {
   const res: any = {
@@ -891,7 +912,305 @@ describe('Driver Portal Summary Dashboard Aggregation', () => {
   });
 });
 
+describe('API Receipt URL Validation & Tenant Reference Guards', () => {
+  it('allows safe https/http/relative receipt URLs and blocks dangerous schemes', () => {
+    expect(isSafeHttpOrRelativeUrl(null)).toBe(true);
+    expect(isSafeHttpOrRelativeUrl('')).toBe(true);
+    expect(isSafeHttpOrRelativeUrl('/uploads/receipt-101.pdf')).toBe(true);
+    expect(isSafeHttpOrRelativeUrl('https://storage.fleetcore.co.ke/receipts/abc.pdf')).toBe(true);
+    expect(isSafeHttpOrRelativeUrl('http://localhost:3000/files/slip.png')).toBe(true);
 
+    expect(isSafeHttpOrRelativeUrl('javascript:alert(1)')).toBe(false);
+    expect(isSafeHttpOrRelativeUrl('data:text/html,<script>alert(1)</script>')).toBe(false);
+    expect(isSafeHttpOrRelativeUrl('//evil.example.com/phish.pdf')).toBe(false);
+    expect(isSafeHttpOrRelativeUrl('vbscript:msgbox(1)')).toBe(false);
+    expect(isSafeHttpOrRelativeUrl('not-a-valid-url')).toBe(false);
+  });
+});
 
+describe('Role-Based Dynamic Dashboard Widgets & Layout Persistence', () => {
+  it('provides distinct personalized default presets for all 8 workspace roles', () => {
+    const roles = [
+      'ORGANIZATION_OWNER',
+      'SUPER_ADMIN',
+      'FLEET_MANAGER',
+      'OPERATIONS_MANAGER',
+      'MAINTENANCE_OFFICER',
+      'FINANCE_OFFICER',
+      'DRIVER',
+      'AUDITOR',
+    ] as const;
 
+    for (const role of roles) {
+      const layout = getDefaultRoleLayout(role);
+      expect(layout.visibleIds.length).toBeGreaterThanOrEqual(3);
+      expect(layout.visibleIds[0]).toBe(ROLE_DASHBOARD_PRESETS[role][0]);
+    }
 
+    expect(ROLE_DASHBOARD_PRESETS.OPERATIONS_MANAGER[0]).toBe('dispatch_approval_queue');
+    expect(ROLE_DASHBOARD_PRESETS.MAINTENANCE_OFFICER[0]).toBe('workshop_work_orders');
+    expect(ROLE_DASHBOARD_PRESETS.FINANCE_OFFICER[0]).toBe('pending_approvals_ledger');
+    expect(ROLE_DASHBOARD_PRESETS.AUDITOR[0]).toBe('audit_compliance_summary');
+    expect(ROLE_DASHBOARD_PRESETS.DRIVER[0]).toBe('driver_shift_snapshot');
+
+    // Driver layout must not include widgets requiring analytics:read
+    const driverFeeds = collectRequiredDataFeeds(ROLE_DASHBOARD_PRESETS.DRIVER);
+    expect(driverFeeds.has('analytics')).toBe(false);
+    for (const id of ROLE_DASHBOARD_PRESETS.DRIVER) {
+      expect(DASHBOARD_WIDGETS[id].requiredPermission).not.toBe('analytics:read');
+    }
+  });
+
+  it('supports reordering, toggling visibility, merging saved preferences, and role preview gating', () => {
+    const defaults = getDefaultRoleLayout('FLEET_MANAGER');
+    const reordered = moveWidgetInLayout(defaults.order, 'workshop_work_orders', 'up');
+    expect(reordered.indexOf('workshop_work_orders')).toBe(
+      defaults.order.indexOf('workshop_work_orders') - 1
+    );
+
+    const toggled = toggleWidgetVisibility(defaults.hidden, 'kpi_command_strip');
+    expect(toggled).toContain('kpi_command_strip');
+    const toggledBack = toggleWidgetVisibility(toggled, 'kpi_command_strip');
+    expect(toggledBack).not.toContain('kpi_command_strip');
+
+    // Ignores unknown/stale widget IDs and keeps unmentioned preset widgets visible
+    const resolved = resolveDashboardLayout('MAINTENANCE_OFFICER', {
+      order: ['roadworthiness_watchlist', 'unknown_widget' as any, 'workshop_work_orders'],
+      hidden: ['monthly_expenditure_chart'],
+    });
+    expect(resolved.order[0]).toBe('roadworthiness_watchlist');
+    expect(resolved.order).not.toContain('unknown_widget');
+    expect(resolved.visibleIds).toContain('workshop_work_orders');
+    expect(resolved.visibleIds).not.toContain('monthly_expenditure_chart');
+
+    expect(canPreviewDashboardRoles('ORGANIZATION_OWNER')).toBe(true);
+    expect(canPreviewDashboardRoles('FLEET_MANAGER')).toBe(true);
+    expect(canPreviewDashboardRoles('OPERATIONS_MANAGER')).toBe(true);
+    expect(canPreviewDashboardRoles('DRIVER')).toBe(false);
+    expect(canPreviewDashboardRoles('AUDITOR')).toBe(false);
+
+    expect(buildDashboardStorageKey(42, 'org-1', 'MAINTENANCE_OFFICER')).toBe(
+      'fleetcore.dashboard.layout.v1.42.org-1.MAINTENANCE_OFFICER'
+    );
+  });
+});
+
+describe('D3 Fleet Utilization Heatmap Aggregation', () => {
+  it('calculates hourly activity density vs idle standby from trips and GPS telemetry', () => {
+    const vehicles = [
+      { id: 'v1', registrationNumber: 'KDK 412T', make: 'Isuzu', model: 'FRR 90', status: 'On Trip' },
+      { id: 'v2', registrationNumber: 'KDL 809M', make: 'Toyota', model: 'Hiace', status: 'Available' },
+    ];
+    const trips = [
+      {
+        id: 't1',
+        tripCode: 'TRP-001',
+        vehicleId: 'v1',
+        status: 'IN_PROGRESS',
+        actualDeparture: '2026-12-08T08:00:00',
+        plannedArrival: '2026-12-08T10:00:00',
+      },
+    ];
+    const pings = [
+      { vehicleId: 'v1', speedKmh: 62, recordedAt: '2026-12-08T08:15:00' },
+      { vehicleId: 'v1', speedKmh: 58, recordedAt: '2026-12-08T08:45:00' },
+      { vehicleId: 'v2', speedKmh: 35, recordedAt: '2026-12-08T08:30:00' },
+    ];
+
+    const heatmap = buildUtilizationHeatmap({
+      vehicles,
+      trips,
+      telemetryPings: pings,
+      now: new Date('2026-12-08T09:30:00'),
+    });
+
+    expect(heatmap.hours).toHaveLength(24);
+    expect(heatmap.vehicles).toHaveLength(2);
+    // KDK 412T is busiest -> sorted first
+    expect(heatmap.vehicles[0].registrationNumber).toBe('KDK 412T');
+    expect(heatmap.vehicles[0].cells[8].density).toBeGreaterThanOrEqual(70);
+    expect(heatmap.vehicles[0].cells[8].state).toBe('PEAK');
+    expect(heatmap.vehicles[0].cells[8].activeMinutes).toBe(60);
+    expect(heatmap.vehicles[0].cells[8].idleMinutes).toBe(0);
+    expect(heatmap.vehicles[0].cells[8].avgSpeedKmh).toBe(60);
+
+    // Standby midnight hour on idle unit should remain IDLE
+    expect(heatmap.vehicles[1].cells[2].density).toBe(0);
+    expect(heatmap.vehicles[1].cells[2].state).toBe('IDLE');
+    expect(heatmap.vehicles[1].cells[2].idleMinutes).toBe(60);
+
+    // Peak hour across fleet is 08:00
+    expect(heatmap.summary.peakHour).toBe(8);
+    expect(heatmap.summary.topVehicle?.registrationNumber).toBe('KDK 412T');
+    expect(heatmap.summary.mostIdleVehicle?.registrationNumber).toBe('KDL 809M');
+    expect(heatmap.summary.fleetActivePct + heatmap.summary.fleetIdlePct).toBe(100);
+  });
+
+  it('includes utilization_heatmap in Fleet Manager, Operations Manager, and Owner presets', () => {
+    expect(ROLE_DASHBOARD_PRESETS.FLEET_MANAGER).toContain('utilization_heatmap');
+    expect(ROLE_DASHBOARD_PRESETS.OPERATIONS_MANAGER).toContain('utilization_heatmap');
+    expect(ROLE_DASHBOARD_PRESETS.ORGANIZATION_OWNER).toContain('utilization_heatmap');
+    expect(ROLE_DASHBOARD_PRESETS.DRIVER).not.toContain('utilization_heatmap');
+  });
+});
+
+describe('Dispatch Transition RBAC, Driver Compliance Gate & Fuel Review Notes', () => {
+  it('enforces per-target trip transition permissions across roles', () => {
+    for (const target of ['APPROVED', 'ASSIGNED', 'REVIEWED', 'REJECTED', 'CANCELLED'] as const) {
+      const perms = getRequiredTripTransitionPermissions(target);
+      expect(perms).toContain('trips:approve');
+      expect(perms.some((p) => hasPermission('DRIVER', p))).toBe(false);
+      expect(perms.some((p) => hasPermission('OPERATIONS_MANAGER', p))).toBe(true);
+      expect(perms.some((p) => hasPermission('FLEET_MANAGER', p))).toBe(true);
+    }
+
+    for (const execTarget of ['IN_PROGRESS', 'COMPLETED'] as const) {
+      const perms = getRequiredTripTransitionPermissions(execTarget);
+      expect(perms).toContain('trips:execute');
+      expect(perms.some((p) => hasPermission('DRIVER', p))).toBe(true);
+      expect(perms.some((p) => hasPermission('AUDITOR', p))).toBe(false);
+    }
+  });
+
+  it('flags expired licences and non-active driver availability statuses for manager override', () => {
+    const now = new Date('2026-12-08T08:00:00Z');
+
+    const ok = assessDriverDispatchCompliance(
+      { fullName: 'Hassan Omar', licenceExpiry: '2027-06-30', availabilityStatus: 'Available' },
+      now
+    );
+    expect(ok.compliant).toBe(true);
+    expect(ok.requiresOverride).toBe(false);
+    expect(ok.warnings).toHaveLength(0);
+
+    const expired = assessDriverDispatchCompliance(
+      { fullName: 'Peter Mwangi', licenceExpiry: '2026-11-01', availabilityStatus: 'Available' },
+      now
+    );
+    expect(expired.compliant).toBe(false);
+    expect(expired.requiresOverride).toBe(true);
+    expect(expired.isLicenceExpired).toBe(true);
+    expect(expired.warnings[0]).toContain('2026-11-01');
+
+    const onLeave = assessDriverDispatchCompliance(
+      { fullName: 'Grace Wanjiru', licenceExpiry: '2028-01-15', availabilityStatus: 'On Leave' },
+      now
+    );
+    expect(onLeave.compliant).toBe(false);
+    expect(onLeave.requiresOverride).toBe(true);
+    expect(onLeave.isNonActiveStatus).toBe(true);
+    expect(onLeave.warnings[0]).toContain('On Leave');
+  });
+
+  it('includes reviewNotes alongside anomaly details on generated fuel receipt slips', () => {
+    const receipt = buildFuelReceipt({
+      tx: {
+        id: 'fuel-001',
+        vehicleReg: 'KDK 412T',
+        station: 'TotalEnergies ICD',
+        litres: 120,
+        unitPrice: 171.5,
+        totalAmount: 20580,
+        odometerKm: 185400,
+        isAnomaly: true,
+        anomalyReason: 'Efficiency dropped 28% below baseline',
+        reviewNotes: 'Approved after verifying heavy uphill Nakuru haul',
+        status: 'APPROVED',
+      },
+      organizationName: 'Savanna Freight Kenya',
+    });
+    expect(receipt.notes).toContain('Anomaly Notice:');
+    expect(receipt.notes).toContain('Review Note: Approved after verifying heavy uphill Nakuru haul');
+  });
+});
+
+describe('Header Workspace Switcher Persistence & Route Guards', () => {
+  it('builds per-user storage keys and prioritizes explicit > current > saved > primary org IDs', () => {
+    expect(buildActiveOrgStorageKey('user-uid-42')).toBe('fleetcore:active-org:user-uid-42');
+    expect(buildActiveOrgStorageKey('   ')).toBeNull();
+    expect(buildActiveOrgStorageKey(null)).toBeNull();
+
+    const orgs = [{ id: 'org-a' }, { id: 'org-b' }, { id: 'org-c' }];
+
+    expect(
+      resolvePreferredOrgId(orgs, {
+        explicitOrgId: 'org-c',
+        currentOrgId: 'org-a',
+        savedOrgId: 'org-b',
+      })
+    ).toBe('org-c');
+
+    expect(
+      resolvePreferredOrgId(orgs, {
+        currentOrgId: 'org-a',
+        savedOrgId: 'org-b',
+      })
+    ).toBe('org-a');
+
+    expect(
+      resolvePreferredOrgId(orgs, {
+        currentOrgId: 'org-revoked',
+        savedOrgId: 'org-b',
+      })
+    ).toBe('org-b');
+
+    expect(
+      resolvePreferredOrgId(orgs, {
+        savedOrgId: 'org-removed',
+      })
+    ).toBe('org-a');
+
+    expect(resolvePreferredOrgId([], { savedOrgId: 'org-b' })).toBeNull();
+  });
+
+  it('keeps user on permitted routes and redirects restricted or entity-detail routes on org switch', () => {
+    expect(resolveWorkspaceSwitchRedirect('/app/vehicles', { role: 'DRIVER' })).toEqual({
+      redirectTo: null,
+    });
+
+    expect(resolveWorkspaceSwitchRedirect('/app/billing', { role: 'FINANCE_OFFICER' })).toEqual({
+      redirectTo: null,
+    });
+
+    expect(resolveWorkspaceSwitchRedirect('/app/billing', { role: 'DRIVER' })).toEqual({
+      redirectTo: '/app/dashboard',
+      reason: 'permission',
+    });
+
+    expect(resolveWorkspaceSwitchRedirect('/app/audit', { role: 'FLEET_MANAGER' })).toEqual({
+      redirectTo: '/app/dashboard',
+      reason: 'permission',
+    });
+
+    expect(resolveWorkspaceSwitchRedirect('/app/audit', { role: 'AUDITOR' })).toEqual({
+      redirectTo: null,
+    });
+
+    expect(resolveWorkspaceSwitchRedirect('/app/vehicles/veh-123', { role: 'DRIVER' })).toEqual({
+      redirectTo: '/app/vehicles',
+      reason: 'entity_detail',
+    });
+
+    expect(resolveWorkspaceSwitchRedirect('/app/trips/trip-456', { role: 'DRIVER' })).toEqual({
+      redirectTo: '/app/trips',
+      reason: 'entity_detail',
+    });
+
+    expect(resolveWorkspaceSwitchRedirect('/app/super-admin', { role: 'ORGANIZATION_OWNER' }, false)).toEqual({
+      redirectTo: '/app/dashboard',
+      reason: 'permission',
+    });
+    expect(resolveWorkspaceSwitchRedirect('/app/super-admin', { role: 'ORGANIZATION_OWNER' }, true)).toEqual({
+      redirectTo: null,
+    });
+  });
+
+  it('formats switch confirmation messages cleanly', () => {
+    expect(formatWorkspaceSwitchMessage('Savanna Freight', 'FINANCE_OFFICER', false)).toBe(
+      'Switched to Savanna Freight (Finance Officer)'
+    );
+    expect(formatWorkspaceSwitchMessage('Rift Hauliers', 'DRIVER', true)).toBe(
+      'Switched to Rift Hauliers (Driver) · Redirected to Dashboard'
+    );
+  });
+});

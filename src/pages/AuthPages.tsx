@@ -1,5 +1,5 @@
-import React, { useState } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
+import React, { useEffect, useState } from 'react';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { toast } from 'sonner';
 import {
   Building2,
@@ -433,10 +433,16 @@ export function LoginPage({ mode = 'login' }: { mode?: 'login' | 'register' | 'r
 }
 
 export function OnboardingPage() {
-  const { user, signInWithGoogle, acceptInvitation, apiFetch, refreshSession } = useAuth();
+  const { user, activeOrg, signInWithGoogle, acceptInvitation, apiFetch, refreshSession } = useAuth();
   const navigate = useNavigate();
-  const [onboardingMode, setOnboardingMode] = useState<'create' | 'invite'>('create');
+  const [searchParams] = useSearchParams();
+  const requestedMode = searchParams.get('mode') === 'invite' ? 'invite' : 'create';
+  const [onboardingMode, setOnboardingMode] = useState<'create' | 'invite'>(requestedMode);
   const [inviteCode, setInviteCode] = useState('');
+
+  useEffect(() => {
+    setOnboardingMode(requestedMode);
+  }, [requestedMode]);
 
   const [name, setName] = useState('');
   const [industry, setIndustry] = useState('Logistics & Freight');
@@ -458,7 +464,7 @@ export function OnboardingPage() {
         .split(',')
         .map((s) => s.trim())
         .filter(Boolean);
-      await apiFetch('/organizations', {
+      const createdRes = await apiFetch<{ organization?: { id?: string } }>('/organizations', {
         method: 'POST',
         body: JSON.stringify({
           name,
@@ -472,7 +478,7 @@ export function OnboardingPage() {
           departments: depts,
         }),
       });
-      await refreshSession();
+      await refreshSession(createdRes?.organization?.id);
       toast.success('Organization onboarded successfully');
       navigate('/app/dashboard');
     } catch (err: any) {
@@ -578,7 +584,7 @@ export function OnboardingPage() {
                 </div>
 
                 <div className="pt-2 flex items-center justify-end gap-3">
-                  <Button variant="ghost" onClick={() => navigate('/')}>
+                  <Button variant="ghost" onClick={() => navigate(activeOrg ? '/app/dashboard' : '/')}>
                     Cancel
                   </Button>
                   <Button
@@ -664,7 +670,7 @@ export function OnboardingPage() {
                 </div>
 
                 <div className="pt-2 flex items-center justify-end gap-3">
-                  <Button variant="ghost" onClick={() => navigate('/')}>
+                  <Button variant="ghost" onClick={() => navigate(activeOrg ? '/app/dashboard' : '/')}>
                     Cancel
                   </Button>
                   <Button type="submit" variant="emerald" disabled={submitting || !name.trim()}>

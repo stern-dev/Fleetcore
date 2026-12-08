@@ -1,8 +1,9 @@
 import { Router } from 'express';
-import { and, desc, eq, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { db } from '../../db/index.ts';
 import {
+  documents,
   drivers,
   expenses,
   fuelTransactions,
@@ -18,9 +19,17 @@ import {
 } from '../../db/schema.ts';
 import { type AuthRequest, requireAuth, requireOrgContext, requirePermission } from '../auth.ts';
 import { createNotificationIfNew, recordAuditLog } from '../audit.ts';
-import { calculateFuelMetrics, haversineDistanceMeters } from '../../shared/rbac.ts';
+import { calculateFuelMetrics, hasPermission, haversineDistanceMeters } from '../../shared/rbac.ts';
 import { validateMonotonicOdometer } from '../../shared/fleetIntegrity.ts';
+import { isSafeHttpOrRelativeUrl, verifyTenantEntityRefs } from '../tenantGuards.ts';
 import { broadcastToOrganization } from '../ws.ts';
+
+const RECEIPT_ALLOWED_MIME_TYPES = new Set([
+  'image/jpeg',
+  'image/png',
+  'image/webp',
+  'application/pdf',
+]);
 
 export const financeComplianceRouter = Router();
 
@@ -124,15 +133,16 @@ financeComplianceRouter.post(
         return res.status(400).json({ error: odoCheck.reason });
       }
 
-      if (d.tripId) {
-        const [linkedTrip] = await db
-          .select({ id: trips.id })
-          .from(trips)
-          .where(and(eq(trips.id, d.tripId), eq(trips.organizationId, orgId)))
-          .limit(1);
-        if (!linkedTrip) {
-          return res.status(404).json({ error: 'Linked trip not found in this organization' });
-        }
+      if (!isSafeHttpOrRelativeUrl(d.receiptUrl)) {
+        return res.status(400).json({ error: 'Receipt URL must use http(s) or a valid relative path' });
+      }
+
+      const refCheck = await verifyTenantEntityRefs(orgId, {
+        driverId: d.driverId,
+        tripId: d.tripId,
+      });
+      if (!refCheck.ok) {
+        return res.status(refCheck.status).json({ error: refCheck.error });
       }
 
       const baseline = veh.category.includes('Heavy') ? 4.0 : veh.category.includes('Van') ? 9.5 : 6.0;
@@ -209,22 +219,130 @@ financeComplianceRouter.post(
 );
 
 financeComplianceRouter.post(
+  '/receipts/upload',
+  requireAuth,
+  requireOrgContext,
+  async (req: AuthRequest, res) => {
+    const canSubmitReceipt =
+      hasPermission(req.orgContext!.role, 'fuel:submit', req.orgContext!.customPermissions) ||
+      hasPermission(req.orgContext!.role, 'expenses:submit', req.orgContext!.customPermissions);
+    if (!canSubmitReceipt) {
+      return res.status(403).json({ error: 'Forbidden: Missing permission fuel:submit or expenses:submit' });
+    }
+
+    const parsed = z
+      .object({
+        entityType: z.enum(['FUEL', 'EXPENSE']).default('FUEL'),
+        entityId: z.string().min(1).max(120).optional(),
+        title: z.string().min(2).max(120).optional(),
+        fileName: z.string().min(3).max(160),
+        mimeType: z.string(),
+        dataBase64: z.string().min(8).max(3_000_000),
+      })
+      .safeParse(req.body);
+
+    if (!parsed.success) {
+      return res.status(400).json({ error: 'Invalid receipt attachment payload or file exceeds 2 MB limit' });
+    }
+    if (!RECEIPT_ALLOWED_MIME_TYPES.has(parsed.data.mimeType)) {
+      return res.status(400).json({ error: 'Unsupported receipt file type. Allowed: JPG, PNG, WEBP, or PDF.' });
+    }
+
+    try {
+      const cleanBase64 = parsed.data.dataBase64.replace(/^data:[^;]+;base64,/, '').trim();
+      const buffer = Buffer.from(cleanBase64, 'base64');
+      if (buffer.length === 0) {
+        return res.status(400).json({ error: 'Uploaded receipt file is empty.' });
+      }
+      if (buffer.length > 2 * 1024 * 1024) {
+        return res.status(400).json({ error: 'Receipt file exceeds maximum allowed size of 2 MB.' });
+      }
+
+      const orgId = req.orgContext!.organizationId;
+      const safeFileName = parsed.data.fileName.replace(/[^a-zA-Z0-9._-]/g, '_');
+      const [created] = await db
+        .insert(documents)
+        .values({
+          organizationId: orgId,
+          entityType: parsed.data.entityType,
+          entityId: parsed.data.entityId || 'pending-attachment',
+          title: parsed.data.title || `${parsed.data.entityType} Receipt · ${safeFileName}`,
+          fileName: safeFileName,
+          mimeType: parsed.data.mimeType,
+          fileSizeBytes: buffer.length,
+          storageKey: `org/${orgId}/receipts/${Date.now()}_${safeFileName}`,
+          dataBase64: cleanBase64,
+          uploadedByUserId: req.authUser!.id,
+        })
+        .returning({
+          id: documents.id,
+          title: documents.title,
+          fileName: documents.fileName,
+          mimeType: documents.mimeType,
+          fileSizeBytes: documents.fileSizeBytes,
+          createdAt: documents.createdAt,
+        });
+
+      const receiptUrl = `/api/v1/documents/${created.id}/download`;
+      await recordAuditLog({
+        organizationId: orgId,
+        userId: req.authUser!.id,
+        actorEmail: req.authUser!.email,
+        action: 'RECEIPT_UPLOADED',
+        entityType: parsed.data.entityType,
+        entityId: created.id,
+        newValues: { fileName: created.fileName, mimeType: created.mimeType, fileSizeBytes: created.fileSizeBytes },
+        ipAddress: req.ip,
+      });
+
+      res.status(201).json({ document: created, receiptUrl });
+    } catch (error) {
+      console.error('Receipt upload failed:', error);
+      res.status(500).json({ error: 'Unable to store receipt attachment' });
+    }
+  }
+);
+
+financeComplianceRouter.post(
   '/fuel/:id/review',
   requireAuth,
   requireOrgContext,
   requirePermission('fuel:approve'),
   async (req: AuthRequest, res) => {
-    const parsed = z.object({ status: z.enum(['APPROVED', 'REJECTED']) }).safeParse(req.body);
-    if (!parsed.success) return res.status(400).json({ error: 'Invalid status' });
+    const parsed = z
+      .object({
+        status: z.enum(['APPROVED', 'REJECTED']),
+        reviewNotes: z.string().max(400).optional(),
+      })
+      .safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: 'Invalid review decision' });
 
     try {
       const orgId = req.orgContext!.organizationId;
+      const [existing] = await db
+        .select()
+        .from(fuelTransactions)
+        .where(and(eq(fuelTransactions.id, req.params.id), eq(fuelTransactions.organizationId, orgId)))
+        .limit(1);
+      if (!existing) return res.status(404).json({ error: 'Fuel transaction not found' });
+
+      const trimmedNotes = (parsed.data.reviewNotes || '').trim();
+      if (parsed.data.status === 'REJECTED' && trimmedNotes.length < 3) {
+        return res.status(400).json({ error: 'A review reason (minimum 3 characters) is required when rejecting a fuel transaction.' });
+      }
+      if (existing.isAnomaly && trimmedNotes.length < 3) {
+        return res.status(400).json({ error: 'A review note (minimum 3 characters) is required when reviewing a flagged fuel efficiency anomaly.' });
+      }
+
       const [updated] = await db
         .update(fuelTransactions)
-        .set({ status: parsed.data.status, approvedByUserId: req.authUser!.id })
-        .where(and(eq(fuelTransactions.id, req.params.id), eq(fuelTransactions.organizationId, orgId)))
+        .set({
+          status: parsed.data.status,
+          reviewNotes: trimmedNotes || null,
+          approvedByUserId: req.authUser!.id,
+        })
+        .where(and(eq(fuelTransactions.id, existing.id), eq(fuelTransactions.organizationId, orgId)))
         .returning();
-      if (!updated) return res.status(404).json({ error: 'Fuel transaction not found' });
 
       await recordAuditLog({
         organizationId: orgId,
@@ -233,6 +351,8 @@ financeComplianceRouter.post(
         action: `FUEL_${parsed.data.status}`,
         entityType: 'FUEL_TRANSACTION',
         entityId: updated.id,
+        previousValues: { status: existing.status, isAnomaly: existing.isAnomaly },
+        newValues: { status: updated.status, reviewNotes: updated.reviewNotes },
         ipAddress: req.ip,
       });
 
@@ -326,6 +446,18 @@ financeComplianceRouter.post(
     try {
       const orgId = req.orgContext!.organizationId;
       const d = parsed.data;
+      if (!isSafeHttpOrRelativeUrl(d.receiptUrl)) {
+        return res.status(400).json({ error: 'Receipt URL must use http(s) or a valid relative path' });
+      }
+      const refCheck = await verifyTenantEntityRefs(orgId, {
+        vehicleId: d.vehicleId,
+        driverId: d.driverId,
+        tripId: d.tripId,
+        departmentId: d.departmentId,
+      });
+      if (!refCheck.ok) {
+        return res.status(refCheck.status).json({ error: refCheck.error });
+      }
       const [created] = await db
         .insert(expenses)
         .values({
@@ -452,6 +584,12 @@ financeComplianceRouter.get(
   async (req: AuthRequest, res) => {
     try {
       const orgId = req.orgContext!.organizationId;
+      const includeArchived = req.query.includeArchived === 'true';
+      const scheduleConditions = [eq(maintenanceSchedules.organizationId, orgId)];
+      if (!includeArchived) {
+        scheduleConditions.push(eq(maintenanceSchedules.isActive, true));
+      }
+
       const [records, schedules] = await Promise.all([
         db
           .select({
@@ -471,7 +609,8 @@ financeComplianceRouter.get(
           })
           .from(maintenanceSchedules)
           .innerJoin(vehicles, eq(maintenanceSchedules.vehicleId, vehicles.id))
-          .where(eq(maintenanceSchedules.organizationId, orgId)),
+          .where(and(...scheduleConditions))
+          .orderBy(desc(maintenanceSchedules.isActive), asc(maintenanceSchedules.nextDueDate)),
       ]);
 
       res.json({
@@ -663,26 +802,111 @@ financeComplianceRouter.post(
       .object({
         vehicleId: z.string().uuid(),
         serviceType: z.string().min(3).max(120),
-        intervalKm: z.coerce.number().int().min(500).optional(),
-        intervalDays: z.coerce.number().int().min(7).optional(),
-        nextDueOdometerKm: z.coerce.number().int().min(0).optional(),
-        nextDueDate: z.string().optional(),
+        intervalKm: z.coerce.number().int().min(500).optional().nullable(),
+        intervalDays: z.coerce.number().int().min(7).optional().nullable(),
+        nextDueOdometerKm: z.coerce.number().int().min(0).optional().nullable(),
+        nextDueDate: z.string().optional().nullable(),
       })
       .safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ error: 'Invalid schedule payload' });
 
     try {
+      const orgId = req.orgContext!.organizationId;
+      const refCheck = await verifyTenantEntityRefs(orgId, { vehicleId: parsed.data.vehicleId });
+      if (!refCheck.ok) {
+        return res.status(refCheck.status).json({ error: refCheck.error });
+      }
+
       const [created] = await db
         .insert(maintenanceSchedules)
         .values({
-          organizationId: req.orgContext!.organizationId,
-          ...parsed.data,
+          organizationId: orgId,
+          vehicleId: parsed.data.vehicleId,
+          serviceType: parsed.data.serviceType.trim(),
+          intervalKm: parsed.data.intervalKm ?? null,
+          intervalDays: parsed.data.intervalDays ?? null,
+          nextDueOdometerKm: parsed.data.nextDueOdometerKm ?? null,
+          nextDueDate: parsed.data.nextDueDate || null,
+          isActive: true,
         })
         .returning();
+
+      await recordAuditLog({
+        organizationId: orgId,
+        userId: req.authUser!.id,
+        actorEmail: req.authUser!.email,
+        action: 'MAINTENANCE_SCHEDULE_CREATED',
+        entityType: 'MAINTENANCE_SCHEDULE',
+        entityId: created.id,
+        newValues: { serviceType: created.serviceType, nextDueOdometerKm: created.nextDueOdometerKm, nextDueDate: created.nextDueDate },
+        ipAddress: req.ip,
+      });
+
       res.status(201).json({ schedule: created });
     } catch (error) {
       console.error('Create maintenance schedule failed:', error);
       res.status(500).json({ error: 'Unable to create service schedule' });
+    }
+  }
+);
+
+financeComplianceRouter.patch(
+  '/maintenance/schedules/:id',
+  requireAuth,
+  requireOrgContext,
+  requirePermission('maintenance:write'),
+  async (req: AuthRequest, res) => {
+    const parsed = z
+      .object({
+        serviceType: z.string().min(3).max(120).optional(),
+        intervalKm: z.coerce.number().int().min(500).optional().nullable(),
+        intervalDays: z.coerce.number().int().min(7).optional().nullable(),
+        nextDueOdometerKm: z.coerce.number().int().min(0).optional().nullable(),
+        nextDueDate: z.string().optional().nullable(),
+        isActive: z.boolean().optional(),
+      })
+      .safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: 'Invalid schedule update payload' });
+
+    try {
+      const orgId = req.orgContext!.organizationId;
+      const [existing] = await db
+        .select()
+        .from(maintenanceSchedules)
+        .where(and(eq(maintenanceSchedules.id, req.params.id), eq(maintenanceSchedules.organizationId, orgId)))
+        .limit(1);
+      if (!existing) return res.status(404).json({ error: 'Service schedule not found' });
+
+      const d = parsed.data;
+      const [updated] = await db
+        .update(maintenanceSchedules)
+        .set({
+          ...(d.serviceType !== undefined ? { serviceType: d.serviceType.trim() } : {}),
+          ...(d.intervalKm !== undefined ? { intervalKm: d.intervalKm } : {}),
+          ...(d.intervalDays !== undefined ? { intervalDays: d.intervalDays } : {}),
+          ...(d.nextDueOdometerKm !== undefined ? { nextDueOdometerKm: d.nextDueOdometerKm } : {}),
+          ...(d.nextDueDate !== undefined ? { nextDueDate: d.nextDueDate || null } : {}),
+          ...(d.isActive !== undefined ? { isActive: d.isActive } : {}),
+        })
+        .where(and(eq(maintenanceSchedules.id, existing.id), eq(maintenanceSchedules.organizationId, orgId)))
+        .returning();
+
+      await recordAuditLog({
+        organizationId: orgId,
+        userId: req.authUser!.id,
+        actorEmail: req.authUser!.email,
+        action: d.isActive === false ? 'MAINTENANCE_SCHEDULE_ARCHIVED' : 'MAINTENANCE_SCHEDULE_UPDATED',
+        entityType: 'MAINTENANCE_SCHEDULE',
+        entityId: updated.id,
+        previousValues: { serviceType: existing.serviceType, isActive: existing.isActive },
+        newValues: { serviceType: updated.serviceType, isActive: updated.isActive, nextDueOdometerKm: updated.nextDueOdometerKm },
+        ipAddress: req.ip,
+      });
+
+      res.json({ schedule: updated });
+    } catch (error) {
+      console.error('Update maintenance schedule failed:', error);
+      res.status(500).json({ error: 'Unable to update service schedule' });
     }
   }
 );
@@ -786,6 +1010,14 @@ financeComplianceRouter.post(
       const odoCheck = validateMonotonicOdometer(d.odometerKm, veh.currentOdometerKm);
       if (!odoCheck.valid) {
         return res.status(400).json({ error: odoCheck.reason });
+      }
+
+      const refCheck = await verifyTenantEntityRefs(orgId, {
+        driverId: d.driverId,
+        tripId: d.tripId,
+      });
+      if (!refCheck.ok) {
+        return res.status(refCheck.status).json({ error: refCheck.error });
       }
 
       const hasAnyFail = d.items.some((item) => item.status === 'FAIL');
@@ -934,6 +1166,14 @@ financeComplianceRouter.post(
 
     try {
       const orgId = req.orgContext!.organizationId;
+      const refCheck = await verifyTenantEntityRefs(orgId, {
+        vehicleId: parsed.data.vehicleId,
+        driverId: parsed.data.driverId,
+        tripId: parsed.data.tripId,
+      });
+      if (!refCheck.ok) {
+        return res.status(refCheck.status).json({ error: refCheck.error });
+      }
       const [created] = await db
         .insert(incidents)
         .values({ organizationId: orgId, ...parsed.data })
