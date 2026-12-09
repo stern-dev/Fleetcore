@@ -31,7 +31,7 @@ import {
   vehicleCatalog,
 } from '../src/db/schema.ts';
 import { buildRlsMigrationSql, TENANT_SCOPED_TABLES } from '../src/db/schema/rls.ts';
-import { withTenantContext } from '../src/db/index.ts';
+import { isTransientPoolError, withTenantContext } from '../src/db/index.ts';
 import {
   formatDarajaTimestamp,
   generateDarajaPassword,
@@ -1212,5 +1212,13 @@ describe('Header Workspace Switcher Persistence & Route Guards', () => {
     expect(formatWorkspaceSwitchMessage('Rift Hauliers', 'DRIVER', true)).toBe(
       'Switched to Rift Hauliers (Driver) · Redirected to Dashboard'
     );
+  });
+
+  it('identifies transient idle SQL pool disconnects for clean pool eviction', () => {
+    expect(isTransientPoolError(new Error('Connection terminated unexpectedly'))).toBe(true);
+    expect(isTransientPoolError(Object.assign(new Error('Admin shutdown'), { code: '57P01' }))).toBe(true);
+    expect(isTransientPoolError(Object.assign(new Error('Reset'), { code: 'ECONNRESET' }))).toBe(true);
+    expect(isTransientPoolError(new Error('Syntax error at or near SELECT'))).toBe(false);
+    expect(isTransientPoolError(null)).toBe(false);
   });
 });

@@ -7,6 +7,21 @@ declare global {
   var _postgresPool: Pool | undefined;
 }
 
+const TRANSIENT_POOL_ERROR_CODES = new Set(['57P01', '57P02', '57P03', '08003', '08006', 'ECONNRESET', 'EPIPE', 'ETIMEDOUT']);
+
+export function isTransientPoolError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const record = err as { message?: unknown; code?: unknown };
+  const code = typeof record.code === 'string' ? record.code : '';
+  const message = typeof record.message === 'string' ? record.message : '';
+  if (code && TRANSIENT_POOL_ERROR_CODES.has(code)) return true;
+  return (
+    message.includes('Connection terminated unexpectedly') ||
+    message.includes('Connection terminated') ||
+    message.includes('terminating connection due to administrator command')
+  );
+}
+
 export const createPool = () => {
   if (!global._postgresPool) {
     global._postgresPool = new Pool({
@@ -15,11 +30,19 @@ export const createPool = () => {
       password: process.env.SQL_PASSWORD,
       database: process.env.SQL_DB_NAME,
       max: 10,
-      connectionTimeoutMillis: 15000,
+      idleTimeoutMillis: 5000,
+      allowExitOnIdle: true,
+      connectionTimeoutMillis: 20000,
+      keepAlive: true,
+      keepAliveInitialDelayMillis: 10000,
     });
 
     global._postgresPool.on('error', (err) => {
-      console.error('Unexpected error on idle SQL pool client:', err);
+      if (isTransientPoolError(err)) {
+        console.warn('[db] Idle SQL pool client closed; pool will reconnect on next query.');
+        return;
+      }
+      console.error('[db] Unexpected SQL pool client error:', err instanceof Error ? err.message : String(err));
     });
   }
   return global._postgresPool;
