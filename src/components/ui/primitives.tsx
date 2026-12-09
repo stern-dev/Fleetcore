@@ -169,7 +169,7 @@ export function StatusText({ status }: { status: string }) {
   ) {
     tone = 'text-sky-400 font-semibold';
   } else if (
-    ['UNDER MAINTENANCE', 'PENDING', 'REQUESTED', 'WARNING', 'INVESTIGATING'].includes(norm)
+    ['UNDER MAINTENANCE', 'PENDING', 'PENDING_SYNC', 'REQUESTED', 'WARNING', 'INVESTIGATING'].includes(norm)
   ) {
     tone = 'text-amber-400 font-semibold';
   } else if (
@@ -179,6 +179,7 @@ export function StatusText({ status }: { status: string }) {
       'REJECTED',
       'FAIL',
       'FAILED',
+      'SYNC_FAILED',
       'CANCELLED',
       'CRITICAL',
       'FLAGGED',

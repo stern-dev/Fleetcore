@@ -4,6 +4,7 @@ import { onAuthStateChanged, signInWithPopup, signOut as firebaseSignOut, type U
 import { auth, googleAuthProvider } from '../lib/firebase.ts';
 import { hasPermission, type Permission, type RoleKey } from '../shared/rbac.ts';
 import { readSavedOrgId, resolvePreferredOrgId, writeSavedOrgId } from '../shared/workspaceSwitcher.ts';
+import { clearOfflineDataForUser } from '../lib/offlineStore.ts';
 
 export interface OrgMembershipSummary {
   id: string;
@@ -248,6 +249,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   );
 
   const signOut = useCallback(async () => {
+    const uidToClear = user?.uid ?? null;
     if (firebaseUser) {
       await firebaseSignOut(auth);
     }
@@ -255,7 +257,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     setUser(null);
     setOrganizations([]);
     setActiveOrgIdState(null);
-  }, [firebaseUser]);
+    if (uidToClear) {
+      void clearOfflineDataForUser(uidToClear);
+    }
+  }, [firebaseUser, user?.uid]);
 
   const refreshSession = useCallback(
     async (preferredOrgId?: string) => {

@@ -1,8 +1,10 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
 import { Archive, ArrowUpRight, CheckCircle2, ClipboardCheck, Pencil, Plus, Printer, RotateCcw, ShieldAlert, Wrench } from 'lucide-react';
 import { useAuth } from '../context/AuthContext.tsx';
+import { useOfflineSync } from '../context/OfflineSyncContext.tsx';
+import { isOfflineNetworkError, mergeInspectionsWithQueue } from '../shared/offlineSync.ts';
 import { useCardNavigate } from '../lib/navigation.ts';
 import { formatMoney } from '../shared/rbac.ts';
 import { validateMonotonicOdometer } from '../shared/fleetIntegrity.ts';
@@ -662,12 +664,21 @@ const DEFAULT_CHECKLIST = [
 
 export function InspectionsPage() {
   const { activeOrg, apiFetch, can } = useAuth();
+  const {
+    isOnline,
+    snapshot,
+    pendingInspections,
+    queueInspection,
+    removeQueuedInspection,
+    saveInspectionsSnapshot,
+    saveVehiclesSnapshot,
+  } = useOfflineSync();
   const cardNavigate = useCardNavigate();
   const qc = useQueryClient();
   const [inspectOpen, setInspectOpen] = useState(false);
   const [activeReceipt, setActiveReceipt] = useState<ReceiptDocument | null>(null);
   const [vehicleId, setVehicleId] = useState('');
-  const [inspectionType, setInspectionType] = useState('PRE_TRIP');
+  const [inspectionType, setInspectionType] = useState<'PRE_TRIP' | 'POST_TRIP' | 'ADHOC'>('PRE_TRIP');
   const [odometerKm, setOdometerKm] = useState('');
   const [damageNotes, setDamageNotes] = useState('');
   const [items, setItems] = useState(DEFAULT_CHECKLIST);
@@ -684,33 +695,79 @@ export function InspectionsPage() {
     enabled: Boolean(activeOrg?.id),
   });
 
-  const selectedInspVehicle = (vehData?.vehicles || []).find((v) => v.id === vehicleId) || null;
+  useEffect(() => {
+    if (data?.inspections) {
+      void saveInspectionsSnapshot(data.inspections);
+    }
+  }, [data?.inspections, saveInspectionsSnapshot]);
+
+  useEffect(() => {
+    if (vehData?.vehicles) {
+      void saveVehiclesSnapshot(vehData.vehicles);
+    }
+  }, [saveVehiclesSnapshot, vehData?.vehicles]);
+
+  const availableVehicles = vehData?.vehicles ?? (snapshot?.assignedVehicles || []);
+  const selectedInspVehicle = availableVehicles.find((v) => v.id === vehicleId) || null;
   const inspOdoCheck =
     selectedInspVehicle && odometerKm !== ''
       ? validateMonotonicOdometer(Number(odometerKm), Number(selectedInspVehicle.currentOdometerKm || 0))
       : null;
 
   const submitMutation = useMutation({
-    mutationFn: () =>
-      apiFetch('/inspections', {
-        method: 'POST',
-        body: JSON.stringify({
+    mutationFn: async () => {
+      const queueLocally = () =>
+        queueInspection({
           vehicleId,
+          vehicleReg: selectedInspVehicle?.registrationNumber || 'Vehicle',
+          vehicleModel: selectedInspVehicle ? `${selectedInspVehicle.make} ${selectedInspVehicle.model}` : undefined,
           driverId: selectedInspVehicle?.assignedDriverId || null,
+          driverName: selectedInspVehicle?.assignedDriverName || null,
           tripId: selectedInspVehicle?.activeTrip?.id || null,
           inspectionType,
           odometerKm: Number(odometerKm),
-          damageNotes,
+          damageNotes: damageNotes.trim() || undefined,
           items,
-        }),
-      }),
+        });
+
+      if (!isOnline || (typeof navigator !== 'undefined' && navigator.onLine === false)) {
+        const entry = await queueLocally();
+        return { queued: true, entry };
+      }
+
+      try {
+        const res = await apiFetch<any>('/inspections', {
+          method: 'POST',
+          body: JSON.stringify({
+            vehicleId,
+            driverId: selectedInspVehicle?.assignedDriverId || null,
+            tripId: selectedInspVehicle?.activeTrip?.id || null,
+            inspectionType,
+            odometerKm: Number(odometerKm),
+            damageNotes,
+            items,
+          }),
+        });
+        return { queued: false, ...res };
+      } catch (err) {
+        if (isOfflineNetworkError(err)) {
+          const entry = await queueLocally();
+          return { queued: true, entry };
+        }
+        throw err;
+      }
+    },
     onSuccess: (res: any) => {
-      if (res.inspection?.hasCriticalFailure) {
+      if (res.queued) {
+        toast.success('Inspection saved offline · Will sync automatically when connected');
+      } else if (res.inspection?.hasCriticalFailure) {
         toast.error('Critical inspection failure recorded — vehicle flagged Out of Service');
       } else {
         toast.success('Inspection passed and odometer synced');
       }
-      invalidateFleetOdometerQueries(qc);
+      if (!res.queued) {
+        invalidateFleetOdometerQueries(qc);
+      }
       setInspectOpen(false);
       setVehicleId('');
       setOdometerKm('');
@@ -728,7 +785,10 @@ export function InspectionsPage() {
     onError: (err: Error) => toast.error(err.message),
   });
 
-  const rows = data?.inspections || [];
+  const usingOfflineInspections =
+    !data?.inspections && (!isOnline || isOfflineNetworkError(error)) && Boolean(snapshot);
+  const serverRows = data?.inspections ?? (usingOfflineInspections ? snapshot?.recentInspections || [] : []);
+  const rows = mergeInspectionsWithQueue(serverRows, pendingInspections);
   const incidentRows = data?.incidents || [];
 
   return (
@@ -748,13 +808,19 @@ export function InspectionsPage() {
         )}
       </div>
 
+      {usingOfflineInspections && snapshot && (
+        <div className="rounded-xl bg-amber-500/10 border border-amber-400/25 px-4 py-2.5 text-xs text-amber-200">
+          Offline Snapshot ({new Date(snapshot.cachedAt).toLocaleTimeString()}) · Recent inspections are cached locally and new checklists will queue until connected.
+        </div>
+      )}
+
       <QueryErrorBanner
         title="Unable to load inspection & incident records"
-        error={error}
+        error={usingOfflineInspections ? null : error}
         onRetry={() => void refetch()}
       />
 
-      {isLoading ? (
+      {isLoading && !usingOfflineInspections && rows.length === 0 ? (
         <div className="h-48 rounded-xl bg-white/[0.06] animate-pulse border border-white/10" />
       ) : rows.length === 0 ? (
         <EmptyState icon={ClipboardCheck} title="No inspections recorded" description="Submit a pre-trip checklist before vehicle dispatch." />
@@ -808,6 +874,16 @@ export function InspectionsPage() {
                           <Printer className="w-3.5 h-3.5" />
                           <span>Certificate</span>
                         </Button>
+                        {i.isOfflineQueued && i.syncStatus === 'FAILED' && (
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            onClick={() => void removeQueuedInspection(i.id)}
+                            className="text-rose-300 hover:text-rose-200"
+                          >
+                            Discard
+                          </Button>
+                        )}
                         {i.approvalStatus === 'FLAGGED' && can('inspections:approve') ? (
                           <Button
                             size="sm"
@@ -883,12 +959,12 @@ export function InspectionsPage() {
                 onChange={(e) => {
                   const nextId = e.target.value;
                   setVehicleId(nextId);
-                  const veh = (vehData?.vehicles || []).find((v) => v.id === nextId);
+                  const veh = availableVehicles.find((v) => v.id === nextId);
                   setOdometerKm(veh ? String(veh.currentOdometerKm ?? 0) : '');
                 }}
               >
                 <option value="">Select...</option>
-                {(vehData?.vehicles || []).map((v) => (
+                {availableVehicles.map((v) => (
                   <option key={v.id} value={v.id}>
                     {v.registrationNumber} ({Number(v.currentOdometerKm || 0).toLocaleString()} km)
                   </option>
@@ -897,10 +973,13 @@ export function InspectionsPage() {
             </div>
             <div>
               <FieldLabel>Type</FieldLabel>
-              <SelectInput value={inspectionType} onChange={(e) => setInspectionType(e.target.value)}>
+              <SelectInput
+                value={inspectionType}
+                onChange={(e) => setInspectionType(e.target.value as 'PRE_TRIP' | 'POST_TRIP' | 'ADHOC')}
+              >
                 <option value="PRE_TRIP">Pre-Trip</option>
                 <option value="POST_TRIP">Post-Trip</option>
-                <option value="PERIODIC">Periodic</option>
+                <option value="ADHOC">Periodic</option>
               </SelectInput>
             </div>
             <div>

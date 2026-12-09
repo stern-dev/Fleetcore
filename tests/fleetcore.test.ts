@@ -94,6 +94,15 @@ import {
   resolvePreferredOrgId,
   resolveWorkspaceSwitchRedirect,
 } from '../src/shared/workspaceSwitcher.ts';
+import {
+  buildOfflineSnapshotKey,
+  evaluateOfflineInspectionSummary,
+  filterActiveTripsForOfflineCache,
+  filterAssignedVehiclesForOfflineCache,
+  isOfflineNetworkError,
+  mergeInspectionsWithQueue,
+  resolveHeaderSyncIndicator,
+} from '../src/shared/offlineSync.ts';
 
 function mockResponse() {
   const res: any = {
@@ -1222,3 +1231,171 @@ describe('Header Workspace Switcher Persistence & Route Guards', () => {
     expect(isTransientPoolError(null)).toBe(false);
   });
 });
+
+describe('PWA Offline Cache, Inspection Outbox & Header Sync Indicator', () => {
+  it('hides header indicator when online with no queued entries and shows offline/pending/syncing/error states', () => {
+    expect(
+      resolveHeaderSyncIndicator({
+        isOnline: true,
+        swReady: true,
+        isSyncing: false,
+        pendingCount: 0,
+        failedCount: 0,
+        justSynced: false,
+      })
+    ).toEqual({
+      visible: false,
+      mode: 'hidden',
+      label: 'Online',
+      canSync: false,
+    });
+
+    expect(
+      resolveHeaderSyncIndicator({
+        isOnline: false,
+        swReady: true,
+        isSyncing: false,
+        pendingCount: 2,
+        failedCount: 0,
+        justSynced: false,
+      })
+    ).toEqual({
+      visible: true,
+      mode: 'offline',
+      label: 'Offline · SW · 2 queued',
+      canSync: false,
+    });
+
+    expect(
+      resolveHeaderSyncIndicator({
+        isOnline: true,
+        swReady: true,
+        isSyncing: false,
+        pendingCount: 3,
+        failedCount: 0,
+        justSynced: false,
+      })
+    ).toEqual({
+      visible: true,
+      mode: 'pending',
+      label: '3 pending',
+      canSync: true,
+    });
+
+    expect(
+      resolveHeaderSyncIndicator({
+        isOnline: true,
+        swReady: true,
+        isSyncing: true,
+        pendingCount: 2,
+        failedCount: 0,
+        justSynced: false,
+      })
+    ).toEqual({
+      visible: true,
+      mode: 'syncing',
+      label: 'Syncing (2)',
+      canSync: false,
+    });
+
+    expect(
+      resolveHeaderSyncIndicator({
+        isOnline: true,
+        swReady: true,
+        isSyncing: false,
+        pendingCount: 1,
+        failedCount: 1,
+        justSynced: false,
+      })
+    ).toEqual({
+      visible: true,
+      mode: 'error',
+      label: '2 sync issues',
+      canSync: true,
+    });
+
+    expect(
+      resolveHeaderSyncIndicator({
+        isOnline: true,
+        swReady: true,
+        isSyncing: false,
+        pendingCount: 0,
+        failedCount: 0,
+        justSynced: true,
+      })
+    ).toEqual({
+      visible: true,
+      mode: 'synced',
+      label: 'Synced',
+      canSync: true,
+    });
+  });
+
+  it('isolates snapshot keys per user & org and prioritizes active trips and assigned vehicles', () => {
+    expect(buildOfflineSnapshotKey(' user-1 ', ' org-a ')).toBe('user-1::org-a');
+
+    const trips = filterActiveTripsForOfflineCache([
+      { id: 't-done', status: 'COMPLETED' },
+      { id: 't-live', status: 'IN_PROGRESS' },
+      { id: 't-next', status: 'ASSIGNED' },
+    ]);
+    expect(trips.map((t) => t.id)).toEqual(['t-live', 't-next']);
+
+    const vehicles = filterAssignedVehiclesForOfflineCache([
+      { id: 'v-maint', status: 'Under Maintenance', assignedDriverId: null },
+      { id: 'v-drv', status: 'Assigned', assignedDriverId: 'drv-1' },
+    ]);
+    expect(vehicles.map((v) => v.id)).toEqual(['v-drv']);
+  });
+
+  it('evaluates critical failures and merges queued inspections chronologically ahead of server records', () => {
+    const evalFail = evaluateOfflineInspectionSummary([
+      { key: 'brakes', label: 'Brakes', category: 'Brakes', status: 'FAIL', critical: true },
+      { key: 'lights', label: 'Lights', category: 'Lighting', status: 'PASS', critical: false },
+    ]);
+    expect(evalFail).toEqual({ hasCriticalFailure: true, overallResult: 'FAIL' });
+
+    const merged = mergeInspectionsWithQueue(
+      [{ id: 'srv-1', vehicleReg: 'KDK 100A', overallResult: 'PASS', approvalStatus: 'CLEARED' }],
+      [
+        {
+          localId: 'local-1',
+          userUid: 'u1',
+          organizationId: 'org-1',
+          vehicleId: 'v1',
+          vehicleReg: 'KDL 200B',
+          driverId: 'd1',
+          tripId: 't1',
+          inspectionType: 'PRE_TRIP',
+          odometerKm: 54000,
+          items: [{ key: 'brakes', label: 'Brakes', category: 'Brakes', status: 'PASS', critical: true }],
+          queuedAt: '2026-12-09T06:00:00Z',
+          syncStatus: 'PENDING',
+        },
+        {
+          localId: 'local-2',
+          userUid: 'u1',
+          organizationId: 'org-1',
+          vehicleId: 'v2',
+          vehicleReg: 'KDM 300C',
+          driverId: 'd1',
+          tripId: null,
+          inspectionType: 'PRE_TRIP',
+          odometerKm: 91000,
+          items: [{ key: 'brakes', label: 'Brakes', category: 'Brakes', status: 'FAIL', critical: true }],
+          queuedAt: '2026-12-09T07:00:00Z',
+          syncStatus: 'FAILED',
+          lastError: 'Odometer lower than vehicle master',
+        },
+      ]
+    );
+
+    expect(merged.map((r) => r.id)).toEqual(['local-2', 'local-1', 'srv-1']);
+    expect(merged[0].approvalStatus).toBe('SYNC_FAILED');
+    expect(merged[0].hasCriticalFailure).toBe(true);
+    expect(merged[1].approvalStatus).toBe('PENDING_SYNC');
+    expect(isOfflineNetworkError(new TypeError('Failed to fetch'))).toBe(true);
+    expect(isOfflineNetworkError(new Error('Validation error'))).toBe(false);
+  });
+});
+

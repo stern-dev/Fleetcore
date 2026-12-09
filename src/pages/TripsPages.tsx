@@ -1,9 +1,11 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
 import { AlertTriangle, ArrowLeft, CheckCircle2, Play, Plus, Printer, Route, XCircle } from 'lucide-react';
 import { useAuth } from '../context/AuthContext.tsx';
+import { useOfflineSync } from '../context/OfflineSyncContext.tsx';
+import { isOfflineNetworkError } from '../shared/offlineSync.ts';
 import { formatMoney } from '../shared/rbac.ts';
 import {
   assessDriverDispatchCompliance,
@@ -26,6 +28,7 @@ import {
 
 export function TripsListPage() {
   const { activeOrg, apiFetch, can } = useAuth();
+  const { isOnline, snapshot, saveTripsSnapshot } = useOfflineSync();
   const [searchParams] = useSearchParams();
   const qc = useQueryClient();
   const [statusFilter, setStatusFilter] = useState('ALL');
@@ -44,6 +47,12 @@ export function TripsListPage() {
     queryFn: () => apiFetch<{ trips: any[] }>(`/trips?status=${statusFilter}`),
     enabled: Boolean(activeOrg?.id),
   });
+
+  useEffect(() => {
+    if (data?.trips && statusFilter === 'ALL') {
+      void saveTripsSnapshot(data.trips);
+    }
+  }, [data?.trips, saveTripsSnapshot, statusFilter]);
 
   const createMutation = useMutation({
     mutationFn: () =>
@@ -68,7 +77,12 @@ export function TripsListPage() {
     onError: (err: Error) => toast.error(err.message),
   });
 
-  const trips = data?.trips || [];
+  const usingOfflineTrips =
+    !data?.trips && (!isOnline || isOfflineNetworkError(error)) && Boolean(snapshot);
+  const offlineFilteredTrips = usingOfflineTrips
+    ? (snapshot?.activeTrips || []).filter((t) => statusFilter === 'ALL' || t.status === statusFilter)
+    : [];
+  const trips = data?.trips ?? offlineFilteredTrips;
 
   return (
     <div className="space-y-5">
@@ -87,9 +101,15 @@ export function TripsListPage() {
         )}
       </div>
 
+      {usingOfflineTrips && snapshot && (
+        <div className="rounded-xl bg-amber-500/10 border border-amber-400/25 px-4 py-2.5 text-xs text-amber-200">
+          Offline Snapshot ({new Date(snapshot.cachedAt).toLocaleTimeString()}) · Showing locally cached active trips.
+        </div>
+      )}
+
       <QueryErrorBanner
         title="Unable to load dispatch trips"
-        error={error}
+        error={usingOfflineTrips ? null : error}
         onRetry={() => void refetch()}
       />
 
@@ -110,7 +130,7 @@ export function TripsListPage() {
         ))}
       </div>
 
-      {isLoading ? (
+      {isLoading && !usingOfflineTrips ? (
         <div className="h-64 rounded-xl bg-white/[0.06] animate-pulse border border-white/10" />
       ) : trips.length === 0 ? (
         <EmptyState
@@ -252,6 +272,7 @@ export function TripDetailsPage() {
   const navigate = useNavigate();
   const qc = useQueryClient();
   const { activeOrg, apiFetch, can } = useAuth();
+  const { isOnline, snapshot, saveTripDetailSnapshot, getCachedTripDetail } = useOfflineSync();
 
   const [vehicleId, setVehicleId] = useState('');
   const [driverId, setDriverId] = useState('');
@@ -266,6 +287,12 @@ export function TripDetailsPage() {
     queryFn: () => apiFetch<any>(`/trips/${id}`),
     enabled: Boolean(activeOrg?.id && id),
   });
+
+  useEffect(() => {
+    if (id && data?.trip) {
+      void saveTripDetailSnapshot(id, data);
+    }
+  }, [data, id, saveTripDetailSnapshot]);
 
   const { data: vehData } = useQuery({
     queryKey: ['vehicles-dispatch', activeOrg?.id],
@@ -289,11 +316,16 @@ export function TripDetailsPage() {
     onError: (err: Error) => toast.error(err.message),
   });
 
-  if (isLoading) {
+  const cachedDetail = id ? getCachedTripDetail(id) : null;
+  const effectiveData =
+    data ?? ((!isOnline || isOfflineNetworkError(error)) ? cachedDetail : null);
+  const usingOfflineDetail = Boolean(!data && effectiveData);
+
+  if (isLoading && !effectiveData) {
     return <div className="h-64 rounded-xl bg-white/[0.06] animate-pulse border border-white/10" />;
   }
 
-  if (error || !data) {
+  if (!effectiveData) {
     return (
       <div className="space-y-4">
         <Button variant="outline" size="sm" onClick={() => navigate('/app/trips')}>
@@ -309,11 +341,17 @@ export function TripDetailsPage() {
     );
   }
 
-  const trip = data.trip;
+  const trip = effectiveData.trip;
   const currency = activeOrg?.currency || 'KES';
 
   return (
     <div className="space-y-5">
+      {usingOfflineDetail && (
+        <div className="rounded-xl bg-amber-500/10 border border-amber-400/25 px-4 py-2.5 text-xs text-amber-200">
+          Offline Cached Trip View ({snapshot?.cachedAt ? new Date(snapshot.cachedAt).toLocaleTimeString() : 'local snapshot'}) · Showing locally saved trip details.
+        </div>
+      )}
+
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div className="flex items-center gap-3">
           <Button variant="outline" size="sm" onClick={() => navigate('/app/trips')}>
@@ -334,10 +372,10 @@ export function TripDetailsPage() {
             setActiveReceipt(
               buildTripReceipt({
                 trip,
-                vehicle: data.vehicle,
-                driver: data.driver,
-                fuelTransactions: data.fuelTransactions,
-                expenses: data.expenses,
+                vehicle: effectiveData.vehicle,
+                driver: effectiveData.driver,
+                fuelTransactions: effectiveData.fuelTransactions,
+                expenses: effectiveData.expenses,
                 organizationName: activeOrg?.name || 'FleetCore Workspace',
                 currency,
               })
@@ -389,10 +427,11 @@ export function TripDetailsPage() {
               <Button
                 variant="emerald"
                 size="sm"
+                disabled={!isOnline || transitionMutation.isPending}
                 onClick={() =>
                   transitionMutation.mutate({
                     targetStatus: 'IN_PROGRESS',
-                    startOdometerKm: data.vehicle?.currentOdometerKm || 0,
+                    startOdometerKm: effectiveData.vehicle?.currentOdometerKm || 0,
                   })
                 }
               >
@@ -526,10 +565,10 @@ export function TripDetailsPage() {
         })()}
 
         {trip.status === 'IN_PROGRESS' && can('trips:execute') && (() => {
-          const minOdo = Math.max(trip.startOdometerKm ?? 0, data.vehicle?.currentOdometerKm ?? 0);
+          const minOdo = Math.max(trip.startOdometerKm ?? 0, effectiveData.vehicle?.currentOdometerKm ?? 0);
           const endOdoCheck =
             endOdo !== ''
-              ? validateMonotonicOdometer(Number(endOdo), data.vehicle?.currentOdometerKm ?? 0, trip.startOdometerKm ?? 0)
+              ? validateMonotonicOdometer(Number(endOdo), effectiveData.vehicle?.currentOdometerKm ?? 0, trip.startOdometerKm ?? 0)
               : null;
           return (
             <div className="space-y-2 pt-3 border-t border-white/10">
@@ -546,7 +585,7 @@ export function TripDetailsPage() {
                 </div>
                 <Button
                   variant="emerald"
-                  disabled={!endOdo || transitionMutation.isPending || Boolean(endOdoCheck && !endOdoCheck.valid)}
+                  disabled={!isOnline || !endOdo || transitionMutation.isPending || Boolean(endOdoCheck && !endOdoCheck.valid)}
                   onClick={() =>
                     transitionMutation.mutate({
                       targetStatus: 'COMPLETED',
@@ -573,12 +612,12 @@ export function TripDetailsPage() {
             <div className="flex justify-between py-1.5 border-b border-white/10">
               <span className="text-slate-400">Assigned Vehicle</span>
               <span className="font-mono-tabular font-semibold text-white">
-                {data.vehicle ? `${data.vehicle.registrationNumber} (${data.vehicle.make})` : 'Unassigned'}
+                {effectiveData.vehicle ? `${effectiveData.vehicle.registrationNumber} (${effectiveData.vehicle.make || 'Fleet Unit'})` : 'Unassigned'}
               </span>
             </div>
             <div className="flex justify-between py-1.5 border-b border-white/10">
               <span className="text-slate-400">Assigned Driver</span>
-              <span className="font-medium text-white">{data.driver?.fullName || 'Pending'}</span>
+              <span className="font-medium text-white">{effectiveData.driver?.fullName || 'Pending'}</span>
             </div>
             <div className="flex justify-between py-1.5 border-b border-white/10">
               <span className="text-slate-400">Cargo / Passengers</span>
@@ -586,24 +625,24 @@ export function TripDetailsPage() {
             </div>
             <div className="flex justify-between py-1.5 border-b border-white/10">
               <span className="text-slate-400">Distance Travelled</span>
-              <span className="font-mono-tabular font-semibold text-emerald-400">{trip.distanceTravelledKm} km</span>
+              <span className="font-mono-tabular font-semibold text-emerald-400">{trip.distanceTravelledKm ?? 0} km</span>
             </div>
           </div>
         </GlassCard>
 
         <GlassCard>
           <h2 className="text-base font-bold text-white mb-3">Trip Expenses &amp; Fuel</h2>
-          {!(data.expenses?.length) && !(data.fuelTransactions?.length) ? (
+          {!(effectiveData.expenses?.length) && !(effectiveData.fuelTransactions?.length) ? (
             <p className="text-xs text-slate-400">No expenses or fuel transactions linked to this trip yet.</p>
           ) : (
             <div className="space-y-2 text-xs">
-              {(data.fuelTransactions || []).map((f: any) => (
+              {(effectiveData.fuelTransactions || []).map((f: any) => (
                 <div key={f.id} className="flex justify-between py-1.5 border-b border-white/10 font-mono-tabular text-slate-200">
                   <span>Fuel · {f.station} ({f.litres}L)</span>
                   <span className="text-white font-semibold">{formatMoney(f.totalAmount, currency)}</span>
                 </div>
               ))}
-              {(data.expenses || []).map((e: any) => (
+              {(effectiveData.expenses || []).map((e: any) => (
                 <div key={e.id} className="flex justify-between py-1.5 border-b border-white/10 font-mono-tabular text-slate-200">
                   <span>{e.category} · {e.description}</span>
                   <span className="text-white font-semibold">{formatMoney(e.amount, currency)}</span>

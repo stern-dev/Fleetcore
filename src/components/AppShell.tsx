@@ -27,6 +27,7 @@ import { useAuth } from '../context/AuthContext.tsx';
 import { ROLE_LABELS, type RoleKey } from '../shared/rbac.ts';
 import { Button, MaasaiDivider } from './ui/primitives.tsx';
 import { WorkspaceSwitcher } from './WorkspaceSwitcher.tsx';
+import { HeaderConnectionSync, PWAInstallButton } from './OfflineControls.tsx';
 import { cn } from '../lib/utils.ts';
 
 interface NavItem {
@@ -158,6 +159,8 @@ export function AppShell() {
           </div>
         )}
 
+        <PWAInstallButton variant="sidebar" />
+
         <div className="flex items-center justify-between gap-2">
           <div className="min-w-0">
             <div className="text-xs font-medium text-white truncate">{user?.fullName}</div>
@@ -220,9 +223,10 @@ export function AppShell() {
             <span className="font-semibold text-sm text-white truncate hidden sm:inline">{segmentLabel}</span>
           </div>
 
-          <div className="flex items-center gap-2.5 shrink-0">
+          <div className="flex items-center gap-2 shrink-0">
+            <HeaderConnectionSync />
             {can('billing:manage') && (
-              <Button variant="outline" size="sm" onClick={() => navigate('/app/billing')}>
+              <Button variant="outline" size="sm" className="hidden sm:inline-flex" onClick={() => navigate('/app/billing')}>
                 <CreditCard className="w-3.5 h-3.5" />
                 <span>Billing</span>
               </Button>

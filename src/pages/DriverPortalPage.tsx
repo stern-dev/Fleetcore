@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
@@ -16,6 +16,12 @@ import {
   ShieldAlert,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext.tsx';
+import { useOfflineSync } from '../context/OfflineSyncContext.tsx';
+import {
+  evaluateOfflineInspectionSummary,
+  isOfflineNetworkError,
+  mergeInspectionsWithQueue,
+} from '../shared/offlineSync.ts';
 import { useCardNavigate } from '../lib/navigation.ts';
 import { formatMoney } from '../shared/rbac.ts';
 import {
@@ -34,6 +40,7 @@ import { ReceiptAttachmentInput, ReceiptAttachmentViewer } from '../components/R
 import { ReceiptPreviewModal } from '../components/ReceiptPreviewModal.tsx';
 import { QueryErrorBanner } from '../components/ErrorBoundary.tsx';
 import { WorkspaceSwitcher } from '../components/WorkspaceSwitcher.tsx';
+import { HeaderConnectionSync, PWAInstallButton } from '../components/OfflineControls.tsx';
 import {
   Button,
   EmptyState,
@@ -49,6 +56,16 @@ import {
 
 export function DriverPortalPage() {
   const { user, activeOrg, apiFetch, can } = useAuth();
+  const {
+    isOnline,
+    snapshot,
+    pendingInspections,
+    queueInspection,
+    removeQueuedInspection,
+    saveTripsSnapshot,
+    saveVehiclesSnapshot,
+    saveInspectionsSnapshot,
+  } = useOfflineSync();
   const cardNavigate = useCardNavigate();
   const qc = useQueryClient();
   const [activeTab, setActiveTab] = useState<'summary' | 'trips' | 'inspect' | 'fuel' | 'incident'>('summary');
@@ -106,7 +123,25 @@ export function DriverPortalPage() {
   });
   const fuelData = fuelQuery.data;
 
-  const vehicles = vehData?.vehicles || [];
+  useEffect(() => {
+    if (tripsData?.trips) {
+      void saveTripsSnapshot(tripsData.trips);
+    }
+  }, [saveTripsSnapshot, tripsData?.trips]);
+
+  useEffect(() => {
+    if (vehData?.vehicles) {
+      void saveVehiclesSnapshot(vehData.vehicles);
+    }
+  }, [saveVehiclesSnapshot, vehData?.vehicles]);
+
+  useEffect(() => {
+    if (inspData?.inspections) {
+      void saveInspectionsSnapshot(inspData.inspections);
+    }
+  }, [inspData?.inspections, saveInspectionsSnapshot]);
+
+  const vehicles = vehData?.vehicles ?? (snapshot?.assignedVehicles || []);
   const activeVehicleObj = vehicles.find((v) => v.id === selectedVehicle) || null;
   const dispatchPrefill = resolveVehicleDispatchPrefill(activeVehicleObj);
   const odoCheck =
@@ -177,23 +212,76 @@ export function DriverPortalPage() {
   });
 
   const submitInspection = useMutation({
-    mutationFn: () =>
-      apiFetch('/inspections', {
-        method: 'POST',
-        body: JSON.stringify({
+    mutationFn: async () => {
+      const items = [
+        { key: 'brakes', label: 'Service & Parking Brakes', category: 'Brakes', status: brakesOk, critical: true },
+        { key: 'tyres', label: 'Tyres & Wheel Lugs', category: 'Tyres', status: tyresOk, critical: true },
+        { key: 'lights', label: 'Headlamps & Signals', category: 'Lighting', status: lightsOk, critical: false },
+      ];
+      const queueLocally = () =>
+        queueInspection({
           vehicleId: selectedVehicle,
+          vehicleReg: activeVehicleObj?.registrationNumber || 'Vehicle',
+          vehicleModel: activeVehicleObj ? `${activeVehicleObj.make} ${activeVehicleObj.model}` : undefined,
           driverId: dispatchPrefill.driverId || null,
+          driverName: dispatchPrefill.driverName || user?.fullName || null,
           tripId: dispatchPrefill.tripId || null,
           inspectionType: 'PRE_TRIP',
           odometerKm: Number(odo),
-          items: [
-            { key: 'brakes', label: 'Service & Parking Brakes', category: 'Brakes', status: brakesOk, critical: true },
-            { key: 'tyres', label: 'Tyres & Wheel Lugs', category: 'Tyres', status: tyresOk, critical: true },
-            { key: 'lights', label: 'Headlamps & Signals', category: 'Lighting', status: lightsOk, critical: false },
-          ],
-        }),
-      }),
+          items,
+        });
+
+      if (!isOnline || (typeof navigator !== 'undefined' && navigator.onLine === false)) {
+        const entry = await queueLocally();
+        return { queued: true, entry };
+      }
+
+      try {
+        const res = await apiFetch<any>('/inspections', {
+          method: 'POST',
+          body: JSON.stringify({
+            vehicleId: selectedVehicle,
+            driverId: dispatchPrefill.driverId || null,
+            tripId: dispatchPrefill.tripId || null,
+            inspectionType: 'PRE_TRIP',
+            odometerKm: Number(odo),
+            items,
+          }),
+        });
+        return { queued: false, ...res };
+      } catch (err) {
+        if (isOfflineNetworkError(err)) {
+          const entry = await queueLocally();
+          return { queued: true, entry };
+        }
+        throw err;
+      }
+    },
     onSuccess: (res: any) => {
+      if (res.queued && res.entry) {
+        const evalSummary = evaluateOfflineInspectionSummary(res.entry.items);
+        toast.success('Pre-trip check saved offline · Will sync when connected');
+        setLastSubmittedReceipt(
+          buildInspectionReceipt({
+            inspection: {
+              id: res.entry.localId,
+              vehicleReg: res.entry.vehicleReg,
+              vehicleModel: res.entry.vehicleModel,
+              driverName: res.entry.driverName || user?.fullName,
+              inspectionType: res.entry.inspectionType,
+              odometerKm: res.entry.odometerKm,
+              overallResult: evalSummary.overallResult,
+              approvalStatus: 'PENDING_SYNC',
+              hasCriticalFailure: evalSummary.hasCriticalFailure,
+              items: res.entry.items,
+              inspectedAt: res.entry.queuedAt,
+            },
+            organizationName: activeOrg?.name || 'FleetCore Workspace',
+            currency: activeOrg?.currency || 'KES',
+          })
+        );
+        return;
+      }
       if (res.inspection?.hasCriticalFailure) {
         toast.error('Critical defect reported — dispatch blocked for safety');
       } else {
@@ -278,14 +366,26 @@ export function DriverPortalPage() {
     onError: (err: Error) => toast.error(err.message),
   });
 
-  const trips = tripsData?.trips || [];
+  const trips = tripsData?.trips ?? (snapshot?.activeTrips || []);
+  const serverInspections = inspData?.inspections ?? (snapshot?.recentInspections || []);
+  const mergedInspections = mergeInspectionsWithQueue(serverInspections, pendingInspections);
+  const usingOfflineCache =
+    (!isOnline ||
+      isOfflineNetworkError(tripsQuery.error) ||
+      isOfflineNetworkError(vehQuery.error) ||
+      isOfflineNetworkError(inspQuery.error)) &&
+    Boolean(snapshot);
+  const portalQueryError = usingOfflineCache
+    ? null
+    : tripsQuery.error || vehQuery.error || inspQuery.error || fuelQuery.error;
+
   const currency = activeOrg?.currency || 'KES';
   const summary = buildDriverPortalSummary({
     user,
     drivers: driversData?.drivers || [],
     trips,
     vehicles,
-    inspections: inspData?.inspections || [],
+    inspections: mergedInspections,
     fuelTransactions: fuelData?.transactions || [],
   });
 
@@ -298,26 +398,40 @@ export function DriverPortalPage() {
   return (
     <div className="min-h-screen kenya-ambient-bg pb-24 lg:pb-8 text-slate-100">
       <header className="sticky top-0 z-30 bg-[#060B14]/85 backdrop-blur-xl border-b border-white/10 text-white">
-        <div className="h-14 px-4 flex items-center justify-between gap-3">
-          <div className="flex items-center gap-2.5 min-w-0">
+        <div className="h-14 px-3 sm:px-4 flex items-center justify-between gap-2.5">
+          <div className="flex items-center gap-2 sm:gap-2.5 min-w-0">
             <WorkspaceSwitcher />
             <span className="text-slate-600 hidden sm:inline shrink-0" aria-hidden="true">/</span>
             <div className="text-sm font-bold truncate font-display hidden sm:block">
               Driver Portal · {user?.fullName}
             </div>
           </div>
-          <Link to="/app/dashboard" className="text-xs font-medium text-emerald-400 hover:text-emerald-300 flex items-center gap-1 whitespace-nowrap shrink-0">
-            <LayoutDashboard className="w-3.5 h-3.5" />
-            <span>Console</span>
-          </Link>
+          <div className="flex items-center gap-2 shrink-0">
+            <HeaderConnectionSync />
+            <PWAInstallButton variant="compact" />
+            <Link
+              to="/app/dashboard"
+              className="text-xs font-medium text-emerald-400 hover:text-emerald-300 flex items-center gap-1 whitespace-nowrap shrink-0"
+            >
+              <LayoutDashboard className="w-3.5 h-3.5" />
+              <span className="hidden xs:inline sm:inline">Console</span>
+            </Link>
+          </div>
         </div>
         <MaasaiDivider className="opacity-85" />
       </header>
 
       <main className="max-w-6xl mx-auto p-4 sm:p-6 space-y-5">
+        {usingOfflineCache && snapshot && (
+          <div className="rounded-xl bg-amber-500/10 border border-amber-400/25 px-4 py-2.5 text-xs text-amber-200 flex flex-wrap items-center justify-between gap-2">
+            <span>
+              Viewing cached driver snapshot ({new Date(snapshot.cachedAt).toLocaleTimeString()}): active trips, assigned vehicles, and recent inspections remain available offline.
+            </span>
+          </div>
+        )}
         <QueryErrorBanner
           title="Unable to sync driver portal records"
-          error={tripsQuery.error || vehQuery.error || inspQuery.error || fuelQuery.error}
+          error={portalQueryError}
           onRetry={() => {
             void tripsQuery.refetch();
             void vehQuery.refetch();
@@ -637,7 +751,7 @@ export function DriverPortalPage() {
                       Recent Checklists
                     </div>
                     <div className="space-y-1.5">
-                      {summary.recentInspections.slice(0, 3).map((insp) => (
+                      {summary.recentInspections.slice(0, 4).map((insp) => (
                         <div
                           key={insp.id}
                           className="flex items-center justify-between gap-2 text-xs py-1.5 border-b border-white/10 last:border-b-0"
@@ -646,26 +760,48 @@ export function DriverPortalPage() {
                             <div className="font-mono-tabular font-semibold text-slate-200 truncate">
                               {insp.vehicleReg} · {Number(insp.odometerKm || 0).toLocaleString()} km
                             </div>
-                            <div className="text-[11px] text-slate-400">
-                              {insp.inspectionType?.replace(/_/g, ' ')} · <StatusText status={insp.overallResult} />
+                            <div className="text-[11px] text-slate-400 flex flex-wrap items-center gap-1.5">
+                              <span>{insp.inspectionType?.replace(/_/g, ' ')}</span>
+                              <span aria-hidden="true">·</span>
+                              <StatusText status={insp.overallResult} />
+                              {insp.isOfflineQueued && (
+                                <>
+                                  <span aria-hidden="true">·</span>
+                                  <StatusText
+                                    status={insp.syncStatus === 'FAILED' ? 'SYNC_FAILED' : 'PENDING_SYNC'}
+                                  />
+                                </>
+                              )}
                             </div>
                           </div>
-                          <Button
-                            variant="ghost"
-                            size="sm"
-                            onClick={() =>
-                              setActiveReceipt(
-                                buildInspectionReceipt({
-                                  inspection: insp,
-                                  organizationName: activeOrg?.name || 'FleetCore Workspace',
-                                  currency,
-                                })
-                              )
-                            }
-                          >
-                            <Printer className="w-3.5 h-3.5" />
-                            <span>Certificate</span>
-                          </Button>
+                          <div className="flex items-center gap-1 shrink-0">
+                            {insp.isOfflineQueued && insp.syncStatus === 'FAILED' && (
+                              <Button
+                                variant="ghost"
+                                size="sm"
+                                onClick={() => void removeQueuedInspection(insp.id)}
+                                className="text-rose-300 hover:text-rose-200"
+                              >
+                                Discard
+                              </Button>
+                            )}
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              onClick={() =>
+                                setActiveReceipt(
+                                  buildInspectionReceipt({
+                                    inspection: insp,
+                                    organizationName: activeOrg?.name || 'FleetCore Workspace',
+                                    currency,
+                                  })
+                                )
+                              }
+                            >
+                              <Printer className="w-3.5 h-3.5" />
+                              <span>Certificate</span>
+                            </Button>
+                          </div>
                         </div>
                       ))}
                     </div>

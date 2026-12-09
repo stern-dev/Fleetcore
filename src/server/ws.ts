@@ -12,7 +12,19 @@ let wss: WebSocketServer | null = null;
 export function initWebSocketServer(server: HttpServer) {
   if (wss) return wss;
 
-  wss = new WebSocketServer({ server, path: '/ws' });
+  wss = new WebSocketServer({ noServer: true });
+
+  server.on('upgrade', (req, socket, head) => {
+    try {
+      const pathname = new URL(req.url || '/', 'http://localhost:3000').pathname;
+      if (pathname !== '/ws') return;
+      wss?.handleUpgrade(req, socket, head, (ws) => {
+        wss?.emit('connection', ws, req);
+      });
+    } catch {
+      // Ignore malformed upgrade URLs
+    }
+  });
 
   wss.on('connection', (ws, req) => {
     const url = new URL(req.url || '/ws', 'http://localhost:3000');
