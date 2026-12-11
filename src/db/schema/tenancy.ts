@@ -54,6 +54,8 @@ export const organizations = pgTable(
       .notNull()
       .default('22.00'),
     registrationPin: text('registration_pin'),
+    telematicsGatewayTokenHash: text('telematics_gateway_token_hash'),
+    telematicsGatewayPrefix: text('telematics_gateway_prefix'),
     isDemo: boolean('is_demo').notNull().default(false),
     status: text('status').notNull().default('ACTIVE'),
     createdByUid: text('created_by_uid').notNull(),

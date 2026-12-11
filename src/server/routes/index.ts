@@ -3,6 +3,7 @@ import { coreRouter } from './coreRoutes.ts';
 import { operationsRouter } from './operationsRoutes.ts';
 import { financeComplianceRouter } from './financeComplianceRoutes.ts';
 import { intelligenceAdminRouter } from './intelligenceAdminRoutes.ts';
+import { telematicsRouter } from './telematicsRoutes.ts';
 import { openApiSpec, serveSwaggerUi } from '../openapi.ts';
 
 export const apiV1Router = Router();
@@ -16,6 +17,7 @@ apiV1Router.use(coreRouter);
 apiV1Router.use(operationsRouter);
 apiV1Router.use(financeComplianceRouter);
 apiV1Router.use(intelligenceAdminRouter);
+apiV1Router.use(telematicsRouter);
 
 apiV1Router.use((_req, res) => {
   res.status(404).json({ error: 'API endpoint not found' });

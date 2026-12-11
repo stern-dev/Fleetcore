@@ -154,6 +154,16 @@ export const vehicles = pgTable(
     lastSpeedKmh: numeric('last_speed_kmh', { precision: 6, scale: 2 }).default('0'),
     lastLocationSource: text('last_location_source').default('MANUAL'),
     lastLocationAt: timestamp('last_location_at'),
+    lastRpm: integer('last_rpm'),
+    lastCoolantTempC: numeric('last_coolant_temp_c', { precision: 5, scale: 1 }),
+    lastFuelLevelPct: numeric('last_fuel_level_pct', { precision: 5, scale: 1 }),
+    lastFuelRateLph: numeric('last_fuel_rate_lph', { precision: 6, scale: 2 }),
+    lastInstantKmPerL: numeric('last_instant_km_per_l', { precision: 6, scale: 2 }),
+    lastBatteryVoltage: numeric('last_battery_voltage', { precision: 5, scale: 2 }),
+    lastEngineLoadPct: numeric('last_engine_load_pct', { precision: 5, scale: 1 }),
+    lastTelematicsSource: text('last_telematics_source'),
+    lastTelematicsAt: timestamp('last_telematics_at'),
+    activeDtcCount: integer('active_dtc_count').notNull().default(0),
     createdAt: timestamp('created_at').notNull().defaultNow(),
     updatedAt: timestamp('updated_at').notNull().defaultNow(),
   },
@@ -530,4 +540,70 @@ export const vehicleCatalog = pgTable(
     index('vehicle_catalog_org_idx').on(table.organizationId),
   ]
 );
+
+export const telematicsSamples = pgTable(
+  'telematics_samples',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    organizationId: uuid('organization_id')
+      .notNull()
+      .references(() => organizations.id, { onDelete: 'cascade' }),
+    vehicleId: uuid('vehicle_id')
+      .notNull()
+      .references(() => vehicles.id, { onDelete: 'cascade' }),
+    tripId: uuid('trip_id').references(() => trips.id, { onDelete: 'set null' }),
+    source: text('source').notNull().default('SIMULATED'),
+    rpm: integer('rpm').notNull().default(0),
+    speedKmh: numeric('speed_kmh', { precision: 6, scale: 2 }).notNull().default('0'),
+    coolantTempC: numeric('coolant_temp_c', { precision: 5, scale: 1 }),
+    intakeTempC: numeric('intake_temp_c', { precision: 5, scale: 1 }),
+    engineLoadPct: numeric('engine_load_pct', { precision: 5, scale: 1 }),
+    throttlePct: numeric('throttle_pct', { precision: 5, scale: 1 }),
+    mafGramsPerSec: numeric('maf_grams_per_sec', { precision: 7, scale: 2 }),
+    fuelRateLph: numeric('fuel_rate_lph', { precision: 6, scale: 2 }),
+    instantKmPerL: numeric('instant_km_per_l', { precision: 6, scale: 2 }),
+    fuelLevelPct: numeric('fuel_level_pct', { precision: 5, scale: 1 }),
+    batteryVoltage: numeric('battery_voltage', { precision: 5, scale: 2 }),
+    odometerKm: integer('odometer_km'),
+    milOn: boolean('mil_on').notNull().default(false),
+    activeDtcsJson: jsonb('active_dtcs_json').$type<string[]>().notNull().default([]),
+    rawFrameHex: text('raw_frame_hex'),
+    recordedAt: timestamp('recorded_at').notNull().defaultNow(),
+  },
+  (table) => [
+    index('telematics_samples_org_veh_time_idx').on(table.organizationId, table.vehicleId, table.recordedAt),
+  ]
+);
+
+export const telematicsAlerts = pgTable(
+  'telematics_alerts',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    organizationId: uuid('organization_id')
+      .notNull()
+      .references(() => organizations.id, { onDelete: 'cascade' }),
+    vehicleId: uuid('vehicle_id')
+      .notNull()
+      .references(() => vehicles.id, { onDelete: 'cascade' }),
+    sampleId: uuid('sample_id').references(() => telematicsSamples.id, { onDelete: 'set null' }),
+    alertType: text('alert_type').notNull(),
+    severity: text('severity').notNull().default('WARNING'),
+    dtcCode: text('dtc_code'),
+    title: text('title').notNull(),
+    description: text('description').notNull(),
+    metricValue: text('metric_value'),
+    source: text('source').notNull().default('SIMULATED'),
+    status: text('status').notNull().default('ACTIVE'),
+    maintenanceRecordId: uuid('maintenance_record_id').references(() => maintenanceRecords.id, { onDelete: 'set null' }),
+    acknowledgedByUserId: integer('acknowledged_by_user_id').references(() => users.id, { onDelete: 'set null' }),
+    resolvedAt: timestamp('resolved_at'),
+    createdAt: timestamp('created_at').notNull().defaultNow(),
+    updatedAt: timestamp('updated_at').notNull().defaultNow(),
+  },
+  (table) => [
+    index('telematics_alerts_org_veh_status_idx').on(table.organizationId, table.vehicleId, table.status),
+    index('telematics_alerts_org_status_idx').on(table.organizationId, table.status),
+  ]
+);
+
 

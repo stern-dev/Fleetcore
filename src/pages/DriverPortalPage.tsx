@@ -41,6 +41,7 @@ import { ReceiptPreviewModal } from '../components/ReceiptPreviewModal.tsx';
 import { QueryErrorBanner } from '../components/ErrorBoundary.tsx';
 import { WorkspaceSwitcher } from '../components/WorkspaceSwitcher.tsx';
 import { HeaderConnectionSync, PWAInstallButton } from '../components/OfflineControls.tsx';
+import { Elm327AdapterPanel } from '../components/TelematicsComponents.tsx';
 import {
   Button,
   EmptyState,
@@ -926,6 +927,13 @@ export function DriverPortalPage() {
                 </div>
               )}
             </GlassCard>
+
+            {/* In-Cab ELM327 OBD-II Bluetooth / Serial Redundancy */}
+            <Elm327AdapterPanel
+              vehicles={vehicles}
+              fixedVehicleId={primaryQuickVehicleId || undefined}
+              compact
+            />
           </div>
         )}
 

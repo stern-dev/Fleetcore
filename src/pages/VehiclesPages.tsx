@@ -1,11 +1,27 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useForm } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
 import { z } from 'zod';
 import { toast } from 'sonner';
-import { Archive, ArrowLeft, Download, Plus, Printer, Search, Truck, UserCheck } from 'lucide-react';
+import {
+  Activity,
+  Archive,
+  ArrowLeft,
+  Copy,
+  Cpu,
+  Download,
+  KeyRound,
+  Play,
+  Plus,
+  Printer,
+  Radio,
+  Search,
+  Square,
+  Truck,
+  UserCheck,
+} from 'lucide-react';
 import { useAuth } from '../context/AuthContext.tsx';
 import { formatMoney } from '../shared/rbac.ts';
 import {
@@ -22,7 +38,17 @@ import {
   buildTripReceipt,
   type ReceiptDocument,
 } from '../shared/receipts.ts';
+import type { SimulatedFaultScenario } from '../shared/obd2.ts';
 import { invalidateFleetOdometerQueries } from '../lib/fleetSync.ts';
+import {
+  CanTelemetryGaugesGrid,
+  CanTelemetryTrendChart,
+  Elm327AdapterPanel,
+  TelematicsAlertFeed,
+  type TelematicsAlertRecord,
+  type TelematicsSampleRecord,
+  type TelemetryVehicleSnapshot,
+} from '../components/TelematicsComponents.tsx';
 import { ReceiptAttachmentViewer } from '../components/ReceiptAttachmentInput.tsx';
 import { ReceiptPreviewModal } from '../components/ReceiptPreviewModal.tsx';
 import { QueryErrorBanner } from '../components/ErrorBoundary.tsx';
@@ -561,6 +587,11 @@ export function VehicleDetailsPage() {
   const [archiveOpen, setArchiveOpen] = useState(false);
   const [selectedDriverId, setSelectedDriverId] = useState('');
   const [historyTab, setHistoryTab] = useState<'trips' | 'fuel' | 'maintenance' | 'inspections'>('trips');
+  const [diagTab, setDiagTab] = useState<'gauges' | 'alerts' | 'elm327' | 'gateway'>('gauges');
+  const [canStreaming, setCanStreaming] = useState(false);
+  const [faultScenario, setFaultScenario] = useState<SimulatedFaultScenario>('NONE');
+  const [wsConnected, setWsConnected] = useState(false);
+  const [revealedGatewayToken, setRevealedGatewayToken] = useState<string | null>(null);
   const [activeReceipt, setActiveReceipt] = useState<ReceiptDocument | null>(null);
 
   const { data, isLoading, error, refetch } = useQuery({
@@ -573,6 +604,110 @@ export function VehicleDetailsPage() {
     queryKey: ['drivers-select', activeOrg?.id],
     queryFn: () => apiFetch<{ drivers: any[] }>('/drivers'),
     enabled: Boolean(activeOrg?.id) && can('drivers:read'),
+  });
+
+  const { data: telematicsData } = useQuery({
+    queryKey: ['telematics-vehicle', id],
+    queryFn: () =>
+      apiFetch<{
+        vehicle: TelemetryVehicleSnapshot;
+        samples: TelematicsSampleRecord[];
+        alerts: TelematicsAlertRecord[];
+        reconciliation: {
+          avgCanEconomyKmPerL: number | null;
+          avgFuelRateLph: number | null;
+          avgSlipKmPerL: number | null;
+          variancePct: number | null;
+          sampleCount: number;
+        };
+      }>(`/telematics/vehicles/${id}`),
+    enabled: Boolean(activeOrg?.id && id),
+  });
+
+  const { data: gatewayConfig } = useQuery({
+    queryKey: ['telematics-gateway-config', activeOrg?.id],
+    queryFn: () =>
+      apiFetch<{
+        configured: boolean;
+        tokenPrefix: string | null;
+        endpointPath: string;
+      }>('/telematics/gateway-config'),
+    enabled: Boolean(activeOrg?.id) && can('tracking:read'),
+  });
+
+  useEffect(() => {
+    if (!activeOrg?.id || !id) return;
+    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const ws = new WebSocket(`${protocol}//${window.location.host}/ws?organizationId=${activeOrg.id}`);
+
+    ws.onopen = () => setWsConnected(true);
+    ws.onclose = () => setWsConnected(false);
+    ws.onmessage = (event) => {
+      try {
+        const msg = JSON.parse(event.data);
+        if (msg.type === 'telematics:frame' && msg.payload?.vehicleId === id) {
+          qc.invalidateQueries({ queryKey: ['telematics-vehicle', id] });
+          qc.invalidateQueries({ queryKey: ['vehicle-detail', activeOrg.id, id] });
+        } else if (msg.type === 'telematics:alert' || msg.type === 'maintenance:created') {
+          qc.invalidateQueries({ queryKey: ['telematics-vehicle', id] });
+          qc.invalidateQueries({ queryKey: ['vehicle-detail', activeOrg.id, id] });
+          if (msg.type === 'telematics:alert' && msg.payload?.vehicleId === id && msg.payload?.status === 'ACTIVE') {
+            if (msg.payload.severity === 'CRITICAL') {
+              toast.error(msg.payload.title || 'Critical CAN fault detected');
+            } else {
+              toast.warning(msg.payload.title || 'CAN diagnostic alert detected');
+            }
+          }
+        }
+      } catch {
+        // ignore malformed websocket payload
+      }
+    };
+
+    return () => ws.close();
+  }, [activeOrg?.id, id, qc]);
+
+  const stepCanMutation = useMutation({
+    mutationFn: () =>
+      apiFetch('/telematics/simulate/step', {
+        method: 'POST',
+        body: JSON.stringify({
+          vehicleId: id,
+          injectFault: faultScenario,
+        }),
+      }),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ['telematics-vehicle', id] });
+      qc.invalidateQueries({ queryKey: ['telematics-fleet', activeOrg?.id] });
+      qc.invalidateQueries({ queryKey: ['vehicle-detail', activeOrg?.id, id] });
+      if (faultScenario !== 'NONE') {
+        setFaultScenario('NONE');
+      }
+    },
+    onError: (err: Error) => toast.error(err.message),
+  });
+
+  useEffect(() => {
+    if (!canStreaming || !id) return;
+    stepCanMutation.mutate();
+    const timer = setInterval(() => {
+      stepCanMutation.mutate();
+    }, 3500);
+    return () => clearInterval(timer);
+  }, [canStreaming, id]);
+
+  const rotateGatewayTokenMutation = useMutation({
+    mutationFn: () =>
+      apiFetch<{ token: string; tokenPrefix: string; endpointPath: string }>(
+        '/telematics/gateway-config/rotate',
+        { method: 'POST' }
+      ),
+    onSuccess: (res) => {
+      setRevealedGatewayToken(res.token);
+      qc.invalidateQueries({ queryKey: ['telematics-gateway-config', activeOrg?.id] });
+      toast.success('Hardware gateway token rotated — copy it now');
+    },
+    onError: (err: Error) => toast.error(err.message),
   });
 
   const assignMutation = useMutation({
@@ -917,6 +1052,246 @@ export function VehicleDetailsPage() {
           </GlassCard>
         </div>
       </div>
+
+      {/* Embedded OBD-II CAN Bus Telemetry & Engine Diagnostics */}
+      <GlassCard className="space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <div className="flex items-center gap-2">
+              <Cpu className="w-4 h-4 text-sky-400" />
+              <h2 className="text-base font-bold text-white">OBD-II Engine Diagnostics &amp; Fuel Telemetry</h2>
+              <span className="text-[11px] font-mono-tabular text-slate-400">
+                · {wsConnected ? 'Live Stream' : 'Polling'}
+              </span>
+            </div>
+            <p className="text-xs text-slate-400 mt-0.5">
+              Real-time CAN bus fuel burn, thermal health, DTC fault alerts, ELM327 adapter pairing, and hardware gateway ingestion
+            </p>
+          </div>
+
+          {can('tracking:write') && (
+            <div className="flex flex-wrap items-center gap-2">
+              <SelectInput
+                value={faultScenario}
+                onChange={(e) => setFaultScenario(e.target.value as SimulatedFaultScenario)}
+                className="w-48 text-xs"
+                aria-label="Inject simulated CAN fault"
+              >
+                <option value="NONE">Nominal CAN Telemetry</option>
+                <option value="COOLANT_SPIKE">Fault: Coolant 111°C (P0217)</option>
+                <option value="MISFIRE_P0300">Fault: Cylinder Misfire (P0300)</option>
+                <option value="LOW_FUEL_RAIL_P0087">Fault: Low Fuel Rail (P0087)</option>
+                <option value="LOW_VOLTAGE_P0562">Fault: Low Alternator (P0562)</option>
+              </SelectInput>
+              <Button
+                size="sm"
+                variant={canStreaming ? 'danger' : 'emerald'}
+                onClick={() => setCanStreaming((s) => !s)}
+              >
+                {canStreaming ? <Square className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
+                <span>{canStreaming ? 'Stop CAN Stream' : 'Simulate CAN Stream'}</span>
+              </Button>
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={stepCanMutation.isPending}
+                onClick={() => stepCanMutation.mutate()}
+              >
+                <Radio className="w-3.5 h-3.5" />
+                <span>Step Frame</span>
+              </Button>
+            </div>
+          )}
+        </div>
+
+        {/* Fuel Slip vs CAN Burn Reconciliation */}
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+          <div className="p-3 rounded-xl bg-white/[0.04] border border-white/10">
+            <div className="text-[11px] text-slate-400">Avg CAN Fuel Burn</div>
+            <div className="mt-1 text-base font-bold font-mono-tabular text-white">
+              {telematicsData?.reconciliation?.avgFuelRateLph !== null &&
+              telematicsData?.reconciliation?.avgFuelRateLph !== undefined
+                ? `${telematicsData.reconciliation.avgFuelRateLph.toFixed(2)} L/h`
+                : '--'}
+            </div>
+            <div className="text-[11px] text-slate-400 font-mono-tabular">
+              {telematicsData?.reconciliation?.sampleCount || 0} samples
+            </div>
+          </div>
+          <div className="p-3 rounded-xl bg-white/[0.04] border border-white/10">
+            <div className="text-[11px] text-slate-400">CAN Moving Economy</div>
+            <div className="mt-1 text-base font-bold font-mono-tabular text-emerald-300">
+              {telematicsData?.reconciliation?.avgCanEconomyKmPerL !== null &&
+              telematicsData?.reconciliation?.avgCanEconomyKmPerL !== undefined
+                ? `${telematicsData.reconciliation.avgCanEconomyKmPerL.toFixed(2)} km/L`
+                : '--'}
+            </div>
+            <div className="text-[11px] text-slate-400">Real-time speed / L/h</div>
+          </div>
+          <div className="p-3 rounded-xl bg-white/[0.04] border border-white/10">
+            <div className="text-[11px] text-slate-400">Pump Fuel Slip Avg</div>
+            <div className="mt-1 text-base font-bold font-mono-tabular text-white">
+              {telematicsData?.reconciliation?.avgSlipKmPerL !== null &&
+              telematicsData?.reconciliation?.avgSlipKmPerL !== undefined
+                ? `${telematicsData.reconciliation.avgSlipKmPerL.toFixed(2)} km/L`
+                : '--'}
+            </div>
+            <div className="text-[11px] text-slate-400">Last 10 fuel logs</div>
+          </div>
+          <div className="p-3 rounded-xl bg-white/[0.04] border border-white/10">
+            <div className="text-[11px] text-slate-400">Slip vs. CAN Variance</div>
+            <div
+              className={`mt-1 text-base font-bold font-mono-tabular ${
+                telematicsData?.reconciliation?.variancePct !== null &&
+                telematicsData?.reconciliation?.variancePct !== undefined &&
+                Math.abs(telematicsData.reconciliation.variancePct) >= 15
+                  ? 'text-amber-300'
+                  : 'text-white'
+              }`}
+            >
+              {telematicsData?.reconciliation?.variancePct !== null &&
+              telematicsData?.reconciliation?.variancePct !== undefined
+                ? `${telematicsData.reconciliation.variancePct > 0 ? '+' : ''}${telematicsData.reconciliation.variancePct}%`
+                : '--'}
+            </div>
+            <div className="text-[11px] text-slate-400">Fuel theft &amp; drift audit</div>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-1 p-1 bg-white/[0.05] border border-white/12 rounded-xl w-fit">
+          {[
+            { id: 'gauges', label: 'Live Gauges & Trend' },
+            {
+              id: 'alerts',
+              label: `DTC Faults & Alerts (${(telematicsData?.alerts || []).filter((a) => a.status !== 'RESOLVED').length})`,
+            },
+            { id: 'elm327', label: 'ELM327 Pairing' },
+            { id: 'gateway', label: 'Hardware Gateway Setup' },
+          ].map((tab) => (
+            <button
+              key={tab.id}
+              type="button"
+              onClick={() => setDiagTab(tab.id as any)}
+              className={`px-3 py-1 rounded-lg text-xs font-semibold cursor-pointer transition-colors whitespace-nowrap ${
+                diagTab === tab.id
+                  ? 'bg-gradient-to-r from-[#006B3F] to-[#059669] text-white'
+                  : 'text-slate-300 hover:text-white'
+              }`}
+            >
+              {tab.label}
+            </button>
+          ))}
+        </div>
+
+        {diagTab === 'gauges' && (
+          <div className="space-y-4">
+            <CanTelemetryGaugesGrid
+              vehicle={telematicsData?.vehicle || v}
+              latestSample={
+                telematicsData?.samples?.length
+                  ? telematicsData.samples[telematicsData.samples.length - 1]
+                  : null
+              }
+            />
+            <CanTelemetryTrendChart samples={telematicsData?.samples || []} />
+          </div>
+        )}
+
+        {diagTab === 'alerts' && (
+          <TelematicsAlertFeed
+            alerts={telematicsData?.alerts || []}
+            emptyLabel={`No active DTC faults or thermal anomalies recorded for ${v.registrationNumber}.`}
+          />
+        )}
+
+        {diagTab === 'elm327' && (
+          <Elm327AdapterPanel
+            vehicles={[v]}
+            fixedVehicleId={v.id}
+          />
+        )}
+
+        {diagTab === 'gateway' && (
+          <div className="space-y-4 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-3 p-3.5 rounded-xl bg-white/[0.04] border border-white/10">
+              <div className="space-y-1">
+                <div className="flex items-center gap-2 font-semibold text-white">
+                  <KeyRound className="w-4 h-4 text-emerald-400" />
+                  <span>Headless Hardware OBD-II Gateway Webhook</span>
+                </div>
+                <p className="text-slate-300">
+                  Endpoint:{' '}
+                  <code className="font-mono-tabular text-emerald-300">
+                    POST {window.location.origin}
+                    {gatewayConfig?.endpointPath || '/api/v1/telematics/gateway'}
+                  </code>
+                </p>
+                <p className="text-slate-400 font-mono-tabular">
+                  Active Token:{' '}
+                  {gatewayConfig?.configured
+                    ? gatewayConfig.tokenPrefix || 'Configured'
+                    : 'Not provisioned yet'}
+                </p>
+              </div>
+              {can('org:manage') && (
+                <Button
+                  size="sm"
+                  variant="emerald"
+                  disabled={rotateGatewayTokenMutation.isPending}
+                  onClick={() => rotateGatewayTokenMutation.mutate()}
+                >
+                  <Activity className="w-3.5 h-3.5" />
+                  <span>{gatewayConfig?.configured ? 'Rotate Gateway Token' : 'Generate Gateway Token'}</span>
+                </Button>
+              )}
+            </div>
+
+            {revealedGatewayToken && (
+              <div className="p-3.5 rounded-xl bg-emerald-500/10 border border-emerald-400/35 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-semibold text-emerald-300">
+                    New Hardware Gateway Token (shown once — store in dongle config)
+                  </span>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={() => {
+                      void navigator.clipboard?.writeText(revealedGatewayToken);
+                      toast.success('Gateway token copied');
+                    }}
+                  >
+                    <Copy className="w-3.5 h-3.5" />
+                    <span>Copy</span>
+                  </Button>
+                </div>
+                <code className="block p-2 rounded-lg bg-slate-950/80 border border-white/10 font-mono-tabular text-[11px] text-white break-all">
+                  {revealedGatewayToken}
+                </code>
+              </div>
+            )}
+
+            <div className="p-3.5 rounded-xl bg-white/[0.03] border border-white/10 space-y-2">
+              <div className="font-semibold text-slate-200">
+                Sample Hardware Gateway Payload (Header: <code className="text-sky-300">x-telematics-token</code>)
+              </div>
+              <pre className="p-3 rounded-lg bg-slate-950/80 border border-white/10 font-mono-tabular text-[11px] text-slate-300 overflow-x-auto">{JSON.stringify(
+                {
+                  registrationNumber: v.registrationNumber,
+                  source: 'HARDWARE_CAN',
+                  rpm: 1950,
+                  speedKmh: 72,
+                  coolantTempC: 88.5,
+                  fuelRateLph: 16.4,
+                  batteryVoltage: 14.1,
+                  rawFrames: ['41 0C 1E 78', '41 0D 48', '41 05 80', '41 5E 01 48'],
+                },
+                null,
+                2
+              )}</pre>
+            </div>
+          </div>
+        )}
+      </GlassCard>
 
       <Modal open={assignOpen} onOpenChange={setAssignOpen} title={`Assign Driver to ${v.registrationNumber}`}>
         <div className="space-y-4">

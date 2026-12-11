@@ -12,6 +12,7 @@ import {
   writeOfflineSnapshot,
 } from '../lib/offlineStore.ts';
 import {
+  areOfflineSnapshotPayloadsEqual,
   buildOfflineSnapshotKey,
   evaluateOfflineInspectionSummary,
   filterActiveTripsForOfflineCache,
@@ -85,6 +86,14 @@ export function OfflineSyncProvider({ children }: { children: React.ReactNode })
   const syncInFlightRef = useRef(false);
   const justSyncedTimerRef = useRef<number | null>(null);
   const prevOnlineRef = useRef<boolean>(isOnline);
+  const lastAutoSyncAttemptRef = useRef<{ key: string; pendingCount: number }>({
+    key: '',
+    pendingCount: 0,
+  });
+  const apiFetchRef = useRef(apiFetch);
+  apiFetchRef.current = apiFetch;
+  const canRef = useRef(can);
+  canRef.current = can;
 
   const userUid = user?.uid ?? null;
   const orgId = activeOrg?.id ?? null;
@@ -92,23 +101,30 @@ export function OfflineSyncProvider({ children }: { children: React.ReactNode })
   // Register Vite PWA service worker and monitor active control state
   useEffect(() => {
     if (typeof window === 'undefined' || !('serviceWorker' in navigator)) return;
+    let active = true;
+
+    const markReady = () => {
+      if (active) {
+        setSwReady((prev) => (prev ? prev : true));
+      }
+    };
 
     const updateSW = registerSW({
       immediate: true,
       onRegisteredSW(_swUrl, registration) {
         if (registration?.active || navigator.serviceWorker.controller) {
-          setSwReady(true);
+          markReady();
         }
       },
       onOfflineReady() {
-        setSwReady(true);
+        markReady();
       },
     });
 
-    const handleControllerChange = () => setSwReady(true);
+    const handleControllerChange = () => markReady();
     navigator.serviceWorker.addEventListener('controllerchange', handleControllerChange);
     navigator.serviceWorker.ready
-      .then(() => setSwReady(true))
+      .then(() => markReady())
       .catch(() => {
         // Ignore if registration unavailable
       });
@@ -116,6 +132,7 @@ export function OfflineSyncProvider({ children }: { children: React.ReactNode })
     void updateSW;
 
     return () => {
+      active = false;
       navigator.serviceWorker.removeEventListener('controllerchange', handleControllerChange);
     };
   }, []);
@@ -168,8 +185,9 @@ export function OfflineSyncProvider({ children }: { children: React.ReactNode })
       const run = snapshotQueueRef.current.then(async () => {
         const key = buildOfflineSnapshotKey(userUid, orgId);
         const current = snapshotRef.current;
+        const hasInMemory = Boolean(current && current.snapshotKey === key);
         const base: OfflineOperationalSnapshot =
-          current && current.snapshotKey === key
+          hasInMemory && current
             ? current
             : (await readOfflineSnapshot(userUid, orgId)) || {
                 snapshotKey: key,
@@ -182,10 +200,14 @@ export function OfflineSyncProvider({ children }: { children: React.ReactNode })
                 cachedAt: new Date().toISOString(),
               };
 
-        const next = mutator({
-          ...base,
+        const mutated = mutator(base);
+        if (hasInMemory && areOfflineSnapshotPayloadsEqual(base, mutated)) {
+          return;
+        }
+        const next: OfflineOperationalSnapshot = {
+          ...mutated,
           cachedAt: new Date().toISOString(),
-        });
+        };
         snapshotRef.current = next;
         setSnapshot(next);
         await writeOfflineSnapshot(next);
@@ -377,7 +399,7 @@ export function OfflineSyncProvider({ children }: { children: React.ReactNode })
 
         for (const entry of candidates) {
           try {
-            await apiFetch('/inspections', {
+            await apiFetchRef.current('/inspections', {
               method: 'POST',
               body: JSON.stringify({
                 vehicleId: entry.vehicleId,
@@ -409,27 +431,27 @@ export function OfflineSyncProvider({ children }: { children: React.ReactNode })
 
         if (!abortedOffline) {
           // Refresh active trips, assigned vehicles, and recent inspections for offline readiness
-          const nextTrips = can('trips:read')
-            ? await apiFetch<{ trips: any[] }>('/trips').then((r) => r.trips || []).catch(() => null)
+          const nextTrips = canRef.current('trips:read')
+            ? await apiFetchRef.current<{ trips: any[] }>('/trips').then((r) => r.trips || []).catch(() => null)
             : null;
-          const nextVehicles = can('vehicles:read')
-            ? await apiFetch<{ vehicles: any[] }>('/vehicles?limit=50')
+          const nextVehicles = canRef.current('vehicles:read')
+            ? await apiFetchRef.current<{ vehicles: any[] }>('/vehicles?limit=50')
                 .then((r) => r.vehicles || [])
                 .catch(() => null)
             : null;
-          const nextInspections = can('inspections:read')
-            ? await apiFetch<{ inspections: any[] }>('/inspections')
+          const nextInspections = canRef.current('inspections:read')
+            ? await apiFetchRef.current<{ inspections: any[] }>('/inspections')
                 .then((r) => r.inspections || [])
                 .catch(() => null)
             : null;
 
           const activeTripsSubset = nextTrips ? filterActiveTripsForOfflineCache(nextTrips) : null;
           const detailEntries: Array<[string, any]> = [];
-          if (activeTripsSubset && can('trips:read')) {
+          if (activeTripsSubset && canRef.current('trips:read')) {
             const topActive = activeTripsSubset.slice(0, 5);
             const fetchedDetails = await Promise.all(
               topActive.map((t) =>
-                apiFetch<any>(`/trips/${t.id}`)
+                apiFetchRef.current<any>(`/trips/${t.id}`)
                   .then((detail) => [t.id, detail] as [string, any])
                   .catch(() => null)
               )
@@ -487,7 +509,7 @@ export function OfflineSyncProvider({ children }: { children: React.ReactNode })
         setIsSyncing(false);
       }
     },
-    [apiFetch, can, orgId, qc, updateSnapshot, userUid]
+    [orgId, qc, updateSnapshot, userUid]
   );
 
   // Automatically trigger background sync when connectivity returns or tab gains focus with pending entries
@@ -497,16 +519,38 @@ export function OfflineSyncProvider({ children }: { children: React.ReactNode })
   );
 
   useEffect(() => {
+    const scopeKey = userUid && orgId ? buildOfflineSnapshotKey(userUid, orgId) : '';
     const wentOnline = !prevOnlineRef.current && isOnline;
     prevOnlineRef.current = isOnline;
-    if (isOnline && userUid && orgId && (wentOnline || pendingOnlyCount > 0)) {
+
+    if (!isOnline || !scopeKey) {
+      if (!isOnline) {
+        lastAutoSyncAttemptRef.current = { key: scopeKey, pendingCount: 0 };
+      }
+      return;
+    }
+
+    const prevAttempt = lastAutoSyncAttemptRef.current;
+    const newPendingForScope =
+      pendingOnlyCount > 0 &&
+      (prevAttempt.key !== scopeKey || prevAttempt.pendingCount !== pendingOnlyCount);
+
+    if (wentOnline || newPendingForScope) {
+      lastAutoSyncAttemptRef.current = { key: scopeKey, pendingCount: pendingOnlyCount };
       void syncNow({ source: 'auto' });
+    } else if (pendingOnlyCount === 0 && prevAttempt.pendingCount !== 0) {
+      lastAutoSyncAttemptRef.current = { key: scopeKey, pendingCount: 0 };
     }
   }, [isOnline, orgId, pendingOnlyCount, syncNow, userUid]);
 
   useEffect(() => {
     const handleVisibilityOrFocus = () => {
-      if (document.visibilityState === 'visible' && navigator.onLine && pendingOnlyCount > 0) {
+      if (
+        document.visibilityState === 'visible' &&
+        navigator.onLine &&
+        pendingOnlyCount > 0 &&
+        !syncInFlightRef.current
+      ) {
         void syncNow({ source: 'auto' });
       }
     };

@@ -1,4 +1,4 @@
-import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { onAuthStateChanged, signInWithPopup, signOut as firebaseSignOut, type User } from 'firebase/auth';
 import { auth, googleAuthProvider } from '../lib/firebase.ts';
@@ -351,29 +351,51 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     [activeOrg?.id, firebaseUser, token]
   );
 
+  const contextValue = useMemo<AuthContextValue>(
+    () => ({
+      loading,
+      user,
+      organizations,
+      activeOrg,
+      token,
+      setActiveOrgId,
+      switchOrganization,
+      signInWithGoogle,
+      signInWithEmail,
+      registerWithEmail,
+      requestPasswordReset,
+      confirmPasswordReset,
+      acceptInvitation,
+      startDemoSession,
+      signOut,
+      refreshSession,
+      can,
+      apiFetch,
+    }),
+    [
+      acceptInvitation,
+      activeOrg,
+      apiFetch,
+      can,
+      confirmPasswordReset,
+      loading,
+      organizations,
+      refreshSession,
+      registerWithEmail,
+      requestPasswordReset,
+      setActiveOrgId,
+      signInWithEmail,
+      signInWithGoogle,
+      signOut,
+      startDemoSession,
+      switchOrganization,
+      token,
+      user,
+    ]
+  );
+
   return (
-    <AuthContext.Provider
-      value={{
-        loading,
-        user,
-        organizations,
-        activeOrg,
-        token,
-        setActiveOrgId,
-        switchOrganization,
-        signInWithGoogle,
-        signInWithEmail,
-        registerWithEmail,
-        requestPasswordReset,
-        confirmPasswordReset,
-        acceptInvitation,
-        startDemoSession,
-        signOut,
-        refreshSession,
-        can,
-        apiFetch,
-      }}
-    >
+    <AuthContext.Provider value={contextValue}>
       {children}
     </AuthContext.Provider>
   );

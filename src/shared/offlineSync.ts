@@ -197,3 +197,29 @@ export function resolveHeaderSyncIndicator(input: HeaderSyncStateInput): HeaderS
     canSync: true,
   };
 }
+
+export function areOfflineSnapshotPayloadsEqual(
+  prev: OfflineOperationalSnapshot | null | undefined,
+  next: OfflineOperationalSnapshot | null | undefined
+): boolean {
+  if (!prev || !next) return false;
+  if (prev.snapshotKey !== next.snapshotKey) return false;
+  try {
+    return (
+      JSON.stringify({
+        activeTrips: prev.activeTrips,
+        tripDetailsById: prev.tripDetailsById,
+        assignedVehicles: prev.assignedVehicles,
+        recentInspections: prev.recentInspections,
+      }) ===
+      JSON.stringify({
+        activeTrips: next.activeTrips,
+        tripDetailsById: next.tripDetailsById,
+        assignedVehicles: next.assignedVehicles,
+        recentInspections: next.recentInspections,
+      })
+    );
+  } catch {
+    return false;
+  }
+}

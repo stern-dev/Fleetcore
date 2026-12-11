@@ -16,6 +16,8 @@ const ODOMETER_SYNC_QUERY_KEYS = [
   'inspections',
   'dashboard-overview',
   'tracking-fleet',
+  'telematics-fleet',
+  'telematics-vehicle',
 ] as const;
 
 export function invalidateFleetOdometerQueries(qc: QueryClient) {

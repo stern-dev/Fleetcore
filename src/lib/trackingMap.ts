@@ -20,6 +20,18 @@ export interface TrackingVehicle {
   lastLng?: string | number | null;
   lastSpeedKmh?: string | number | null;
   lastLocationSource?: string | null;
+  fuelType?: string | null;
+  currentOdometerKm?: number;
+  lastRpm?: number | null;
+  lastCoolantTempC?: string | number | null;
+  lastFuelLevelPct?: string | number | null;
+  lastFuelRateLph?: string | number | null;
+  lastInstantKmPerL?: string | number | null;
+  lastBatteryVoltage?: string | number | null;
+  lastEngineLoadPct?: string | number | null;
+  lastTelematicsSource?: string | null;
+  lastTelematicsAt?: string | null;
+  activeDtcCount?: number;
 }
 
 export interface TrackingLocationPing {

@@ -157,8 +157,9 @@ export function FieldLabel({ children, htmlFor }: { children: React.ReactNode; h
   );
 }
 
-export function StatusText({ status }: { status: string }) {
-  const norm = status.toUpperCase();
+export function StatusText({ status }: { status?: string | null }) {
+  const safeStatus = String(status || 'UNKNOWN');
+  const norm = safeStatus.toUpperCase();
   let tone = 'text-slate-300';
   if (
     ['AVAILABLE', 'ACTIVE', 'APPROVED', 'COMPLETED', 'REVIEWED', 'PASS', 'PAID', 'CLEARED'].includes(norm)
@@ -190,7 +191,7 @@ export function StatusText({ status }: { status: string }) {
     tone = 'text-rose-400 font-semibold';
   }
 
-  return <span className={cn('text-xs whitespace-nowrap', tone)}>{status.replace(/_/g, ' ')}</span>;
+  return <span className={cn('text-xs whitespace-nowrap', tone)}>{safeStatus.replace(/_/g, ' ')}</span>;
 }
 
 export function Modal({

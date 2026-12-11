@@ -3,7 +3,10 @@ import L from 'leaflet';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
 import {
+  Activity,
+  AlertTriangle,
   ArrowUpRight,
+  Cpu,
   Crosshair,
   Layers,
   MapPin,
@@ -13,6 +16,15 @@ import {
   RotateCcw,
   Square,
 } from 'lucide-react';
+import {
+  CanTelemetryGaugesGrid,
+  CanTelemetryTrendChart,
+  Elm327AdapterPanel,
+  TelematicsAlertFeed,
+  type TelematicsAlertRecord,
+  type TelematicsSampleRecord,
+} from '../components/TelematicsComponents.tsx';
+import type { SimulatedFaultScenario } from '../shared/obd2.ts';
 import { useAuth } from '../context/AuthContext.tsx';
 import { useCardNavigate } from '../lib/navigation.ts';
 import {
@@ -41,6 +53,9 @@ import {
 
 const DEFAULT_KENYA_CENTER: [number, number] = [-1.75, 37.4];
 const DEFAULT_KENYA_ZOOM = 6;
+const EMPTY_TRACKING_VEHICLES: TrackingVehicle[] = [];
+const EMPTY_TRACKING_GEOFENCES: TrackingGeofence[] = [];
+const EMPTY_TRACKING_LOCATIONS: TrackingLocationPing[] = [];
 
 export function TrackingPage() {
   const { activeOrg, apiFetch, can } = useAuth();
@@ -56,6 +71,10 @@ export function TrackingPage() {
 
   const [wsConnected, setWsConnected] = useState(false);
   const [streaming, setStreaming] = useState(false);
+  const [canStreaming, setCanStreaming] = useState(false);
+  const [canFaultScenario, setCanFaultScenario] = useState<SimulatedFaultScenario>('NONE');
+  const [canTab, setCanTab] = useState<'gauges' | 'alerts' | 'elm327'>('gauges');
+  const [selectedTelemetryVehicleId, setSelectedTelemetryVehicleId] = useState('');
   const [showTraffic, setShowTraffic] = useState(false);
   const [statusFilter, setStatusFilter] = useState<VehicleStatusFilter>('ALL');
 
@@ -84,9 +103,38 @@ export function TrackingPage() {
     enabled: Boolean(activeOrg?.id),
   });
 
-  const vehicles = data?.vehicles || [];
-  const geofences = data?.geofences || [];
-  const recentLocations = data?.recentLocations || [];
+  const vehicles = data?.vehicles ?? EMPTY_TRACKING_VEHICLES;
+  const geofences = data?.geofences ?? EMPTY_TRACKING_GEOFENCES;
+  const recentLocations = data?.recentLocations ?? EMPTY_TRACKING_LOCATIONS;
+
+  const activeTelemetryVehicleId = selectedTelemetryVehicleId || vehicles[0]?.id || '';
+
+  const { data: telematicsFleetData } = useQuery({
+    queryKey: ['telematics-fleet', activeOrg?.id],
+    queryFn: () =>
+      apiFetch<{
+        vehicles: TrackingVehicle[];
+        alerts: TelematicsAlertRecord[];
+        summary: {
+          streamingVehicles: number;
+          activeCriticalAlerts: number;
+          activeWarningAlerts: number;
+          avgFuelRateLph: number;
+        };
+      }>('/telematics/fleet'),
+    enabled: Boolean(activeOrg?.id),
+  });
+
+  const { data: selectedVehicleTelematics } = useQuery({
+    queryKey: ['telematics-vehicle', activeTelemetryVehicleId],
+    queryFn: () =>
+      apiFetch<{
+        vehicle: TrackingVehicle;
+        samples: TelematicsSampleRecord[];
+        alerts: TelematicsAlertRecord[];
+      }>(`/telematics/vehicles/${activeTelemetryVehicleId}`),
+    enabled: Boolean(activeOrg?.id && activeTelemetryVehicleId),
+  });
 
   const statusCounts = useMemo(() => computeStatusCounts(vehicles), [vehicles]);
   const filteredVehicles = useMemo(
@@ -160,6 +208,23 @@ export function TrackingPage() {
         const msg = JSON.parse(event.data);
         if (msg.type === 'location:updated' || msg.type === 'trip:updated') {
           qc.invalidateQueries({ queryKey: ['tracking-fleet', activeOrg.id] });
+        } else if (msg.type === 'telematics:frame') {
+          qc.invalidateQueries({ queryKey: ['tracking-fleet', activeOrg.id] });
+          qc.invalidateQueries({ queryKey: ['telematics-fleet', activeOrg.id] });
+          if (msg.payload?.vehicleId) {
+            qc.invalidateQueries({ queryKey: ['telematics-vehicle', msg.payload.vehicleId] });
+          }
+        } else if (msg.type === 'telematics:alert' || msg.type === 'maintenance:created') {
+          qc.invalidateQueries({ queryKey: ['telematics-fleet', activeOrg.id] });
+          qc.invalidateQueries({ queryKey: ['telematics-vehicle'] });
+          qc.invalidateQueries({ queryKey: ['tracking-fleet', activeOrg.id] });
+          if (msg.type === 'telematics:alert' && msg.payload?.status === 'ACTIVE') {
+            if (msg.payload.severity === 'CRITICAL') {
+              toast.error(msg.payload.title || 'Critical CAN diagnostic fault detected');
+            } else {
+              toast.warning(msg.payload.title || 'CAN diagnostic warning detected');
+            }
+          }
         }
       } catch {
         // ignore malformed frame
@@ -321,6 +386,35 @@ export function TrackingPage() {
     }, 3500);
     return () => clearInterval(id);
   }, [streaming]);
+
+  const stepCanSimMutation = useMutation({
+    mutationFn: () =>
+      apiFetch<{ simulatedCount: number }>('/telematics/simulate/step', {
+        method: 'POST',
+        body: JSON.stringify({
+          vehicleId: activeTelemetryVehicleId || undefined,
+          injectFault: canFaultScenario,
+        }),
+      }),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ['telematics-fleet', activeOrg?.id] });
+      qc.invalidateQueries({ queryKey: ['telematics-vehicle', activeTelemetryVehicleId] });
+      qc.invalidateQueries({ queryKey: ['tracking-fleet', activeOrg?.id] });
+      if (canFaultScenario !== 'NONE') {
+        setCanFaultScenario('NONE');
+      }
+    },
+    onError: (err: Error) => toast.error(err.message),
+  });
+
+  useEffect(() => {
+    if (!canStreaming) return;
+    stepCanSimMutation.mutate();
+    const id = setInterval(() => {
+      stepCanSimMutation.mutate();
+    }, 3500);
+    return () => clearInterval(id);
+  }, [canStreaming]);
 
   const manualMutation = useMutation({
     mutationFn: () =>
@@ -573,12 +667,190 @@ export function TrackingPage() {
                       {v.lastLocationSource || 'MANUAL'} · {v.lastSpeedKmh || 0} km/h
                     </span>
                   </div>
+                  <div className="mt-1.5 flex items-center justify-between text-[11px] font-mono-tabular text-slate-300">
+                    <span>
+                      {v.lastRpm !== null && v.lastRpm !== undefined
+                        ? `${v.lastRpm} rpm · ${Number(v.lastFuelRateLph || 0).toFixed(1)} L/h · ${v.lastCoolantTempC ?? '--'} °C`
+                        : 'No CAN frame yet'}
+                    </span>
+                    <div className="flex items-center gap-2">
+                      {(v.activeDtcCount || 0) > 0 && (
+                        <span className="text-rose-400 font-semibold">
+                          {v.activeDtcCount} fault{(v.activeDtcCount || 0) > 1 ? 's' : ''}
+                        </span>
+                      )}
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setSelectedTelemetryVehicleId(v.id);
+                          setCanTab('gauges');
+                        }}
+                        className={`text-[11px] font-sans font-semibold cursor-pointer hover:underline ${
+                          activeTelemetryVehicleId === v.id ? 'text-sky-300' : 'text-slate-300 hover:text-white'
+                        }`}
+                      >
+                        {activeTelemetryVehicleId === v.id ? 'Inspecting CAN' : 'CAN Gauges'}
+                      </button>
+                    </div>
+                  </div>
                 </div>
               ))}
             </div>
           )}
         </GlassCard>
       </div>
+
+      {/* Embedded Real-Time OBD-II CAN Bus Telemetry & Diagnostics Panel */}
+      <GlassCard className="space-y-4">
+        <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-4 border-b border-white/10 pb-4">
+          <div className="space-y-1">
+            <div className="flex items-center gap-2">
+              <Activity className="w-4 h-4 text-emerald-400" />
+              <h2 className="text-base font-bold text-white font-display">
+                OBD-II CAN Bus Telemetry &amp; Engine Diagnostics
+              </h2>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 text-xs text-slate-400 font-mono-tabular">
+              <span>
+                {telematicsFleetData?.summary.streamingVehicles ?? 0} units streaming CAN
+              </span>
+              <span>·</span>
+              <span>
+                Fleet avg burn:{' '}
+                {(telematicsFleetData?.summary.avgFuelRateLph ?? 0).toFixed(1)} L/h
+              </span>
+              {(telematicsFleetData?.summary.activeCriticalAlerts ?? 0) > 0 && (
+                <>
+                  <span>·</span>
+                  <span className="text-rose-400 font-semibold inline-flex items-center gap-1">
+                    <AlertTriangle className="w-3.5 h-3.5" />
+                    {telematicsFleetData?.summary.activeCriticalAlerts} critical faults
+                  </span>
+                </>
+              )}
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="w-48">
+              <SelectInput
+                value={activeTelemetryVehicleId}
+                onChange={(e) => setSelectedTelemetryVehicleId(e.target.value)}
+                aria-label="Select vehicle for CAN telemetry"
+              >
+                {vehicles.map((v) => (
+                  <option key={v.id} value={v.id}>
+                    {v.registrationNumber} · {v.make}
+                  </option>
+                ))}
+              </SelectInput>
+            </div>
+
+            {can('tracking:write') && (
+              <>
+                <div className="w-48">
+                  <SelectInput
+                    value={canFaultScenario}
+                    onChange={(e) => setCanFaultScenario(e.target.value as SimulatedFaultScenario)}
+                    aria-label="Select fault simulation scenario"
+                  >
+                    <option value="NONE">Normal CAN Telemetry</option>
+                    <option value="COOLANT_SPIKE">Inject Coolant Overheat (P0217)</option>
+                    <option value="MISFIRE_P0300">Inject Cylinder Misfire (P0300)</option>
+                    <option value="LOW_FUEL_RAIL_P0087">Inject Low Fuel Rail (P0087)</option>
+                    <option value="LOW_VOLTAGE_P0562">Inject Low Alternator (P0562)</option>
+                  </SelectInput>
+                </div>
+                <Button
+                  size="sm"
+                  variant={canStreaming ? 'danger' : 'emerald'}
+                  disabled={!activeTelemetryVehicleId}
+                  onClick={() => setCanStreaming((s) => !s)}
+                >
+                  {canStreaming ? <Square className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
+                  <span>{canStreaming ? 'Stop CAN Stream' : 'Simulate CAN Stream'}</span>
+                </Button>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={!activeTelemetryVehicleId || stepCanSimMutation.isPending}
+                  onClick={() => stepCanSimMutation.mutate()}
+                >
+                  <span>Step CAN Frame</span>
+                </Button>
+              </>
+            )}
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-1 p-1 bg-white/[0.05] border border-white/12 rounded-xl w-fit">
+          {[
+            { id: 'gauges', label: 'Live Gauges & Fuel Burn' },
+            {
+              id: 'alerts',
+              label: `Fault & Alert Feed (${(telematicsFleetData?.alerts || []).filter((a) => a.status !== 'RESOLVED').length})`,
+            },
+            { id: 'elm327', label: 'ELM327 Bluetooth / Serial' },
+          ].map((tab) => (
+            <button
+              key={tab.id}
+              type="button"
+              onClick={() => setCanTab(tab.id as any)}
+              className={`px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer transition-colors whitespace-nowrap ${
+                canTab === tab.id
+                  ? 'bg-gradient-to-r from-[#006B3F] to-[#059669] text-white'
+                  : 'text-slate-300 hover:text-white'
+              }`}
+            >
+              {tab.label}
+            </button>
+          ))}
+        </div>
+
+        {canTab === 'gauges' && (
+          <div className="space-y-4">
+            <CanTelemetryGaugesGrid
+              vehicle={
+                selectedVehicleTelematics?.vehicle ||
+                vehicles.find((v) => v.id === activeTelemetryVehicleId) ||
+                null
+              }
+              latestSample={
+                selectedVehicleTelematics?.samples?.length
+                  ? selectedVehicleTelematics.samples[selectedVehicleTelematics.samples.length - 1]
+                  : null
+              }
+            />
+            <div>
+              <div className="flex items-center justify-between text-xs text-slate-300 mb-2">
+                <span className="font-semibold text-white">
+                  Live Fuel Burn (L/h) &amp; Coolant Thermal Curve
+                </span>
+                <span className="font-mono-tabular text-slate-400">
+                  {selectedVehicleTelematics?.samples?.length ?? 0} recent CAN samples
+                </span>
+              </div>
+              <CanTelemetryTrendChart samples={selectedVehicleTelematics?.samples || []} />
+            </div>
+          </div>
+        )}
+
+        {canTab === 'alerts' && (
+          <TelematicsAlertFeed
+            alerts={telematicsFleetData?.alerts || []}
+            emptyLabel="No active CAN bus DTC faults or thermal anomalies across the fleet."
+          />
+        )}
+
+        {canTab === 'elm327' && (
+          <Elm327AdapterPanel
+            vehicles={vehicles}
+            fixedVehicleId={activeTelemetryVehicleId || undefined}
+            compact
+          />
+        )}
+      </GlassCard>
 
       <Modal open={manualOpen} onOpenChange={setManualOpen} title="Submit Manual Location Update">
         <form

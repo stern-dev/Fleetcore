@@ -27,9 +27,18 @@ import {
   memberships,
   mpesaTransactions,
   organizations,
+  telematicsAlerts,
+  telematicsSamples,
   users,
   vehicleCatalog,
 } from '../src/db/schema.ts';
+import {
+  decodeRawCanFrames,
+  describeDtcCode,
+  evaluateTelemetryDiagnostics,
+  generateSimulatedObd2Frame,
+  normalizeTelemetryFrame,
+} from '../src/shared/obd2.ts';
 import { buildRlsMigrationSql, TENANT_SCOPED_TABLES } from '../src/db/schema/rls.ts';
 import { isTransientPoolError, withTenantContext } from '../src/db/index.ts';
 import {
@@ -95,6 +104,7 @@ import {
   resolveWorkspaceSwitchRedirect,
 } from '../src/shared/workspaceSwitcher.ts';
 import {
+  areOfflineSnapshotPayloadsEqual,
   buildOfflineSnapshotKey,
   evaluateOfflineInspectionSummary,
   filterActiveTripsForOfflineCache,
@@ -1397,5 +1407,135 @@ describe('PWA Offline Cache, Inspection Outbox & Header Sync Indicator', () => {
     expect(isOfflineNetworkError(new TypeError('Failed to fetch'))).toBe(true);
     expect(isOfflineNetworkError(new Error('Validation error'))).toBe(false);
   });
+
+  it('detects unchanged offline operational snapshots despite refreshed cachedAt timestamps', () => {
+    const base = {
+      snapshotKey: 'user-1::org-1',
+      userUid: 'user-1',
+      organizationId: 'org-1',
+      activeTrips: [{ id: 'trip-1', status: 'IN_PROGRESS' }],
+      tripDetailsById: { 'trip-1': { trip: { id: 'trip-1' } } },
+      assignedVehicles: [{ id: 'veh-1', registrationNumber: 'KDA 101A' }],
+      recentInspections: [{ id: 'insp-1', overallResult: 'PASS' }],
+      cachedAt: '2026-12-11T00:00:00.000Z',
+    };
+
+    const samePayloadNewTimestamp = {
+      ...base,
+      activeTrips: [{ id: 'trip-1', status: 'IN_PROGRESS' }],
+      cachedAt: '2026-12-11T00:05:00.000Z',
+    };
+    const changedPayload = {
+      ...base,
+      activeTrips: [{ id: 'trip-1', status: 'COMPLETED' }],
+      cachedAt: '2026-12-11T00:05:00.000Z',
+    };
+
+    expect(areOfflineSnapshotPayloadsEqual(base, samePayloadNewTimestamp)).toBe(true);
+    expect(areOfflineSnapshotPayloadsEqual(base, changedPayload)).toBe(false);
+    expect(areOfflineSnapshotPayloadsEqual(null, base)).toBe(false);
+  });
 });
+
+describe('OBD-II CAN Bus Telemetry Decoder, Diagnostics & Schema', () => {
+  it('defines telematics_samples, telematics_alerts, and organization gateway token columns', () => {
+    const sampleCols = getTableConfig(telematicsSamples).columns.map((c) => c.name);
+    expect(sampleCols).toContain('fuel_rate_lph');
+    expect(sampleCols).toContain('instant_km_per_l');
+    expect(sampleCols).toContain('coolant_temp_c');
+    expect(sampleCols).toContain('active_dtcs_json');
+
+    const alertCols = getTableConfig(telematicsAlerts).columns.map((c) => c.name);
+    expect(alertCols).toContain('alert_type');
+    expect(alertCols).toContain('dtc_code');
+    expect(alertCols).toContain('maintenance_record_id');
+
+    const orgCols = getTableConfig(organizations).columns.map((c) => c.name);
+    expect(orgCols).toContain('telematics_gateway_token_hash');
+    expect(orgCols).toContain('telematics_gateway_prefix');
+  });
+
+  it('decodes SAE Mode 01 PIDs, 11-bit CAN headers, and Mode 03 DTC trouble codes cleanly', () => {
+    const decoded = decodeRawCanFrames([
+      '7E8 04 41 0C 1F 40', // 8000 / 4 = 2000 RPM
+      '41 0D 48', // 72 km/h
+      '41 05 97', // 151 - 40 = 111 °C
+      '41 5E 01 90', // 400 / 20 = 20.00 L/h
+      '41 42 37 14', // 14100 / 1000 = 14.10 V
+      '43 02 02 17 03 00 00 00', // P0217 + P0300, skipping P0000
+    ]);
+
+    expect(decoded.rpm).toBe(2000);
+    expect(decoded.speedKmh).toBe(72);
+    expect(decoded.coolantTempC).toBe(111);
+    expect(decoded.fuelRateLph).toBe(20);
+    expect(decoded.batteryVoltage).toBe(14.1);
+    expect(decoded.activeDtcs).toEqual(['P0217', 'P0300']);
+  });
+
+  it('derives fuel burn from MAF when PID 0x5E is absent and calculates instant km/L', () => {
+    const diesel = normalizeTelemetryFrame({
+      source: 'ELM327_BLE',
+      rpm: 1800,
+      speedKmh: 70,
+      mafGramsPerSec: 60,
+      fuelType: 'Diesel',
+    });
+    expect(diesel.fuelRateLph).toBeCloseTo(14.1, 2);
+    expect(diesel.instantKmPerL).toBeCloseTo(4.96, 2);
+
+    const petrol = normalizeTelemetryFrame({
+      source: 'ELM327_SERIAL',
+      rpm: 2100,
+      speedKmh: 70,
+      mafGramsPerSec: 60,
+      fuelType: 'Petrol',
+    });
+    expect(petrol.fuelRateLph).toBeCloseTo(19.74, 2);
+  });
+
+  it('evaluates thermal, charging, idle, and DTC diagnostics with deduplication keys', () => {
+    const p0217 = describeDtcCode('p0217');
+    expect(p0217.code).toBe('P0217');
+    expect(p0217.severity).toBe('CRITICAL');
+
+    const normalized = normalizeTelemetryFrame({
+      source: 'HARDWARE_CAN',
+      rpm: 750,
+      speedKmh: 0,
+      coolantTempC: 111.5,
+      batteryVoltage: 11.1,
+      fuelRateLph: 5.4,
+      activeDtcs: ['P0300'],
+    });
+    const findings = evaluateTelemetryDiagnostics('veh-1', 'KDK 412T', normalized);
+    const types = findings.map((f) => f.alertType);
+
+    expect(types).toContain('DTC_FAULT');
+    expect(types).toContain('COOLANT_OVERHEAT');
+    expect(types).toContain('LOW_VOLTAGE');
+    expect(types).toContain('EXCESSIVE_IDLE');
+    expect(findings.find((f) => f.alertType === 'DTC_FAULT')?.dedupKey).toBe('dtc_veh-1_P0300');
+  });
+
+  it('round-trips generated simulation frames including fault injection through raw CAN decoder', () => {
+    const faultSim = generateSimulatedObd2Frame({
+      speedKmh: 68,
+      fuelType: 'Diesel',
+      prevFuelLevelPct: 80,
+      prevCoolantTempC: 86,
+      odometerKm: 120500,
+      injectFault: 'COOLANT_SPIKE',
+    });
+    expect(faultSim.activeDtcs).toContain('P0217');
+    expect(faultSim.coolantTempC).toBeGreaterThanOrEqual(110);
+    expect(faultSim.rawFrameHex).toContain('41 0C');
+    expect(faultSim.rawFrameHex).toContain('P0217');
+
+    const decoded = decodeRawCanFrames((faultSim.rawFrameHex || '').split('|'));
+    expect(decoded.speedKmh).toBe(68);
+    expect(decoded.coolantTempC).toBeGreaterThanOrEqual(110);
+  });
+});
+
 
