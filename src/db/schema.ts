@@ -606,4 +606,92 @@ export const telematicsAlerts = pgTable(
   ]
 );
 
+export const telematicsGateways = pgTable(
+  'telematics_gateways',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    organizationId: uuid('organization_id')
+      .notNull()
+      .references(() => organizations.id, { onDelete: 'cascade' }),
+    name: text('name').notNull(),
+    slug: text('slug').notNull(),
+    providerPreset: text('provider_preset').notNull().default('GENERIC'),
+    description: text('description'),
+    tokenHash: text('token_hash').notNull(),
+    tokenPrefix: text('token_prefix').notNull(),
+    hmacEnabled: boolean('hmac_enabled').notNull().default(false),
+    hmacSecret: text('hmac_secret'),
+    hmacSecretPrefix: text('hmac_secret_prefix'),
+    ipAllowlist: jsonb('ip_allowlist').$type<string[]>().notNull().default([]),
+    status: text('status').notNull().default('ACTIVE'),
+    lastDeliveryAt: timestamp('last_delivery_at'),
+    deliveryCount: integer('delivery_count').notNull().default(0),
+    createdByUserId: integer('created_by_user_id').references(() => users.id, { onDelete: 'set null' }),
+    createdAt: timestamp('created_at').notNull().defaultNow(),
+    updatedAt: timestamp('updated_at').notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex('telematics_gateways_org_slug_uidx').on(table.organizationId, table.slug),
+    uniqueIndex('telematics_gateways_token_hash_uidx').on(table.tokenHash),
+    index('telematics_gateways_org_status_idx').on(table.organizationId, table.status),
+  ]
+);
+
+export const telematicsGatewayDevices = pgTable(
+  'telematics_gateway_devices',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    organizationId: uuid('organization_id')
+      .notNull()
+      .references(() => organizations.id, { onDelete: 'cascade' }),
+    gatewayId: uuid('gateway_id').references(() => telematicsGateways.id, { onDelete: 'set null' }),
+    vehicleId: uuid('vehicle_id')
+      .notNull()
+      .references(() => vehicles.id, { onDelete: 'cascade' }),
+    externalDeviceId: text('external_device_id').notNull(),
+    hardwareModel: text('hardware_model'),
+    firmwareVersion: text('firmware_version'),
+    isActive: boolean('is_active').notNull().default(true),
+    lastSeenAt: timestamp('last_seen_at'),
+    createdAt: timestamp('created_at').notNull().defaultNow(),
+    updatedAt: timestamp('updated_at').notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex('telematics_gw_devices_org_ext_uidx').on(table.organizationId, table.externalDeviceId),
+    index('telematics_gw_devices_org_veh_idx').on(table.organizationId, table.vehicleId),
+  ]
+);
+
+export const telematicsGatewayDeliveries = pgTable(
+  'telematics_gateway_deliveries',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    organizationId: uuid('organization_id')
+      .notNull()
+      .references(() => organizations.id, { onDelete: 'cascade' }),
+    gatewayId: uuid('gateway_id').references(() => telematicsGateways.id, { onDelete: 'set null' }),
+    gatewayName: text('gateway_name'),
+    gatewaySlug: text('gateway_slug'),
+    endpointPath: text('endpoint_path').notNull(),
+    httpStatus: integer('http_status').notNull(),
+    outcome: text('outcome').notNull(),
+    sourceIp: text('source_ip'),
+    externalDeviceId: text('external_device_id'),
+    vehicleId: uuid('vehicle_id').references(() => vehicles.id, { onDelete: 'set null' }),
+    vehicleReg: text('vehicle_reg'),
+    framesIngested: integer('frames_ingested').notNull().default(0),
+    alertsTriggered: integer('alerts_triggered').notNull().default(0),
+    latencyMs: integer('latency_ms').notNull().default(0),
+    isTest: boolean('is_test').notNull().default(false),
+    errorMessage: text('error_message'),
+    payloadSummary: text('payload_summary'),
+    createdAt: timestamp('created_at').notNull().defaultNow(),
+  },
+  (table) => [
+    index('telematics_gw_deliveries_org_time_idx').on(table.organizationId, table.createdAt),
+    index('telematics_gw_deliveries_gw_time_idx').on(table.gatewayId, table.createdAt),
+  ]
+);
+
+
 

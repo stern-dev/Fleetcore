@@ -31,6 +31,11 @@ export const TENANT_SCOPED_TABLES = [
   'notifications',
   'notification_preferences',
   'audit_logs',
+  'telematics_samples',
+  'telematics_alerts',
+  'telematics_gateways',
+  'telematics_gateway_devices',
+  'telematics_gateway_deliveries',
 ] as const;
 
 export type TenantScopedTable = (typeof TENANT_SCOPED_TABLES)[number];

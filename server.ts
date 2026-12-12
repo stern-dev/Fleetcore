@@ -19,7 +19,10 @@ async function startServer() {
     if (origin && (origin === process.env.APP_URL || origin.startsWith('http://localhost:'))) {
       res.setHeader('Access-Control-Allow-Origin', origin);
       res.setHeader('Vary', 'Origin');
-      res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, x-organization-id');
+      res.setHeader(
+        'Access-Control-Allow-Headers',
+        'Authorization, Content-Type, x-organization-id, x-telematics-token, x-telematics-signature'
+      );
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
     }
     if (req.method === 'OPTIONS') {
@@ -28,7 +31,14 @@ async function startServer() {
     next();
   });
 
-  app.use(express.json({ limit: '4mb' }));
+  app.use(
+    express.json({
+      limit: '4mb',
+      verify: (req, _res, buf) => {
+        (req as express.Request & { rawBody?: Buffer }).rawBody = buf;
+      },
+    })
+  );
 
   // Lightweight in-memory rate limiter for /api/v1/*
   const rateBuckets = new Map<string, { count: number; resetAt: number }>();

@@ -1,4 +1,3 @@
-import crypto from 'node:crypto';
 import { Router } from 'express';
 import { and, desc, eq, inArray, ne } from 'drizzle-orm';
 import { z } from 'zod';
@@ -6,7 +5,6 @@ import { db } from '../../db/index.ts';
 import {
   fuelTransactions,
   maintenanceRecords,
-  organizations,
   telematicsAlerts,
   telematicsSamples,
   trips,
@@ -24,10 +22,6 @@ import {
 } from '../../shared/obd2.ts';
 
 export const telematicsRouter = Router();
-
-function hashGatewayToken(token: string): string {
-  return crypto.createHash('sha256').update(token.trim()).digest('hex');
-}
 
 const telemetryFrameSchema = z.object({
   vehicleId: z.string().uuid().optional(),
@@ -79,7 +73,7 @@ async function recomputeVehicleActiveAlertCount(orgId: string, vehicleId: string
   return count;
 }
 
-async function ingestTelemetryForVehicle(params: {
+export async function ingestTelemetryForVehicle(params: {
   orgId: string;
   veh: typeof vehicles.$inferSelect;
   input: Obd2MetricInput;
@@ -467,176 +461,7 @@ telematicsRouter.post(
   }
 );
 
-// --- HEADLESS HARDWARE GATEWAY WEBHOOK ---
-telematicsRouter.post('/telematics/gateway', async (req, res) => {
-  const headerToken = String(req.headers['x-telematics-token'] || '').trim();
-  const authHeader = String(req.headers.authorization || '').trim();
-  const rawToken =
-    headerToken || (authHeader.startsWith('Bearer ') ? authHeader.slice('Bearer '.length).trim() : '');
-
-  if (!rawToken || rawToken.length < 16) {
-    return res.status(401).json({ error: 'Unauthorized: Missing or invalid telematics gateway token' });
-  }
-
-  const parsed = ingestBatchSchema.safeParse(req.body);
-  if (!parsed.success) {
-    return res.status(400).json({ error: 'Invalid gateway telemetry payload', details: parsed.error.flatten() });
-  }
-
-  try {
-    const tokenHash = hashGatewayToken(rawToken);
-    const [org] = await db
-      .select()
-      .from(organizations)
-      .where(eq(organizations.telematicsGatewayTokenHash, tokenHash))
-      .limit(1);
-
-    if (!org || !org.telematicsGatewayTokenHash) {
-      return res.status(401).json({ error: 'Unauthorized: Unrecognized telematics gateway token' });
-    }
-
-    const expectedBuf = Buffer.from(org.telematicsGatewayTokenHash, 'hex');
-    const actualBuf = Buffer.from(tokenHash, 'hex');
-    if (expectedBuf.length !== actualBuf.length || !crypto.timingSafeEqual(expectedBuf, actualBuf)) {
-      return res.status(401).json({ error: 'Unauthorized: Telematics gateway token mismatch' });
-    }
-
-    const frames = 'frames' in parsed.data ? parsed.data.frames : [parsed.data];
-    const ingestedSamples: unknown[] = [];
-    const createdAlerts: unknown[] = [];
-
-    for (const frame of frames) {
-      let veh: typeof vehicles.$inferSelect | undefined;
-      if (frame.vehicleId) {
-        const [found] = await db
-          .select()
-          .from(vehicles)
-          .where(and(eq(vehicles.organizationId, org.id), eq(vehicles.id, frame.vehicleId)))
-          .limit(1);
-        veh = found;
-      } else if (frame.registrationNumber) {
-        const [found] = await db
-          .select()
-          .from(vehicles)
-          .where(
-            and(
-              eq(vehicles.organizationId, org.id),
-              eq(vehicles.registrationNumber, frame.registrationNumber.trim().toUpperCase())
-            )
-          )
-          .limit(1);
-        veh = found;
-      } else if (frame.chassisNumber) {
-        const [found] = await db
-          .select()
-          .from(vehicles)
-          .where(and(eq(vehicles.organizationId, org.id), eq(vehicles.chassisNumber, frame.chassisNumber.trim())))
-          .limit(1);
-        veh = found;
-      }
-
-      if (!veh) continue;
-      const result = await ingestTelemetryForVehicle({
-        orgId: org.id,
-        veh,
-        input: {
-          ...frame,
-          source: 'HARDWARE_CAN',
-        },
-      });
-      ingestedSamples.push(result.sample);
-      createdAlerts.push(...result.createdAlerts);
-    }
-
-    if (ingestedSamples.length === 0) {
-      return res.status(404).json({ error: 'No matching vehicle found for gateway frame' });
-    }
-
-    res.status(201).json({
-      organizationId: org.id,
-      ingestedCount: ingestedSamples.length,
-      alertsCreatedCount: createdAlerts.length,
-    });
-  } catch (error) {
-    console.error('Telematics gateway ingest failed:', error);
-    res.status(500).json({ error: 'Unable to process hardware gateway telemetry' });
-  }
-});
-
-// --- GATEWAY CONFIGURATION & TOKEN ROTATION ---
-telematicsRouter.get(
-  '/telematics/gateway-config',
-  requireAuth,
-  requireOrgContext,
-  requirePermission('tracking:read'),
-  async (req: AuthRequest, res) => {
-    try {
-      const orgId = req.orgContext!.organizationId;
-      const [org] = await db
-        .select({
-          id: organizations.id,
-          prefix: organizations.telematicsGatewayPrefix,
-          hasToken: organizations.telematicsGatewayTokenHash,
-        })
-        .from(organizations)
-        .where(eq(organizations.id, orgId))
-        .limit(1);
-
-      res.json({
-        configured: Boolean(org?.hasToken),
-        tokenPrefix: org?.prefix || null,
-        endpointPath: '/api/v1/telematics/gateway',
-      });
-    } catch (error) {
-      console.error('Get gateway config failed:', error);
-      res.status(500).json({ error: 'Unable to load gateway configuration' });
-    }
-  }
-);
-
-telematicsRouter.post(
-  '/telematics/gateway-config/rotate',
-  requireAuth,
-  requireOrgContext,
-  requirePermission('org:manage'),
-  async (req: AuthRequest, res) => {
-    try {
-      const orgId = req.orgContext!.organizationId;
-      const token = `fc_gw_${crypto.randomBytes(24).toString('hex')}`;
-      const tokenHash = hashGatewayToken(token);
-      const tokenPrefix = `${token.slice(0, 14)}...`;
-
-      await db
-        .update(organizations)
-        .set({
-          telematicsGatewayTokenHash: tokenHash,
-          telematicsGatewayPrefix: tokenPrefix,
-          updatedAt: new Date(),
-        })
-        .where(eq(organizations.id, orgId));
-
-      await recordAuditLog({
-        organizationId: orgId,
-        userId: req.authUser!.id,
-        actorEmail: req.authUser!.email,
-        action: 'TELEMATICS_GATEWAY_TOKEN_ROTATED',
-        entityType: 'ORGANIZATION',
-        entityId: orgId,
-        newValues: { tokenPrefix },
-        ipAddress: req.ip,
-      });
-
-      res.json({
-        token,
-        tokenPrefix,
-        endpointPath: '/api/v1/telematics/gateway',
-      });
-    } catch (error) {
-      console.error('Rotate gateway token failed:', error);
-      res.status(500).json({ error: 'Unable to rotate telematics gateway token' });
-    }
-  }
-);
+// Hardware gateway endpoints (/telematics/gateway, /telematics/gateways/*) are served by telematicsGatewayRouter.
 
 // --- LIVE CAN BUS STREAM SIMULATOR STEP ---
 const simStepSchema = z.object({

@@ -1233,17 +1233,25 @@ export function VehicleDetailsPage() {
                     : 'Not provisioned yet'}
                 </p>
               </div>
-              {can('org:manage') && (
-                <Button
-                  size="sm"
-                  variant="emerald"
-                  disabled={rotateGatewayTokenMutation.isPending}
-                  onClick={() => rotateGatewayTokenMutation.mutate()}
-                >
-                  <Activity className="w-3.5 h-3.5" />
-                  <span>{gatewayConfig?.configured ? 'Rotate Gateway Token' : 'Generate Gateway Token'}</span>
-                </Button>
-              )}
+              <div className="flex flex-wrap items-center gap-2">
+                <Link to="/app/telematics-gateways">
+                  <Button size="sm" variant="outline">
+                    <Cpu className="w-3.5 h-3.5" />
+                    <span>Open Gateways Console</span>
+                  </Button>
+                </Link>
+                {can('org:manage') && (
+                  <Button
+                    size="sm"
+                    variant="emerald"
+                    disabled={rotateGatewayTokenMutation.isPending}
+                    onClick={() => rotateGatewayTokenMutation.mutate()}
+                  >
+                    <Activity className="w-3.5 h-3.5" />
+                    <span>{gatewayConfig?.configured ? 'Rotate Gateway Token' : 'Generate Gateway Token'}</span>
+                  </Button>
+                )}
+              </div>
             </div>
 
             {revealedGatewayToken && (

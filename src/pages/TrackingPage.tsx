@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Link } from 'react-router-dom';
 import L from 'leaflet';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
@@ -478,26 +479,34 @@ export function TrackingPage() {
           </div>
         </div>
 
-        {can('tracking:write') && (
-          <div className="flex flex-wrap items-center gap-2">
-            <Button
-              variant={streaming ? 'danger' : 'emerald'}
-              size="sm"
-              onClick={() => setStreaming((s) => !s)}
-            >
-              {streaming ? <Square className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
-              <span>{streaming ? 'Stop Simulated GPS' : 'Simulate Live GPS'}</span>
+        <div className="flex flex-wrap items-center gap-2">
+          <Link to="/app/telematics-gateways">
+            <Button variant="outline" size="sm">
+              <Cpu className="w-3.5 h-3.5" />
+              <span>Hardware Gateways</span>
             </Button>
-            <Button variant="outline" size="sm" onClick={() => setManualOpen(true)}>
-              <MapPin className="w-3.5 h-3.5" />
-              <span>Manual Ping</span>
-            </Button>
-            <Button variant="outline" size="sm" onClick={() => setGeofenceOpen(true)}>
-              <Plus className="w-3.5 h-3.5" />
-              <span>New Geofence</span>
-            </Button>
-          </div>
-        )}
+          </Link>
+          {can('tracking:write') && (
+            <>
+              <Button
+                variant={streaming ? 'danger' : 'emerald'}
+                size="sm"
+                onClick={() => setStreaming((s) => !s)}
+              >
+                {streaming ? <Square className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
+                <span>{streaming ? 'Stop Simulated GPS' : 'Simulate Live GPS'}</span>
+              </Button>
+              <Button variant="outline" size="sm" onClick={() => setManualOpen(true)}>
+                <MapPin className="w-3.5 h-3.5" />
+                <span>Manual Ping</span>
+              </Button>
+              <Button variant="outline" size="sm" onClick={() => setGeofenceOpen(true)}>
+                <Plus className="w-3.5 h-3.5" />
+                <span>New Geofence</span>
+              </Button>
+            </>
+          )}
+        </div>
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-stretch">

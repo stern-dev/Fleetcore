@@ -28,6 +28,9 @@ import {
   mpesaTransactions,
   organizations,
   telematicsAlerts,
+  telematicsGatewayDeliveries,
+  telematicsGatewayDevices,
+  telematicsGateways,
   telematicsSamples,
   users,
   vehicleCatalog,
@@ -39,6 +42,19 @@ import {
   generateSimulatedObd2Frame,
   normalizeTelemetryFrame,
 } from '../src/shared/obd2.ts';
+import {
+  adaptIncomingProviderPayload,
+  isIpAllowedByAllowlist,
+  isValidIpv4OrCidr,
+  normalizeGatewaySlug,
+  parseIpAllowlistText,
+} from '../src/shared/telematicsGateways.ts';
+import {
+  computeWebhookHmacSignature,
+  generateGatewayBearerToken,
+  generateHmacSecret,
+  verifyWebhookHmacSignature,
+} from '../src/server/telematicsCrypto.ts';
 import { buildRlsMigrationSql, TENANT_SCOPED_TABLES } from '../src/db/schema/rls.ts';
 import { isTransientPoolError, withTenantContext } from '../src/db/index.ts';
 import {
@@ -1537,5 +1553,106 @@ describe('OBD-II CAN Bus Telemetry Decoder, Diagnostics & Schema', () => {
     expect(decoded.coolantTempC).toBeGreaterThanOrEqual(110);
   });
 });
+
+describe('Hardware Gateway Profiles, Provider Adapters, HMAC & IP Allowlist', () => {
+  it('defines gateway profiles, device mappings, and delivery logs in schema and RLS tables', () => {
+    const gwCols = getTableConfig(telematicsGateways).columns.map((c) => c.name);
+    expect(gwCols).toContain('slug');
+    expect(gwCols).toContain('provider_preset');
+    expect(gwCols).toContain('token_hash');
+    expect(gwCols).toContain('hmac_enabled');
+    expect(gwCols).toContain('ip_allowlist');
+
+    const devCols = getTableConfig(telematicsGatewayDevices).columns.map((c) => c.name);
+    expect(devCols).toContain('external_device_id');
+    expect(devCols).toContain('vehicle_id');
+
+    const delivCols = getTableConfig(telematicsGatewayDeliveries).columns.map((c) => c.name);
+    expect(delivCols).toContain('http_status');
+    expect(delivCols).toContain('outcome');
+
+    expect(TENANT_SCOPED_TABLES).toContain('telematics_gateways');
+    expect(TENANT_SCOPED_TABLES).toContain('telematics_gateway_devices');
+    expect(TENANT_SCOPED_TABLES).toContain('telematics_gateway_deliveries');
+  });
+
+  it('validates IPv4/CIDR allowlist entries and evaluates client IPs accurately', () => {
+    expect(normalizeGatewaySlug(' Teltonika Mombasa Long-Haul ')).toBe('teltonika-mombasa-long-haul');
+    expect(isValidIpv4OrCidr('41.89.64.0/20')).toBe(true);
+    expect(isValidIpv4OrCidr('197.232.14.88')).toBe(true);
+    expect(isValidIpv4OrCidr('999.1.1.1')).toBe(false);
+    expect(isValidIpv4OrCidr('10.0.0.0/33')).toBe(false);
+
+    const parsed = parseIpAllowlistText('41.89.64.0/20, 197.232.14.88\nbad-ip');
+    expect(parsed.entries).toEqual(['41.89.64.0/20', '197.232.14.88']);
+    expect(parsed.invalid).toEqual(['bad-ip']);
+
+    // Empty allowlist permits all
+    expect(isIpAllowedByAllowlist('203.0.113.5', [])).toBe(true);
+    // IP inside 41.89.64.0/20 (IPv6-mapped IPv4) passes
+    expect(isIpAllowedByAllowlist('::ffff:41.89.70.12', parsed.entries)).toBe(true);
+    // Exact IP match passes
+    expect(isIpAllowedByAllowlist('197.232.14.88', parsed.entries)).toBe(true);
+    // Unlisted IP blocked
+    expect(isIpAllowedByAllowlist('198.51.100.99', parsed.entries)).toBe(false);
+  });
+
+  it('adapts Teltonika, Queclink, and CalAmp hardware webhook payloads into OBD-II telemetry frames', () => {
+    const teltonika = adaptIncomingProviderPayload(
+      {
+        imei: '352093089412781',
+        io: { sp: 74, rpm: 2050, io32: 90.5, io48: 66, io66: 14150, io115: 16.8, io31: 55 },
+        dtcs: ['P0299'],
+      },
+      'TELTONIKA'
+    );
+    expect(teltonika).toHaveLength(1);
+    expect(teltonika[0].externalDeviceId).toBe('352093089412781');
+    expect(teltonika[0].speedKmh).toBe(74);
+    expect(teltonika[0].rpm).toBe(2050);
+    expect(teltonika[0].coolantTempC).toBe(90.5);
+    expect(teltonika[0].batteryVoltage).toBe(14.15);
+    expect(teltonika[0].fuelRateLph).toBe(16.8);
+    expect(teltonika[0].activeDtcs).toEqual(['P0299']);
+
+    const queclink = adaptIncomingProviderPayload(
+      { uniqueId: '864920051184920', spd: 62, rpm: 1800, ect: 86, fli: 70, fcr: 14.2, vbat: 13.9, mil: true, dtc: 'P0171' },
+      'QUECLINK'
+    );
+    expect(queclink[0].externalDeviceId).toBe('864920051184920');
+    expect(queclink[0].milOn).toBe(true);
+    expect(queclink[0].activeDtcs).toEqual(['P0171']);
+
+    const calamp = adaptIncomingProviderPayload(
+      { esn: '482019440182', obd: { rpm: 1900, speedKph: 68, coolantC: 88, fuelPct: 60, fuelRateLph: 15.3, batteryV: 14.0 } },
+      'CALAMP'
+    );
+    expect(calamp[0].externalDeviceId).toBe('482019440182');
+    expect(calamp[0].speedKmh).toBe(68);
+    expect(calamp[0].coolantTempC).toBe(88);
+    expect(calamp[0].batteryVoltage).toBe(14.0);
+  });
+
+  it('generates rotatable gateway tokens and verifies HMAC-SHA256 signatures in constant time', () => {
+    const tok = generateGatewayBearerToken();
+    expect(tok.token.startsWith('fc_gw_')).toBe(true);
+    expect(tok.tokenHash).toHaveLength(64);
+    expect(tok.tokenPrefix.startsWith('fc_gw_')).toBe(true);
+
+    const hmac = generateHmacSecret();
+    expect(hmac.secret.startsWith('fc_hmac_')).toBe(true);
+
+    const payload = JSON.stringify({ imei: '352093089412781', rpm: 1950 });
+    const sig = computeWebhookHmacSignature(hmac.secret, payload);
+    expect(sig.startsWith('sha256=')).toBe(true);
+
+    expect(verifyWebhookHmacSignature(hmac.secret, payload, sig)).toBe(true);
+    expect(verifyWebhookHmacSignature(hmac.secret, payload, sig.replace('sha256=', ''))).toBe(true);
+    expect(verifyWebhookHmacSignature(hmac.secret, `${payload} `, sig)).toBe(false);
+    expect(verifyWebhookHmacSignature('wrong_secret', payload, sig)).toBe(false);
+    expect(verifyWebhookHmacSignature(hmac.secret, payload, 'not-hex')).toBe(false);
+  });
+});
+
 
 

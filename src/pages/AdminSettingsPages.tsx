@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { Link } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
 import {
@@ -9,6 +10,7 @@ import {
   ChevronDown,
   ChevronRight,
   Copy,
+  Cpu,
   CreditCard,
   Globe,
   KeyRound,
@@ -414,28 +416,39 @@ export function OrganizationSettingsPage() {
             Configure multi-tenant preferences, departments, team memberships, and 8-role RBAC rules.
           </p>
         </div>
-        <div className="flex items-center gap-2 bg-white/[0.05] border border-white/12 rounded-xl p-1">
-          {[
-            { id: 'general', label: 'Organization & Units', icon: Building2 },
-            { id: 'team', label: 'Team & Invitations', icon: Users },
-            { id: 'roles', label: 'RBAC Matrix', icon: ShieldCheck },
-          ].map((item) => {
-            const Icon = item.icon;
-            return (
-              <button
-                key={item.id}
-                onClick={() => setTab(item.id as any)}
-                className={`px-3.5 py-2 rounded-lg text-xs font-semibold flex items-center gap-1.5 cursor-pointer transition-colors ${
-                  tab === item.id
-                    ? 'bg-gradient-to-r from-[#006B3F] to-[#059669] text-white'
-                    : 'text-slate-300 hover:bg-white/[0.06] hover:text-white'
-                }`}
-              >
-                <Icon className="w-3.5 h-3.5" />
-                <span>{item.label}</span>
-              </button>
-            );
-          })}
+        <div className="flex flex-wrap items-center gap-2.5">
+          {can('tracking:read') && (
+            <Link to="/app/telematics-gateways">
+              <Button variant="outline" size="sm">
+                <Cpu className="w-3.5 h-3.5" />
+                <span>Hardware Gateways</span>
+                <ArrowUpRight className="w-3.5 h-3.5" />
+              </Button>
+            </Link>
+          )}
+          <div className="flex items-center gap-2 bg-white/[0.05] border border-white/12 rounded-xl p-1">
+            {[
+              { id: 'general', label: 'Organization & Units', icon: Building2 },
+              { id: 'team', label: 'Team & Invitations', icon: Users },
+              { id: 'roles', label: 'RBAC Matrix', icon: ShieldCheck },
+            ].map((item) => {
+              const Icon = item.icon;
+              return (
+                <button
+                  key={item.id}
+                  onClick={() => setTab(item.id as any)}
+                  className={`px-3.5 py-2 rounded-lg text-xs font-semibold flex items-center gap-1.5 cursor-pointer transition-colors ${
+                    tab === item.id
+                      ? 'bg-gradient-to-r from-[#006B3F] to-[#059669] text-white'
+                      : 'text-slate-300 hover:bg-white/[0.06] hover:text-white'
+                  }`}
+                >
+                  <Icon className="w-3.5 h-3.5" />
+                  <span>{item.label}</span>
+                </button>
+              );
+            })}
+          </div>
         </div>
       </div>
 

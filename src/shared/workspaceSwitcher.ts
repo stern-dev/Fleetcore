@@ -108,7 +108,7 @@ export function resolveWorkspaceSwitchRedirect(
   }
 
   const routePermissions: Array<{ paths: string[]; perms: Permission[] }> = [
-    { paths: ['/app/tracking'], perms: ['tracking:read'] },
+    { paths: ['/app/tracking', '/app/telematics-gateways'], perms: ['tracking:read'] },
     { paths: ['/app/fuel', '/app/expenses'], perms: ['fuel:read', 'expenses:read'] },
     { paths: ['/app/maintenance'], perms: ['maintenance:read'] },
     { paths: ['/app/inspections'], perms: ['inspections:read'] },

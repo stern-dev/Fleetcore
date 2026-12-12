@@ -13,6 +13,7 @@ import { VehicleDetailsPage, VehiclesListPage } from './pages/VehiclesPages.tsx'
 import { DriverDetailsPage, DriversListPage } from './pages/DriversPages.tsx';
 import { TripDetailsPage, TripsListPage } from './pages/TripsPages.tsx';
 import { TrackingPage } from './pages/TrackingPage.tsx';
+import { TelematicsGatewaysPage } from './pages/TelematicsGatewaysPage.tsx';
 import { FuelExpensesPage } from './pages/FuelExpensesPage.tsx';
 import { InspectionsPage, MaintenancePage } from './pages/MaintenanceInspectionsPage.tsx';
 import { AnalyticsPage, ReportsDocumentsPage } from './pages/AnalyticsReportsPage.tsx';
@@ -92,6 +93,7 @@ export default function App() {
                   <Route path="trips" element={<TripsListPage />} />
                   <Route path="trips/:id" element={<TripDetailsPage />} />
                   <Route path="tracking" element={<TrackingPage />} />
+                  <Route path="telematics-gateways" element={<TelematicsGatewaysPage />} />
                   <Route path="fuel" element={<FuelExpensesPage />} />
                   <Route path="expenses" element={<FuelExpensesPage />} />
                   <Route path="maintenance" element={<MaintenancePage />} />
