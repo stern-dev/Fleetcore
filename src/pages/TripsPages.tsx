@@ -8,9 +8,12 @@ import { useOfflineSync } from '../context/OfflineSyncContext.tsx';
 import { isOfflineNetworkError } from '../shared/offlineSync.ts';
 import { formatMoney } from '../shared/rbac.ts';
 import {
+  assessCombinedDispatchCompliance,
   assessDriverDispatchCompliance,
+  assessVehicleDispatchCompliance,
   validateMonotonicOdometer,
 } from '../shared/fleetIntegrity.ts';
+import { COMPLIANCE_OVERRIDE_MIN_REASON_LENGTH } from '../shared/compliance.ts';
 import { buildTripReceipt, type ReceiptDocument } from '../shared/receipts.ts';
 import { invalidateFleetOdometerQueries } from '../lib/fleetSync.ts';
 import { ReceiptPreviewModal } from '../components/ReceiptPreviewModal.tsx';
@@ -472,10 +475,17 @@ export function TripDetailsPage() {
         )}
 
         {trip.status === 'APPROVED' && can('trips:approve') && (() => {
+          const selectedVehicle = (vehData?.vehicles || []).find((v) => v.id === vehicleId) || null;
           const selectedDriver = (drvData?.drivers || []).find((d) => d.id === driverId) || null;
-          const driverCompliance = assessDriverDispatchCompliance(selectedDriver);
+          const combinedCompliance = assessCombinedDispatchCompliance(selectedVehicle, selectedDriver);
+          const trimmedOverrideReason = overrideReason.trim();
+          const needsOverrideReason =
+            combinedCompliance.hasExpiredDocuments &&
+            trimmedOverrideReason.length < COMPLIANCE_OVERRIDE_MIN_REASON_LENGTH;
           const blockedByUnconfirmedOverride =
-            Boolean(driverId) && driverCompliance.requiresOverride && !complianceOverrideConfirmed;
+            (Boolean(vehicleId) || Boolean(driverId)) &&
+            combinedCompliance.requiresOverride &&
+            (!complianceOverrideConfirmed || needsOverrideReason);
 
           return (
             <div className="space-y-3 pt-3 border-t border-white/10">
@@ -487,19 +497,28 @@ export function TripDetailsPage() {
                     onChange={(e) => {
                       const nextVehId = e.target.value;
                       setVehicleId(nextVehId);
+                      setComplianceOverrideConfirmed(false);
+                      setOverrideReason('');
                       const chosen = (vehData?.vehicles || []).find((v) => v.id === nextVehId);
                       if (chosen?.assignedDriverId) {
                         setDriverId(chosen.assignedDriverId);
-                        setComplianceOverrideConfirmed(false);
                       }
                     }}
                   >
                     <option value="">Select available vehicle...</option>
-                    {(vehData?.vehicles || []).map((v) => (
-                      <option key={v.id} value={v.id}>
-                        {v.registrationNumber} · {v.make} {v.model} ({v.status})
-                      </option>
-                    ))}
+                    {(vehData?.vehicles || []).map((v) => {
+                      const vCheck = assessVehicleDispatchCompliance(v);
+                      const tag = vCheck.hasExpiredDocuments
+                        ? ' — Expired doc'
+                        : vCheck.advisories.length > 0
+                          ? ' — Expiring ≤30d'
+                          : '';
+                      return (
+                        <option key={v.id} value={v.id}>
+                          {v.registrationNumber} · {v.make} {v.model} ({v.status}){tag}
+                        </option>
+                      );
+                    })}
                   </SelectInput>
                 </div>
                 <div>
@@ -513,62 +532,128 @@ export function TripDetailsPage() {
                     }}
                   >
                     <option value="">Select driver...</option>
-                    {(drvData?.drivers || []).map((d) => (
-                      <option key={d.id} value={d.id}>
-                        {d.fullName} ({d.availabilityStatus})
-                      </option>
-                    ))}
+                    {(drvData?.drivers || []).map((d) => {
+                      const dCheck = assessDriverDispatchCompliance(d);
+                      const tag = dCheck.isLicenceExpired
+                        ? ' — Expired licence'
+                        : dCheck.isLicenceExpiringSoon
+                          ? ' — Licence ≤30d'
+                          : '';
+                      return (
+                        <option key={d.id} value={d.id}>
+                          {d.fullName} ({d.availabilityStatus}){tag}
+                        </option>
+                      );
+                    })}
                   </SelectInput>
                 </div>
                 <Button
-                  variant="emerald"
+                  variant={combinedCompliance.hasExpiredDocuments ? 'danger' : 'emerald'}
                   disabled={!vehicleId || !driverId || blockedByUnconfirmedOverride || transitionMutation.isPending}
                   onClick={() =>
                     transitionMutation.mutate({
                       targetStatus: 'ASSIGNED',
                       vehicleId,
                       driverId,
-                      ...(driverCompliance.requiresOverride
+                      ...(combinedCompliance.requiresOverride
                         ? {
                             complianceOverrideConfirmed: true,
-                            overrideReason: overrideReason.trim() || undefined,
+                            overrideReason: trimmedOverrideReason || undefined,
                           }
                         : {}),
                     })
                   }
                 >
-                  {driverCompliance.requiresOverride ? 'Override & Dispatch' : 'Assign & Dispatch'}
+                  {combinedCompliance.requiresOverride ? 'Override & Dispatch' : 'Assign & Dispatch'}
                 </Button>
               </div>
 
-              {driverId && driverCompliance.requiresOverride && (
-                <div className="rounded-xl bg-amber-500/10 border border-amber-400/30 p-3.5 text-xs space-y-2.5">
-                  <div className="flex items-start gap-2 text-amber-300 font-semibold">
-                    <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
-                    <div>
-                      <div>Driver Compliance Warning · {selectedDriver?.fullName}</div>
-                      <ul className="list-disc pl-4 mt-1 font-normal text-amber-200 space-y-0.5">
-                        {driverCompliance.warnings.map((w) => (
-                          <li key={w}>{w}</li>
-                        ))}
-                      </ul>
-                    </div>
+              {(vehicleId || driverId) && combinedCompliance.advisories.length > 0 && (
+                <div className="rounded-xl bg-sky-500/10 border border-sky-400/25 px-3.5 py-2.5 text-xs text-sky-200 flex flex-wrap items-start justify-between gap-2">
+                  <div>
+                    <span className="font-semibold text-sky-300">Upcoming Renewal Advisory (30-day window): </span>
+                    <span>{combinedCompliance.advisories.join(' · ')}</span>
                   </div>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-center pt-1">
-                    <label className="flex items-center gap-2 cursor-pointer text-slate-200 select-none">
+                  <Link
+                    to="/app/compliance"
+                    className="text-sky-300 font-semibold hover:text-sky-200 hover:underline whitespace-nowrap shrink-0"
+                  >
+                    Open Compliance Hub
+                  </Link>
+                </div>
+              )}
+
+              {(vehicleId || driverId) && combinedCompliance.requiresOverride && (
+                <div
+                  className={`rounded-xl p-3.5 text-xs space-y-2.5 border ${
+                    combinedCompliance.hasExpiredDocuments
+                      ? 'bg-rose-500/10 border-rose-400/35'
+                      : 'bg-amber-500/10 border-amber-400/30'
+                  }`}
+                >
+                  <div
+                    className={`flex items-start justify-between gap-3 font-semibold ${
+                      combinedCompliance.hasExpiredDocuments ? 'text-rose-300' : 'text-amber-300'
+                    }`}
+                  >
+                    <div className="flex items-start gap-2">
+                      <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                      <div>
+                        <div>
+                          {combinedCompliance.hasExpiredDocuments
+                            ? 'Expired Compliance Document — Logged Override Required'
+                            : `Dispatch Compliance Warning · ${selectedDriver?.fullName || selectedVehicle?.registrationNumber || 'Selection'}`}
+                        </div>
+                        <ul
+                          className={`list-disc pl-4 mt-1 font-normal space-y-0.5 ${
+                            combinedCompliance.hasExpiredDocuments ? 'text-rose-200' : 'text-amber-200'
+                          }`}
+                        >
+                          {combinedCompliance.warnings.map((w) => (
+                            <li key={w}>{w}</li>
+                          ))}
+                        </ul>
+                      </div>
+                    </div>
+                    <Link
+                      to="/app/compliance"
+                      className="text-slate-100 underline hover:text-white whitespace-nowrap shrink-0 font-medium"
+                    >
+                      Review in Hub
+                    </Link>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-start pt-1">
+                    <label className="flex items-start gap-2 cursor-pointer text-slate-200 select-none pt-1">
                       <input
                         type="checkbox"
                         checked={complianceOverrideConfirmed}
                         onChange={(e) => setComplianceOverrideConfirmed(e.target.checked)}
-                        className="h-4 w-4 rounded border-white/25 bg-slate-900 accent-amber-500"
+                        className="h-4 w-4 mt-0.5 rounded border-white/25 bg-slate-900 accent-rose-500"
                       />
-                      <span>Confirm manager override to dispatch this driver</span>
+                      <span>
+                        {combinedCompliance.hasExpiredDocuments
+                          ? 'I confirm a manager override to dispatch despite expired compliance documents (logged to audit trail).'
+                          : 'Confirm manager override to dispatch this assignment.'}
+                      </span>
                     </label>
-                    <Input
-                      value={overrideReason}
-                      onChange={(e) => setOverrideReason(e.target.value)}
-                      placeholder="Optional override note for audit log..."
-                    />
+                    <div>
+                      <Input
+                        value={overrideReason}
+                        onChange={(e) => setOverrideReason(e.target.value)}
+                        required={combinedCompliance.hasExpiredDocuments}
+                        maxLength={300}
+                        placeholder={
+                          combinedCompliance.hasExpiredDocuments
+                            ? `Required reason (min ${COMPLIANCE_OVERRIDE_MIN_REASON_LENGTH} chars) for audit log...`
+                            : 'Optional override note for audit log...'
+                        }
+                      />
+                      {needsOverrideReason && (
+                        <p className="text-[11px] text-rose-300 mt-1">
+                          Enter at least {COMPLIANCE_OVERRIDE_MIN_REASON_LENGTH} characters explaining why this expired-document dispatch is authorized.
+                        </p>
+                      )}
+                    </div>
                   </div>
                 </div>
               )}

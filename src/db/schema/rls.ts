@@ -28,6 +28,7 @@ export const TENANT_SCOPED_TABLES = [
   'inspections',
   'incidents',
   'documents',
+  'compliance_reviews',
   'notifications',
   'notification_preferences',
   'audit_logs',

@@ -1,4 +1,5 @@
 import type { Permission, TripStatus } from './rbac.ts';
+import { evaluateDocumentExpiry } from './documents.ts';
 
 export interface DispatchActiveTripContext {
   id: string;
@@ -195,8 +196,32 @@ export interface DriverComplianceAssessment {
   compliant: boolean;
   requiresOverride: boolean;
   isLicenceExpired: boolean;
+  isLicenceExpiringSoon: boolean;
   isNonActiveStatus: boolean;
   warnings: string[];
+  advisories: string[];
+}
+
+export interface VehicleComplianceAssessment {
+  compliant: boolean;
+  requiresOverride: boolean;
+  hasExpiredDocuments: boolean;
+  isInsuranceExpired: boolean;
+  isInspectionExpired: boolean;
+  warnings: string[];
+  advisories: string[];
+  expiredItems: string[];
+}
+
+export interface CombinedDispatchComplianceAssessment {
+  compliant: boolean;
+  requiresOverride: boolean;
+  hasExpiredDocuments: boolean;
+  warnings: string[];
+  advisories: string[];
+  expiredItems: string[];
+  driver: DriverComplianceAssessment;
+  vehicle: VehicleComplianceAssessment;
 }
 
 export function assessDriverDispatchCompliance(
@@ -212,27 +237,38 @@ export function assessDriverDispatchCompliance(
       compliant: true,
       requiresOverride: false,
       isLicenceExpired: false,
+      isLicenceExpiringSoon: false,
       isNonActiveStatus: false,
       warnings: [],
+      advisories: [],
     };
   }
 
   const warnings: string[] = [];
+  const advisories: string[] = [];
   let isLicenceExpired = false;
+  let isLicenceExpiringSoon = false;
   let isNonActiveStatus = false;
 
   const rawExpiry = String(driver.licenceExpiry || '').trim();
   if (rawExpiry) {
     const expiryIso = rawExpiry.slice(0, 10);
-    const todayIso = now.toISOString().slice(0, 10);
     if (/^\d{4}-\d{2}-\d{2}$/.test(expiryIso)) {
-      if (expiryIso < todayIso) {
+      const evaluation = evaluateDocumentExpiry(expiryIso, now, 30);
+      if (evaluation.status === 'EXPIRED') {
         isLicenceExpired = true;
-        warnings.push(`Driving licence expired on ${expiryIso}.`);
+        warnings.push(
+          evaluation.daysRemaining === 0
+            ? `Driving licence expires today (${expiryIso}).`
+            : `Driving licence expired on ${expiryIso}.`
+        );
+      } else if (evaluation.status === 'EXPIRING_SOON') {
+        isLicenceExpiringSoon = true;
+        advisories.push(`Driving licence expires on ${expiryIso} (${evaluation.label.toLowerCase()}).`);
       }
     } else {
       const parsed = new Date(rawExpiry);
-      if (!Number.isNaN(parsed.getTime()) && parsed.getTime() < now.getTime()) {
+      if (!Number.isNaN(parsed.getTime()) && parsed.getTime() <= now.getTime()) {
         isLicenceExpired = true;
         warnings.push(`Driving licence expired (${rawExpiry}).`);
       }
@@ -250,7 +286,108 @@ export function assessDriverDispatchCompliance(
     compliant,
     requiresOverride: !compliant,
     isLicenceExpired,
+    isLicenceExpiringSoon,
     isNonActiveStatus,
     warnings,
+    advisories,
+  };
+}
+
+export function assessVehicleDispatchCompliance(
+  vehicle: {
+    registrationNumber?: string | null;
+    insuranceExpiry?: string | null;
+    ntsaInspectionExpiry?: string | null;
+  } | null | undefined,
+  now: Date = new Date()
+): VehicleComplianceAssessment {
+  if (!vehicle) {
+    return {
+      compliant: true,
+      requiresOverride: false,
+      hasExpiredDocuments: false,
+      isInsuranceExpired: false,
+      isInspectionExpired: false,
+      warnings: [],
+      advisories: [],
+      expiredItems: [],
+    };
+  }
+
+  const label = vehicle.registrationNumber ? `${vehicle.registrationNumber} ` : '';
+  const warnings: string[] = [];
+  const advisories: string[] = [];
+  const expiredItems: string[] = [];
+  let isInsuranceExpired = false;
+  let isInspectionExpired = false;
+
+  const insExpiry = String(vehicle.insuranceExpiry || '').trim().slice(0, 10);
+  if (/^\d{4}-\d{2}-\d{2}$/.test(insExpiry)) {
+    const insEval = evaluateDocumentExpiry(insExpiry, now, 30);
+    if (insEval.status === 'EXPIRED') {
+      isInsuranceExpired = true;
+      expiredItems.push(`Vehicle insurance (${insExpiry})`);
+      warnings.push(
+        insEval.daysRemaining === 0
+          ? `${label}insurance expires today (${insExpiry}).`
+          : `${label}insurance expired on ${insExpiry}.`
+      );
+    } else if (insEval.status === 'EXPIRING_SOON') {
+      advisories.push(`${label}insurance expires on ${insExpiry} (${insEval.label.toLowerCase()}).`);
+    }
+  }
+
+  const ntsaExpiry = String(vehicle.ntsaInspectionExpiry || '').trim().slice(0, 10);
+  if (/^\d{4}-\d{2}-\d{2}$/.test(ntsaExpiry)) {
+    const ntsaEval = evaluateDocumentExpiry(ntsaExpiry, now, 30);
+    if (ntsaEval.status === 'EXPIRED') {
+      isInspectionExpired = true;
+      expiredItems.push(`NTSA inspection (${ntsaExpiry})`);
+      warnings.push(
+        ntsaEval.daysRemaining === 0
+          ? `${label}NTSA inspection certificate expires today (${ntsaExpiry}).`
+          : `${label}NTSA inspection certificate expired on ${ntsaExpiry}.`
+      );
+    } else if (ntsaEval.status === 'EXPIRING_SOON') {
+      advisories.push(`${label}NTSA inspection expires on ${ntsaExpiry} (${ntsaEval.label.toLowerCase()}).`);
+    }
+  }
+
+  const hasExpiredDocuments = isInsuranceExpired || isInspectionExpired;
+  return {
+    compliant: !hasExpiredDocuments,
+    requiresOverride: hasExpiredDocuments,
+    hasExpiredDocuments,
+    isInsuranceExpired,
+    isInspectionExpired,
+    warnings,
+    advisories,
+    expiredItems,
+  };
+}
+
+export function assessCombinedDispatchCompliance(
+  vehicle: Parameters<typeof assessVehicleDispatchCompliance>[0],
+  driver: Parameters<typeof assessDriverDispatchCompliance>[0],
+  now: Date = new Date()
+): CombinedDispatchComplianceAssessment {
+  const veh = assessVehicleDispatchCompliance(vehicle, now);
+  const drv = assessDriverDispatchCompliance(driver, now);
+  const expiredItems = [...veh.expiredItems];
+  if (drv.isLicenceExpired) {
+    expiredItems.push(`Driving licence (${String(driver?.licenceExpiry || '').slice(0, 10) || 'expired'})`);
+  }
+  const warnings = [...veh.warnings, ...drv.warnings];
+  const advisories = [...veh.advisories, ...drv.advisories];
+  const hasExpiredDocuments = veh.hasExpiredDocuments || drv.isLicenceExpired;
+  return {
+    compliant: warnings.length === 0,
+    requiresOverride: veh.requiresOverride || drv.requiresOverride,
+    hasExpiredDocuments,
+    warnings,
+    advisories,
+    expiredItems,
+    driver: drv,
+    vehicle: veh,
   };
 }

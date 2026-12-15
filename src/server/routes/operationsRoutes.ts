@@ -18,11 +18,12 @@ import { type AuthRequest, requireAuth, requireOrgContext, requirePermission } f
 import { createNotificationIfNew, recordAuditLog } from '../audit.ts';
 import { canTransitionTrip, hasPermission, type TripStatus } from '../../shared/rbac.ts';
 import {
-  assessDriverDispatchCompliance,
+  assessCombinedDispatchCompliance,
   getRequiredTripTransitionPermissions,
   pickPriorityActiveTrip,
   validateMonotonicOdometer,
 } from '../../shared/fleetIntegrity.ts';
+import { validateDispatchOverride } from '../../shared/compliance.ts';
 import { computePaginationMeta, slicePaginatedRows } from '../../shared/fleetIntelligence.ts';
 import { verifyTenantEntityRefs } from '../tenantGuards.ts';
 import { buildCatalogScopeKey } from '../../shared/vehicleCatalog.ts';
@@ -1085,6 +1086,8 @@ operationsRouter.post(
       }
 
       let complianceWarnings: string[] = [];
+      let expiredComplianceItems: string[] = [];
+      let complianceOverrideUsed = false;
 
       const result = await db.transaction(async (tx) => {
         const updateData: Record<string, unknown> = { status: target, updatedAt: new Date() };
@@ -1151,14 +1154,22 @@ operationsRouter.post(
             throw new Error(`VALIDATION:Driver ${drv.fullName} is already assigned to an active trip.`);
           }
 
-          const driverCompliance = assessDriverDispatchCompliance(drv);
-          if (driverCompliance.requiresOverride) {
-            if (d.complianceOverrideConfirmed === false) {
+          const combinedCompliance = assessCombinedDispatchCompliance(veh, drv);
+          if (combinedCompliance.requiresOverride) {
+            const overrideCheck = validateDispatchOverride({
+              hasExpiredDocuments: combinedCompliance.hasExpiredDocuments,
+              requiresOverride: combinedCompliance.requiresOverride,
+              complianceOverrideConfirmed: d.complianceOverrideConfirmed,
+              overrideReason: d.overrideReason,
+            });
+            if (!overrideCheck.ok) {
               throw new Error(
-                `VALIDATION:Driver ${drv.fullName} has compliance warnings: ${driverCompliance.warnings.join(' ')}`
+                `VALIDATION:${overrideCheck.error} (${combinedCompliance.warnings.join(' ')})`
               );
             }
-            complianceWarnings = driverCompliance.warnings;
+            complianceWarnings = combinedCompliance.warnings;
+            expiredComplianceItems = combinedCompliance.expiredItems;
+            complianceOverrideUsed = combinedCompliance.hasExpiredDocuments;
           }
 
           updateData.vehicleId = veh.id;
@@ -1298,6 +1309,7 @@ operationsRouter.post(
           ...(complianceWarnings.length > 0
             ? {
                 complianceWarnings,
+                expiredComplianceItems,
                 complianceOverrideConfirmed: Boolean(d.complianceOverrideConfirmed),
                 overrideReason: d.overrideReason?.trim() || null,
               }
@@ -1305,6 +1317,19 @@ operationsRouter.post(
         },
         ipAddress: req.ip,
       });
+
+      if (target === 'ASSIGNED' && complianceOverrideUsed && expiredComplianceItems.length > 0) {
+        await createNotificationIfNew({
+          organizationId: orgId,
+          category: 'COMPLIANCE',
+          severity: 'WARNING',
+          title: `Dispatch Compliance Override: ${result.tripCode}`,
+          message: `${req.authUser!.email} overrode expired compliance items (${expiredComplianceItems.join(', ')}). Reason: ${d.overrideReason?.trim() || 'Recorded in audit log'}.`,
+          dedupKey: `trip_override_${result.id}_${Date.now()}`,
+          entityType: 'TRIP',
+          entityId: result.id,
+        });
+      }
 
       if (target === 'APPROVED' || target === 'COMPLETED') {
         await createNotificationIfNew({

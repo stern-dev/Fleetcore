@@ -7,6 +7,7 @@ import {
   ArrowUpRight,
   CheckCircle2,
   ClipboardCheck,
+  FileCheck2,
   Fuel,
   LayoutDashboard,
   LayoutGrid,
@@ -15,6 +16,7 @@ import {
   Route,
   ShieldAlert,
   Trash2,
+  Upload,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext.tsx';
 import { useOfflineSync } from '../context/OfflineSyncContext.tsx';
@@ -40,6 +42,12 @@ import { buildDriverPortalSummary } from '../shared/driverPortalSummary.ts';
 import { invalidateFleetOdometerQueries } from '../lib/fleetSync.ts';
 import { ReceiptAttachmentInput, ReceiptAttachmentViewer } from '../components/ReceiptAttachmentInput.tsx';
 import { ReceiptPreviewModal } from '../components/ReceiptPreviewModal.tsx';
+import {
+  ComplianceRenewalModal,
+  ComplianceReviewDecisionModal,
+} from '../components/ComplianceModals.tsx';
+import type { ComplianceReviewRecord } from '../shared/compliance.ts';
+import type { DocumentExpiryEvaluation } from '../shared/documents.ts';
 import { QueryErrorBanner } from '../components/ErrorBoundary.tsx';
 import { WorkspaceSwitcher } from '../components/WorkspaceSwitcher.tsx';
 import { HeaderConnectionSync, PWAInstallButton } from '../components/OfflineControls.tsx';
@@ -81,6 +89,8 @@ export function DriverPortalPage() {
   const [activeTab, setActiveTab] = useState<'summary' | 'trips' | 'inspect' | 'fuel' | 'incident'>('summary');
   const [activeReceipt, setActiveReceipt] = useState<ReceiptDocument | null>(null);
   const [lastSubmittedReceipt, setLastSubmittedReceipt] = useState<ReceiptDocument | null>(null);
+  const [licenceUploadOpen, setLicenceUploadOpen] = useState(false);
+  const [viewedLicenceReview, setViewedLicenceReview] = useState<ComplianceReviewRecord | null>(null);
 
   const [selectedVehicle, setSelectedVehicle] = useState('');
   const [odo, setOdo] = useState('');
@@ -132,6 +142,25 @@ export function DriverPortalPage() {
     enabled: Boolean(activeOrg?.id) && can('fuel:read'),
   });
   const fuelData = fuelQuery.data;
+
+  const myLicenceQuery = useQuery({
+    queryKey: ['compliance-my-licence', activeOrg?.id],
+    queryFn: () =>
+      apiFetch<{
+        driver: {
+          id: string;
+          fullName: string;
+          licenceNumber: string;
+          licenceClass: string;
+          licenceExpiry: string;
+          availabilityStatus: string;
+        } | null;
+        expiryEvaluation: DocumentExpiryEvaluation | null;
+        reviews: ComplianceReviewRecord[];
+      }>('/compliance/my-licence'),
+    enabled: Boolean(activeOrg?.id),
+  });
+  const myLicenceData = myLicenceQuery.data;
 
   useEffect(() => {
     if (tripsData?.trips) {
@@ -629,6 +658,96 @@ export function DriverPortalPage() {
                 </div>
               </GlassCard>
             </div>
+
+            {myLicenceData?.driver && myLicenceData.expiryEvaluation && (() => {
+              const drv = myLicenceData.driver;
+              const evalInfo = myLicenceData.expiryEvaluation;
+              const latest = myLicenceData.reviews[0] || null;
+              const hasPending = latest?.status === 'PENDING_REVIEW';
+              const needsResubmit = latest?.status === 'CHANGES_REQUESTED' || latest?.status === 'REJECTED';
+              const displayStatus =
+                evalInfo.status === 'VALID'
+                  ? 'COMPLIANT'
+                  : evalInfo.status === 'NONE'
+                    ? 'NOT_SET'
+                    : evalInfo.status;
+              return (
+                <GlassCard className="p-4 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex items-start gap-2.5 min-w-0">
+                      <FileCheck2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+                      <div className="min-w-0 space-y-0.5 text-xs">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <h2 className="text-sm font-bold text-white">Driving Licence Compliance</h2>
+                          <StatusText status={displayStatus} />
+                          {latest && (
+                            <span className="text-[11px] text-slate-400">
+                              · Latest submission: <StatusText status={latest.status} />
+                            </span>
+                          )}
+                        </div>
+                        <div className="text-slate-300 font-mono-tabular">
+                          {drv.licenceNumber} (Class {drv.licenceClass}) · Expires {drv.licenceExpiry} · {evalInfo.label}
+                        </div>
+                        {latest?.reviewerNotes && (
+                          <div className="text-amber-200/95">
+                            Manager feedback: {latest.reviewerNotes}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      {latest && (
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          onClick={() => setViewedLicenceReview(latest)}
+                        >
+                          View Submission
+                        </Button>
+                      )}
+                      {!hasPending && (
+                        <Button
+                          variant={evalInfo.status === 'EXPIRED' || needsResubmit ? 'emerald' : 'outline'}
+                          size="sm"
+                          disabled={!isOnline}
+                          onClick={() => setLicenceUploadOpen(true)}
+                        >
+                          <Upload className="w-3.5 h-3.5" />
+                          <span>{needsResubmit ? 'Resubmit Licence' : 'Upload Renewed Licence'}</span>
+                        </Button>
+                      )}
+                    </div>
+                  </div>
+                  {myLicenceData.reviews.length > 0 && (
+                    <div className="border-t border-white/10 pt-2.5 space-y-1.5 text-xs">
+                      <div className="text-[11px] font-medium text-slate-400">Recent Submissions</div>
+                      {myLicenceData.reviews.slice(0, 2).map((rev) => (
+                        <div
+                          key={rev.id}
+                          className="flex flex-wrap items-center justify-between gap-2 text-slate-300"
+                        >
+                          <div className="font-mono-tabular">
+                            {new Date(rev.submittedAt).toLocaleDateString()} · Proposed expiry {rev.proposedExpiryDate}
+                            {rev.approvedExpiryDate ? ` · Approved ${rev.approvedExpiryDate}` : ''}
+                          </div>
+                          <div className="flex items-center gap-2">
+                            <StatusText status={rev.status} />
+                            <button
+                              type="button"
+                              onClick={() => setViewedLicenceReview(rev)}
+                              className="text-emerald-400 hover:text-emerald-300 hover:underline cursor-pointer whitespace-nowrap"
+                            >
+                              Inspect
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </GlassCard>
+              );
+            })()}
 
             {/* 2-Column Split: Daily Assigned Routes & Pending Checklists */}
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-stretch">
@@ -1477,6 +1596,29 @@ export function DriverPortalPage() {
       </Modal>
 
       <ReceiptPreviewModal receipt={activeReceipt} onClose={() => setActiveReceipt(null)} />
+      {myLicenceData?.driver && (
+        <ComplianceRenewalModal
+          open={licenceUploadOpen}
+          onOpenChange={setLicenceUploadOpen}
+          driverSelfService
+          target={{
+            assetType: 'DRIVER',
+            assetId: myLicenceData.driver.id,
+            assetLabel: myLicenceData.driver.fullName,
+            requirementType: 'DRIVER_LICENCE',
+            currentExpiryDate: myLicenceData.driver.licenceExpiry,
+            currentReference: myLicenceData.driver.licenceNumber,
+          }}
+        />
+      )}
+      <ComplianceReviewDecisionModal
+        open={Boolean(viewedLicenceReview)}
+        onOpenChange={(open) => {
+          if (!open) setViewedLicenceReview(null);
+        }}
+        review={viewedLicenceReview}
+        canApprove={false}
+      />
     </div>
   );
 }

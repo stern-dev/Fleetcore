@@ -69,6 +69,18 @@ export const PERFORMANCE_INDEX_DEFINITIONS: PerformanceIndexDefinition[] = [
     columns: ['organization_id', 'created_at'],
     ddl: 'CREATE INDEX IF NOT EXISTS audit_logs_org_created_idx ON audit_logs (organization_id, created_at DESC)',
   },
+  {
+    name: 'compliance_reviews_org_status_idx',
+    table: 'compliance_reviews',
+    columns: ['organization_id', 'status', 'created_at'],
+    ddl: 'CREATE INDEX IF NOT EXISTS compliance_reviews_org_status_idx ON compliance_reviews (organization_id, status, created_at DESC)',
+  },
+  {
+    name: 'compliance_reviews_org_asset_idx',
+    table: 'compliance_reviews',
+    columns: ['organization_id', 'asset_type', 'asset_id', 'requirement_type'],
+    ddl: 'CREATE INDEX IF NOT EXISTS compliance_reviews_org_asset_idx ON compliance_reviews (organization_id, asset_type, asset_id, requirement_type)',
+  },
 ];
 
 let ensuredPromise: Promise<{ ensured: number; errors: string[] }> | null = null;

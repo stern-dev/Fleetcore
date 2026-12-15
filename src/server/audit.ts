@@ -1,6 +1,19 @@
 import { and, eq, isNotNull, lte } from 'drizzle-orm';
 import { db } from '../db/index.ts';
-import { auditLogs, documents, drivers, maintenanceSchedules, notifications, vehicles } from '../db/schema.ts';
+import {
+  auditLogs,
+  complianceReviews,
+  documents,
+  drivers,
+  maintenanceSchedules,
+  notifications,
+  vehicles,
+} from '../db/schema.ts';
+import {
+  COMPLIANCE_WARNING_WINDOW_DAYS,
+  buildComplianceAlertDedupKey,
+  classifyExpiryAlertStage,
+} from '../shared/compliance.ts';
 import { broadcastToOrganization } from './ws.ts';
 
 export async function recordAuditLog(params: {
@@ -86,8 +99,9 @@ export async function createNotificationIfNew(params: {
 
 export async function runAutomatedComplianceScan(organizationId: string) {
   const now = new Date();
-  const in30Days = new Date(now.getTime() + 30 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
-  const todayStr = now.toISOString().slice(0, 10);
+  const in30Days = new Date(
+    now.getTime() + COMPLIANCE_WARNING_WINDOW_DAYS * 24 * 60 * 60 * 1000
+  ).toISOString().slice(0, 10);
   let createdCount = 0;
 
   try {
@@ -97,8 +111,9 @@ export async function runAutomatedComplianceScan(organizationId: string) {
       .where(and(eq(vehicles.organizationId, organizationId), eq(vehicles.isArchived, false)));
 
     for (const v of orgVehicles) {
-      if (v.insuranceExpiry && v.insuranceExpiry <= in30Days) {
-        const isExpired = v.insuranceExpiry < todayStr;
+      const insStage = classifyExpiryAlertStage(v.insuranceExpiry, now, COMPLIANCE_WARNING_WINDOW_DAYS);
+      if (v.insuranceExpiry && insStage) {
+        const isExpired = insStage === 'expired';
         const n = await createNotificationIfNew({
           organizationId,
           category: 'COMPLIANCE',
@@ -106,23 +121,24 @@ export async function runAutomatedComplianceScan(organizationId: string) {
           title: isExpired
             ? `Insurance Expired: ${v.registrationNumber}`
             : `Insurance Expiring Soon: ${v.registrationNumber}`,
-          message: `${v.make} ${v.model} (${v.registrationNumber}) insurance policy ${v.insurancePolicyNo || ''} ${isExpired ? 'expired on' : 'expires on'} ${v.insuranceExpiry}.`,
-          dedupKey: `ins_${v.id}_${v.insuranceExpiry}`,
+          message: `${v.make} ${v.model} (${v.registrationNumber}) insurance policy ${v.insurancePolicyNo || ''} ${isExpired ? 'expired on' : 'expires on'} ${v.insuranceExpiry}.`.replace(/\s+/g, ' '),
+          dedupKey: buildComplianceAlertDedupKey('ins', v.id, v.insuranceExpiry, insStage),
           entityType: 'VEHICLE',
           entityId: v.id,
         });
         if (n) createdCount++;
       }
 
-      if (v.ntsaInspectionExpiry && v.ntsaInspectionExpiry <= in30Days) {
-        const isExpired = v.ntsaInspectionExpiry < todayStr;
+      const ntsaStage = classifyExpiryAlertStage(v.ntsaInspectionExpiry, now, COMPLIANCE_WARNING_WINDOW_DAYS);
+      if (v.ntsaInspectionExpiry && ntsaStage) {
+        const isExpired = ntsaStage === 'expired';
         const n = await createNotificationIfNew({
           organizationId,
           category: 'COMPLIANCE',
           severity: isExpired ? 'CRITICAL' : 'WARNING',
-          title: `NTSA Inspection ${isExpired ? 'Overdue' : 'Due Soon'}: ${v.registrationNumber}`,
-          message: `NTSA annual motor vehicle inspection for ${v.registrationNumber} ${isExpired ? 'expired' : 'expires'} on ${v.ntsaInspectionExpiry}.`,
-          dedupKey: `ntsa_${v.id}_${v.ntsaInspectionExpiry}`,
+          title: `NTSA Inspection ${isExpired ? 'Expired' : 'Due Soon'}: ${v.registrationNumber}`,
+          message: `NTSA annual motor vehicle inspection for ${v.registrationNumber} ${isExpired ? 'expired on' : 'expires on'} ${v.ntsaInspectionExpiry}.`,
+          dedupKey: buildComplianceAlertDedupKey('ntsa', v.id, v.ntsaInspectionExpiry, ntsaStage),
           entityType: 'VEHICLE',
           entityId: v.id,
         });
@@ -147,15 +163,16 @@ export async function runAutomatedComplianceScan(organizationId: string) {
 
     const orgDrivers = await db.select().from(drivers).where(eq(drivers.organizationId, organizationId));
     for (const d of orgDrivers) {
-      if (d.licenceExpiry && d.licenceExpiry <= in30Days) {
-        const isExpired = d.licenceExpiry < todayStr;
+      const licStage = classifyExpiryAlertStage(d.licenceExpiry, now, COMPLIANCE_WARNING_WINDOW_DAYS);
+      if (d.licenceExpiry && licStage) {
+        const isExpired = licStage === 'expired';
         const n = await createNotificationIfNew({
           organizationId,
           category: 'COMPLIANCE',
           severity: isExpired ? 'CRITICAL' : 'WARNING',
-          title: `Driving Licence ${isExpired ? 'Expired' : 'Expiring'}: ${d.fullName}`,
-          message: `NTSA licence ${d.licenceNumber} for ${d.fullName} ${isExpired ? 'expired' : 'expires'} on ${d.licenceExpiry}.`,
-          dedupKey: `lic_${d.id}_${d.licenceExpiry}`,
+          title: `Driving Licence ${isExpired ? 'Expired' : 'Expiring Soon'}: ${d.fullName}`,
+          message: `NTSA licence ${d.licenceNumber} for ${d.fullName} ${isExpired ? 'expired on' : 'expires on'} ${d.licenceExpiry}.`,
+          dedupKey: buildComplianceAlertDedupKey('lic', d.id, d.licenceExpiry, licStage),
           entityType: 'DRIVER',
           entityId: d.id,
         });
@@ -190,6 +207,13 @@ export async function runAutomatedComplianceScan(organizationId: string) {
       }
     }
 
+    // Skip documents attached to compliance review submissions to avoid duplicate alerts alongside asset expiry dates
+    const linkedReviewDocs = await db
+      .select({ documentId: complianceReviews.documentId })
+      .from(complianceReviews)
+      .where(and(eq(complianceReviews.organizationId, organizationId), isNotNull(complianceReviews.documentId)));
+    const linkedDocIds = new Set(linkedReviewDocs.map((r) => r.documentId).filter(Boolean) as string[]);
+
     const expiringDocs = await db
       .select({
         id: documents.id,
@@ -207,15 +231,17 @@ export async function runAutomatedComplianceScan(organizationId: string) {
       );
 
     for (const doc of expiringDocs) {
-      if (!doc.expiryDate) continue;
-      const isExpired = doc.expiryDate <= todayStr;
+      if (!doc.expiryDate || linkedDocIds.has(doc.id)) continue;
+      const docStage = classifyExpiryAlertStage(doc.expiryDate, now, COMPLIANCE_WARNING_WINDOW_DAYS);
+      if (!docStage) continue;
+      const isExpired = docStage === 'expired';
       const n = await createNotificationIfNew({
         organizationId,
         category: 'COMPLIANCE',
         severity: isExpired ? 'CRITICAL' : 'WARNING',
         title: `Document ${isExpired ? 'Expired' : 'Expiring Soon'}: ${doc.fileName}`,
         message: `${doc.entityType} document "${doc.fileName}" ${isExpired ? 'expired on' : 'expires on'} ${doc.expiryDate}.`,
-        dedupKey: `doc_${doc.id}_${doc.expiryDate}`,
+        dedupKey: buildComplianceAlertDedupKey('doc', doc.id, doc.expiryDate, docStage),
         entityType: 'DOCUMENT',
         entityId: doc.id,
       });

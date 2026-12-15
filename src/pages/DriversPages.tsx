@@ -5,8 +5,17 @@ import { useForm } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
 import { z } from 'zod';
 import { toast } from 'sonner';
-import { ArrowLeft, Plus, Search, Users } from 'lucide-react';
+import { ArrowLeft, FileCheck2, Plus, Search, Users } from 'lucide-react';
 import { useAuth } from '../context/AuthContext.tsx';
+import {
+  ComplianceRenewalModal,
+  ComplianceReviewDecisionModal,
+  type ComplianceRenewalTarget,
+} from '../components/ComplianceModals.tsx';
+import type {
+  ComplianceOverviewResponse,
+  ComplianceReviewRecord,
+} from '../shared/compliance.ts';
 import {
   Button,
   EmptyState,
@@ -262,11 +271,19 @@ export function DriversListPage() {
 export function DriverDetailsPage() {
   const { id } = useParams();
   const navigate = useNavigate();
-  const { activeOrg, apiFetch } = useAuth();
+  const { activeOrg, apiFetch, can } = useAuth();
+  const [renewalTarget, setRenewalTarget] = useState<ComplianceRenewalTarget | null>(null);
+  const [activeReview, setActiveReview] = useState<ComplianceReviewRecord | null>(null);
 
   const { data, isLoading } = useQuery({
     queryKey: ['driver-detail', activeOrg?.id, id],
     queryFn: () => apiFetch<any>(`/drivers/${id}`),
+    enabled: Boolean(activeOrg?.id && id),
+  });
+
+  const { data: complianceData } = useQuery({
+    queryKey: ['compliance-asset', activeOrg?.id, 'DRIVER', id],
+    queryFn: () => apiFetch<ComplianceOverviewResponse>(`/compliance/asset/DRIVER/${id}`),
     enabled: Boolean(activeOrg?.id && id),
   });
 
@@ -308,6 +325,105 @@ export function DriverDetailsPage() {
           </div>
         </GlassCard>
       </div>
+
+      {(() => {
+        const ob = complianceData?.obligations?.[0];
+        const isDriverSelf = activeOrg?.role === 'DRIVER';
+        const displayStatus = ob
+          ? ob.expiryStatus === 'VALID'
+            ? 'COMPLIANT'
+            : ob.expiryStatus === 'NONE'
+              ? 'NOT_SET'
+              : ob.expiryStatus
+          : 'NOT_SET';
+        return (
+          <GlassCard className="space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <FileCheck2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                <div>
+                  <h2 className="text-base font-bold text-white">Driving Licence Compliance</h2>
+                  <p className="text-xs text-slate-400">
+                    NTSA licence validity and renewal verification · Approval updates licence expiry automatically
+                  </p>
+                </div>
+              </div>
+              {!isDriverSelf && (
+                <Link
+                  to={`/app/compliance?q=${encodeURIComponent(d.fullName)}`}
+                  className="text-xs font-semibold text-emerald-400 hover:text-emerald-300 hover:underline whitespace-nowrap shrink-0"
+                >
+                  Open Compliance Hub
+                </Link>
+              )}
+            </div>
+            {ob ? (
+              <div className="flex flex-wrap items-center justify-between gap-3 pt-1 border-t border-white/10 text-xs">
+                <div className="space-y-0.5">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-mono-tabular font-semibold text-white">
+                      {d.licenceNumber} (Class {d.licenceClass})
+                    </span>
+                    <StatusText status={displayStatus} />
+                    {ob.latestReview && (
+                      <span className="text-[11px] text-slate-400">
+                        · Review: <StatusText status={ob.latestReview.status} />
+                      </span>
+                    )}
+                  </div>
+                  <div className="text-slate-300 font-mono-tabular">
+                    Expiry: {ob.currentExpiryDate || 'Not set'} · {ob.expiryLabel}
+                  </div>
+                  {ob.latestReview?.reviewerNotes && (
+                    <div className="text-[11px] text-amber-200/90">
+                      Reviewer note: {ob.latestReview.reviewerNotes}
+                    </div>
+                  )}
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  {ob.openReview?.status === 'PENDING_REVIEW' ? (
+                    <Button
+                      size="sm"
+                      variant={can('compliance:approve') ? 'primary' : 'outline'}
+                      onClick={() => setActiveReview(ob.openReview)}
+                    >
+                      {can('compliance:approve') ? 'Review Renewal' : 'View Pending'}
+                    </Button>
+                  ) : (
+                    <>
+                      {ob.latestReview && (
+                        <Button size="sm" variant="ghost" onClick={() => setActiveReview(ob.latestReview)}>
+                          History
+                        </Button>
+                      )}
+                      {!isDriverSelf && can('documents:write') && (
+                        <Button
+                          size="sm"
+                          variant={ob.expiryStatus === 'EXPIRED' ? 'danger' : 'outline'}
+                          onClick={() =>
+                            setRenewalTarget({
+                              assetType: 'DRIVER',
+                              assetId: d.id,
+                              assetLabel: d.fullName,
+                              requirementType: 'DRIVER_LICENCE',
+                              currentExpiryDate: ob.currentExpiryDate,
+                              currentReference: ob.currentReference,
+                            })
+                          }
+                        >
+                          {ob.openReview?.status === 'CHANGES_REQUESTED' ? 'Resubmit' : 'Submit Renewal'}
+                        </Button>
+                      )}
+                    </>
+                  )}
+                </div>
+              </div>
+            ) : (
+              <div className="text-xs text-slate-400 pt-1">Loading licence compliance status...</div>
+            )}
+          </GlassCard>
+        );
+      })()}
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
         <GlassCard>
@@ -352,6 +468,21 @@ export function DriverDetailsPage() {
           )}
         </GlassCard>
       </div>
+      <ComplianceRenewalModal
+        open={Boolean(renewalTarget)}
+        onOpenChange={(open) => {
+          if (!open) setRenewalTarget(null);
+        }}
+        target={renewalTarget}
+      />
+      <ComplianceReviewDecisionModal
+        open={Boolean(activeReview)}
+        onOpenChange={(open) => {
+          if (!open) setActiveReview(null);
+        }}
+        review={activeReview}
+        canApprove={can('compliance:approve')}
+      />
     </div>
   );
 }

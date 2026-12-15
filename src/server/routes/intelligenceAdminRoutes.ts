@@ -1,5 +1,5 @@
 import { Router } from 'express';
-import { and, desc, eq, ilike, inArray, ne, or, sql } from 'drizzle-orm';
+import { and, desc, eq, ilike, inArray, isNull, ne, or, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { db } from '../../db/index.ts';
 import { inspectPerformanceIndexes } from '../../db/indexes.ts';
@@ -957,12 +957,40 @@ intelligenceAdminRouter.post(
   }
 );
 
+async function canDriverAccessDocument(
+  req: AuthRequest,
+  doc: { entityType: string; entityId: string; uploadedByUserId: number | null }
+): Promise<boolean> {
+  if (req.orgContext!.role !== 'DRIVER') return true;
+  if (doc.uploadedByUserId && doc.uploadedByUserId === req.authUser!.id) return true;
+  if (doc.entityType !== 'DRIVER') return true;
+  const orgId = req.orgContext!.organizationId;
+  const cleanEmail = (req.authUser!.email || '').trim().toLowerCase();
+  const [own] = await db
+    .select({ id: drivers.id })
+    .from(drivers)
+    .where(
+      and(
+        eq(drivers.organizationId, orgId),
+        or(
+          eq(drivers.userId, req.authUser!.id),
+          cleanEmail ? and(isNull(drivers.userId), sql`lower(${drivers.email}) = ${cleanEmail}`) : sql`false`
+        )
+      )
+    )
+    .limit(1);
+  return Boolean(own && own.id === doc.entityId);
+}
+
 intelligenceAdminRouter.get(
   '/documents/:id/preview',
   requireAuth,
   requireOrgContext,
   requirePermission('documents:read'),
   async (req: AuthRequest, res) => {
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(req.params.id)) {
+      return res.status(400).json({ error: 'Invalid document identifier', code: 'VALIDATION_ERROR' });
+    }
     try {
       const [doc] = await db
         .select()
@@ -971,6 +999,9 @@ intelligenceAdminRouter.get(
         .limit(1);
       if (!doc || !doc.dataBase64) {
         return res.status(404).json({ error: 'Document not found', code: 'NOT_FOUND' });
+      }
+      if (!(await canDriverAccessDocument(req, doc))) {
+        return res.status(403).json({ error: 'Forbidden: You cannot access another driver document', code: 'FORBIDDEN' });
       }
       const safeMime = normalizeDocumentMime(doc.mimeType);
       if (!isSafeDocumentMime(safeMime)) {
@@ -995,6 +1026,9 @@ intelligenceAdminRouter.get(
   requireOrgContext,
   requirePermission('documents:read'),
   async (req: AuthRequest, res) => {
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(req.params.id)) {
+      return res.status(400).json({ error: 'Invalid document identifier', code: 'VALIDATION_ERROR' });
+    }
     try {
       const [doc] = await db
         .select()
@@ -1002,6 +1036,9 @@ intelligenceAdminRouter.get(
         .where(and(eq(documents.id, req.params.id), eq(documents.organizationId, req.orgContext!.organizationId)))
         .limit(1);
       if (!doc || !doc.dataBase64) return res.status(404).json({ error: 'Document not found', code: 'NOT_FOUND' });
+      if (!(await canDriverAccessDocument(req, doc))) {
+        return res.status(403).json({ error: 'Forbidden: You cannot download another driver document', code: 'FORBIDDEN' });
+      }
 
       const buf = Buffer.from(doc.dataBase64, 'base64');
       res.setHeader('Content-Type', normalizeDocumentMime(doc.mimeType));

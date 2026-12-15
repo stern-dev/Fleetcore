@@ -176,6 +176,7 @@ export function StatusText({ status }: { status?: string | null }) {
       'READY',
       'HEALTHY',
       'ACCEPTED',
+      'COMPLIANT',
     ].includes(norm)
   ) {
     tone = 'text-emerald-400 font-semibold';
@@ -197,6 +198,10 @@ export function StatusText({ status }: { status?: string | null }) {
       'NEAR LIMIT',
       'DEGRADED',
       'NOTICE',
+      'PENDING_REVIEW',
+      'PENDING REVIEW',
+      'CHANGES_REQUESTED',
+      'CHANGES REQUESTED',
     ].includes(norm)
   ) {
     tone = 'text-amber-400 font-semibold';

@@ -25,3 +25,25 @@ export function invalidateFleetOdometerQueries(qc: QueryClient) {
     qc.invalidateQueries({ queryKey: [key] });
   }
 }
+
+const COMPLIANCE_SYNC_QUERY_KEYS = [
+  'compliance-overview',
+  'compliance-asset',
+  'compliance-my-licence',
+  'vehicles',
+  'vehicles-dispatch',
+  'vehicle-detail',
+  'drivers',
+  'drivers-dispatch',
+  'driver-detail',
+  'documents',
+  'notifications-page',
+  'notifications-badge',
+  'dashboard-overview',
+] as const;
+
+export function invalidateComplianceQueries(qc: QueryClient) {
+  for (const key of COMPLIANCE_SYNC_QUERY_KEYS) {
+    qc.invalidateQueries({ queryKey: [key] });
+  }
+}

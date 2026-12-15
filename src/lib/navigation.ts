@@ -71,6 +71,18 @@ export function resolveEntityRoute(
         permission: 'billing:manage',
         permissionLabel: 'Billing & M-Pesa',
       };
+    case 'DOCUMENT':
+      return {
+        to: '/app/compliance',
+        permission: 'documents:read',
+        permissionLabel: 'Compliance Hub',
+      };
+    case 'COMPLIANCE_REVIEW':
+      return {
+        to: cleanId ? `/app/compliance?tab=queue&reviewId=${cleanId}` : '/app/compliance?tab=queue',
+        permission: 'documents:read',
+        permissionLabel: 'Compliance Hub',
+      };
     case 'ORGANIZATION':
       return {
         to: '/app/settings',

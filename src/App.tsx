@@ -45,6 +45,9 @@ const MaintenancePage = lazy(() =>
 const InspectionsPage = lazy(() =>
   import('./pages/MaintenanceInspectionsPage.tsx').then((m) => ({ default: m.InspectionsPage }))
 );
+const ComplianceHubPage = lazy(() =>
+  import('./pages/ComplianceHubPage.tsx').then((m) => ({ default: m.ComplianceHubPage }))
+);
 const AnalyticsPage = lazy(() =>
   import('./pages/AnalyticsReportsPage.tsx').then((m) => ({ default: m.AnalyticsPage }))
 );
@@ -157,6 +160,7 @@ export default function App() {
                     <Route path="expenses" element={<FuelExpensesPage />} />
                     <Route path="maintenance" element={<MaintenancePage />} />
                     <Route path="inspections" element={<InspectionsPage />} />
+                    <Route path="compliance" element={<ComplianceHubPage />} />
                     <Route path="analytics" element={<AnalyticsPage />} />
                     <Route path="reports" element={<ReportsDocumentsPage />} />
                     <Route path="notifications" element={<NotificationsPage />} />

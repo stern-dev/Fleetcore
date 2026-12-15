@@ -39,6 +39,7 @@ export type Permission =
   | 'reports:export'
   | 'documents:read'
   | 'documents:write'
+  | 'compliance:approve'
   | 'audit:read';
 
 export const ROLE_LABELS: Record<RoleKey, string> = {
@@ -93,6 +94,7 @@ const ALL_ORG_PERMISSIONS: Permission[] = [
   'reports:export',
   'documents:read',
   'documents:write',
+  'compliance:approve',
   'audit:read',
 ];
 
@@ -122,6 +124,7 @@ export const ROLE_PERMISSIONS: Record<RoleKey, Permission[]> = {
     'reports:export',
     'documents:read',
     'documents:write',
+    'compliance:approve',
   ],
   OPERATIONS_MANAGER: [
     'vehicles:read',
@@ -171,6 +174,7 @@ export const ROLE_PERMISSIONS: Record<RoleKey, Permission[]> = {
     'analytics:read',
     'documents:read',
     'documents:write',
+    'compliance:approve',
   ],
   DRIVER: [
     'vehicles:read',

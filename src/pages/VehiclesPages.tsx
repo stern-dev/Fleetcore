@@ -12,6 +12,7 @@ import {
   Copy,
   Cpu,
   Download,
+  FileCheck2,
   KeyRound,
   Play,
   Plus,
@@ -52,6 +53,15 @@ import {
 } from '../components/TelematicsComponents.tsx';
 import { ReceiptAttachmentViewer } from '../components/ReceiptAttachmentInput.tsx';
 import { ReceiptPreviewModal } from '../components/ReceiptPreviewModal.tsx';
+import {
+  ComplianceRenewalModal,
+  ComplianceReviewDecisionModal,
+  type ComplianceRenewalTarget,
+} from '../components/ComplianceModals.tsx';
+import type {
+  ComplianceOverviewResponse,
+  ComplianceReviewRecord,
+} from '../shared/compliance.ts';
 import { QueryErrorBanner } from '../components/ErrorBoundary.tsx';
 import {
   Button,
@@ -629,11 +639,19 @@ export function VehicleDetailsPage() {
   const [wsConnected, setWsConnected] = useState(false);
   const [revealedGatewayToken, setRevealedGatewayToken] = useState<string | null>(null);
   const [activeReceipt, setActiveReceipt] = useState<ReceiptDocument | null>(null);
+  const [renewalTarget, setRenewalTarget] = useState<ComplianceRenewalTarget | null>(null);
+  const [activeReview, setActiveReview] = useState<ComplianceReviewRecord | null>(null);
 
   const { data, isLoading, error, refetch } = useQuery({
     queryKey: ['vehicle-detail', activeOrg?.id, id],
     queryFn: () => apiFetch<any>(`/vehicles/${id}`),
     enabled: Boolean(activeOrg?.id && id),
+  });
+
+  const { data: complianceData } = useQuery({
+    queryKey: ['compliance-asset', activeOrg?.id, 'VEHICLE', id],
+    queryFn: () => apiFetch<ComplianceOverviewResponse>(`/compliance/asset/VEHICLE/${id}`),
+    enabled: Boolean(activeOrg?.id && id) && activeOrg?.role !== 'DRIVER',
   });
 
   const { data: driversData } = useQuery({
@@ -882,6 +900,103 @@ export function VehicleDetailsPage() {
         </GlassCard>
 
         <div className="lg:col-span-8 space-y-5">
+          {activeOrg?.role !== 'DRIVER' && (
+            <GlassCard className="space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <FileCheck2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                  <div>
+                    <h2 className="text-base font-bold text-white">Compliance &amp; Certificates</h2>
+                    <p className="text-xs text-slate-400">
+                      Insurance policy and NTSA annual inspection tracking · Approval auto-updates expiry dates
+                    </p>
+                  </div>
+                </div>
+                <Link
+                  to={`/app/compliance?q=${encodeURIComponent(v.registrationNumber)}`}
+                  className="text-xs font-semibold text-emerald-400 hover:text-emerald-300 hover:underline whitespace-nowrap shrink-0"
+                >
+                  Open Compliance Hub
+                </Link>
+              </div>
+              <div className="divide-y divide-white/10 text-xs">
+                {(complianceData?.obligations || []).map((ob) => {
+                  const displayStatus =
+                    ob.expiryStatus === 'VALID'
+                      ? 'COMPLIANT'
+                      : ob.expiryStatus === 'NONE'
+                        ? 'NOT_SET'
+                        : ob.expiryStatus;
+                  return (
+                    <div key={ob.key} className="py-2.5 flex flex-wrap items-center justify-between gap-3">
+                      <div className="min-w-0 space-y-0.5">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-semibold text-white">{ob.requirementLabel}</span>
+                          <StatusText status={displayStatus} />
+                          {ob.latestReview && (
+                            <span className="text-[11px] text-slate-400">
+                              · Review: <StatusText status={ob.latestReview.status} />
+                            </span>
+                          )}
+                        </div>
+                        <div className="text-slate-300 font-mono-tabular">
+                          Expiry: {ob.currentExpiryDate || 'Not set'} · {ob.expiryLabel}
+                          {ob.currentReference ? ` · Ref ${ob.currentReference}` : ''}
+                        </div>
+                        {ob.latestReview?.reviewerNotes && (
+                          <div className="text-[11px] text-amber-200/90">
+                            Reviewer note: {ob.latestReview.reviewerNotes}
+                          </div>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        {ob.openReview?.status === 'PENDING_REVIEW' ? (
+                          <Button
+                            size="sm"
+                            variant={can('compliance:approve') ? 'primary' : 'outline'}
+                            onClick={() => setActiveReview(ob.openReview)}
+                          >
+                            {can('compliance:approve') ? 'Review Renewal' : 'View Pending'}
+                          </Button>
+                        ) : (
+                          <>
+                            {ob.latestReview && (
+                              <Button size="sm" variant="ghost" onClick={() => setActiveReview(ob.latestReview)}>
+                                History
+                              </Button>
+                            )}
+                            {can('documents:write') && (
+                              <Button
+                                size="sm"
+                                variant={ob.expiryStatus === 'EXPIRED' ? 'danger' : 'outline'}
+                                onClick={() =>
+                                  setRenewalTarget({
+                                    assetType: 'VEHICLE',
+                                    assetId: v.id,
+                                    assetLabel: v.registrationNumber,
+                                    requirementType: ob.requirementType,
+                                    currentExpiryDate: ob.currentExpiryDate,
+                                    currentReference: ob.currentReference,
+                                    currentIssuer: ob.currentIssuer,
+                                  })
+                                }
+                              >
+                                {ob.openReview?.status === 'CHANGES_REQUESTED' ? 'Resubmit' : 'Submit Renewal'}
+                              </Button>
+                            )}
+                          </>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+                {!complianceData && (
+                  <div className="py-3 text-slate-400">Loading compliance records...</div>
+                )}
+              </div>
+            </GlassCard>
+          )}
+
           <GlassCard>
             <h2 className="text-base font-bold text-white mb-3">Driver Assignment History</h2>
             {!(data.assignments?.length) ? (
@@ -1468,6 +1583,21 @@ export function VehicleDetailsPage() {
       </Modal>
 
       <ReceiptPreviewModal receipt={activeReceipt} onClose={() => setActiveReceipt(null)} />
+      <ComplianceRenewalModal
+        open={Boolean(renewalTarget)}
+        onOpenChange={(open) => {
+          if (!open) setRenewalTarget(null);
+        }}
+        target={renewalTarget}
+      />
+      <ComplianceReviewDecisionModal
+        open={Boolean(activeReview)}
+        onOpenChange={(open) => {
+          if (!open) setActiveReview(null);
+        }}
+        review={activeReview}
+        canApprove={can('compliance:approve')}
+      />
     </div>
   );
 }

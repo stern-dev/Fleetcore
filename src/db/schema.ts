@@ -497,6 +497,46 @@ export const documents = pgTable('documents', {
   createdAt: timestamp('created_at').notNull().defaultNow(),
 });
 
+export const complianceReviews = pgTable(
+  'compliance_reviews',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    organizationId: uuid('organization_id')
+      .notNull()
+      .references(() => organizations.id, { onDelete: 'cascade' }),
+    assetType: text('asset_type').notNull(),
+    assetId: uuid('asset_id').notNull(),
+    requirementType: text('requirement_type').notNull(),
+    documentId: uuid('document_id').references(() => documents.id, { onDelete: 'set null' }),
+    status: text('status').notNull().default('PENDING_REVIEW'),
+    previousExpiryDate: text('previous_expiry_date'),
+    proposedExpiryDate: text('proposed_expiry_date').notNull(),
+    approvedExpiryDate: text('approved_expiry_date'),
+    referenceNumber: text('reference_number'),
+    issuerName: text('issuer_name'),
+    submissionNotes: text('submission_notes'),
+    submittedByUserId: integer('submitted_by_user_id').references(() => users.id, { onDelete: 'set null' }),
+    submittedByEmail: text('submitted_by_email'),
+    submittedByRole: text('submitted_by_role'),
+    submittedAt: timestamp('submitted_at').notNull().defaultNow(),
+    reviewerNotes: text('reviewer_notes'),
+    reviewedByUserId: integer('reviewed_by_user_id').references(() => users.id, { onDelete: 'set null' }),
+    reviewedByEmail: text('reviewed_by_email'),
+    reviewedAt: timestamp('reviewed_at'),
+    createdAt: timestamp('created_at').notNull().defaultNow(),
+    updatedAt: timestamp('updated_at').notNull().defaultNow(),
+  },
+  (table) => [
+    index('compliance_reviews_org_status_idx').on(table.organizationId, table.status, table.createdAt),
+    index('compliance_reviews_org_asset_idx').on(
+      table.organizationId,
+      table.assetType,
+      table.assetId,
+      table.requirementType
+    ),
+  ]
+);
+
 export const notifications = pgTable(
   'notifications',
   {
