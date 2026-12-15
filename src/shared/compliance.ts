@@ -407,3 +407,336 @@ export function buildComplianceOverview(params: {
     generatedAt: now.toISOString(),
   };
 }
+
+export interface ComplianceTurnaroundMetric {
+  requirementType: ComplianceRequirementType;
+  label: string;
+  shortLabel: string;
+  avgHours: number | null;
+  medianHours: number | null;
+  minHours: number | null;
+  maxHours: number | null;
+  completedCount: number;
+  approvedCount: number;
+  changesRequestedCount: number;
+  rejectedCount: number;
+}
+
+export interface ComplianceTurnaroundSummary {
+  avgHours: number | null;
+  medianHours: number | null;
+  minHours: number | null;
+  maxHours: number | null;
+  completedCount: number;
+  pendingCount: number;
+  approvedCount: number;
+  changesRequestedCount: number;
+  rejectedCount: number;
+  byRequirement: ComplianceTurnaroundMetric[];
+}
+
+export interface ComplianceClassRiskBucket {
+  key: string;
+  label: string;
+  groupType: 'VEHICLE_CLASS' | 'DRIVERS';
+  assetCount: number;
+  expired: number;
+  expiringSoon: number;
+  compliant: number;
+  notSet: number;
+  atRiskCount: number;
+  total: number;
+}
+
+export interface ComplianceAnalyticsSummary {
+  total: number;
+  expired: number;
+  expiringSoon: number;
+  compliant: number;
+  notSet: number;
+  atRiskCount: number;
+}
+
+export interface ComplianceAnalyticsResponse {
+  filters: {
+    vehicleId: string | null;
+    vehicleLabel: string | null;
+    from: string | null;
+    to: string | null;
+  };
+  turnaround: ComplianceTurnaroundSummary;
+  expiryRiskByClass: ComplianceClassRiskBucket[];
+  summary: ComplianceAnalyticsSummary;
+  generatedAt: string;
+}
+
+function roundHours(value: number): number {
+  return Math.round(value * 100) / 100;
+}
+
+function computeDurationStats(durations: number[]): {
+  avgHours: number | null;
+  medianHours: number | null;
+  minHours: number | null;
+  maxHours: number | null;
+} {
+  if (durations.length === 0) {
+    return { avgHours: null, medianHours: null, minHours: null, maxHours: null };
+  }
+  const sorted = [...durations].sort((a, b) => a - b);
+  const sum = sorted.reduce((acc, v) => acc + v, 0);
+  const mid = Math.floor(sorted.length / 2);
+  const median =
+    sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+  return {
+    avgHours: roundHours(sum / sorted.length),
+    medianHours: roundHours(median),
+    minHours: roundHours(sorted[0]),
+    maxHours: roundHours(sorted[sorted.length - 1]),
+  };
+}
+
+export function formatTurnaroundDuration(hours: number | null | undefined): string {
+  if (hours === null || hours === undefined || !Number.isFinite(hours) || hours < 0) {
+    return '—';
+  }
+  if (hours < 1) {
+    const mins = Math.max(1, Math.round(hours * 60));
+    return `${mins} min`;
+  }
+  if (hours < 48) {
+    const rounded = Number(hours.toFixed(1));
+    return `${rounded} ${rounded === 1 ? 'hr' : 'hrs'}`;
+  }
+  const days = Number((hours / 24).toFixed(1));
+  return `${days} ${days === 1 ? 'day' : 'days'}`;
+}
+
+export function buildComplianceAnalytics(params: {
+  vehicles: Array<{
+    id: string;
+    registrationNumber?: string | null;
+    category?: string | null;
+    insuranceExpiry?: string | null;
+    ntsaInspectionExpiry?: string | null;
+  }>;
+  drivers: Array<{
+    id: string;
+    licenceExpiry?: string | null;
+  }>;
+  reviews: Array<{
+    assetType: string;
+    assetId: string;
+    requirementType: string;
+    status: string;
+    submittedAt: Date | string;
+    reviewedAt: Date | string | null;
+  }>;
+  filters?: {
+    vehicleId?: string | null;
+    vehicleLabel?: string | null;
+    from?: string | null;
+    to?: string | null;
+  };
+  now?: Date;
+}): ComplianceAnalyticsResponse {
+  const now = params.now || new Date();
+  const vehicleIdFilter = (params.filters?.vehicleId || '').trim() || null;
+  const fromFilter = (params.filters?.from || '').trim() || null;
+  const toFilter = (params.filters?.to || '').trim() || null;
+
+  const scopedVehicles = vehicleIdFilter
+    ? params.vehicles.filter((v) => v.id === vehicleIdFilter)
+    : params.vehicles;
+  const scopedDrivers = vehicleIdFilter ? [] : params.drivers;
+
+  const matchedVehicleLabel =
+    params.filters?.vehicleLabel ||
+    (vehicleIdFilter ? scopedVehicles[0]?.registrationNumber || null : null);
+
+  // 1. Expiry risk distribution across vehicle classes + dedicated Drivers bar
+  const classMap = new Map<string, ComplianceClassRiskBucket>();
+
+  const recordStatus = (bucket: ComplianceClassRiskBucket, status: DocumentExpiryStatus) => {
+    if (status === 'EXPIRED') bucket.expired += 1;
+    else if (status === 'EXPIRING_SOON') bucket.expiringSoon += 1;
+    else if (status === 'VALID') bucket.compliant += 1;
+    else bucket.notSet += 1;
+    bucket.total += 1;
+    bucket.atRiskCount = bucket.expired + bucket.expiringSoon;
+  };
+
+  for (const v of scopedVehicles) {
+    const classLabel = (v.category || '').trim() || 'Uncategorized';
+    let bucket = classMap.get(classLabel);
+    if (!bucket) {
+      bucket = {
+        key: `CLASS:${classLabel}`,
+        label: classLabel,
+        groupType: 'VEHICLE_CLASS',
+        assetCount: 0,
+        expired: 0,
+        expiringSoon: 0,
+        compliant: 0,
+        notSet: 0,
+        atRiskCount: 0,
+        total: 0,
+      };
+      classMap.set(classLabel, bucket);
+    }
+    bucket.assetCount += 1;
+    recordStatus(
+      bucket,
+      evaluateDocumentExpiry(v.insuranceExpiry, now, COMPLIANCE_WARNING_WINDOW_DAYS).status
+    );
+    recordStatus(
+      bucket,
+      evaluateDocumentExpiry(v.ntsaInspectionExpiry, now, COMPLIANCE_WARNING_WINDOW_DAYS).status
+    );
+  }
+
+  const expiryRiskByClass = Array.from(classMap.values()).sort((a, b) => {
+    if (b.expired !== a.expired) return b.expired - a.expired;
+    if (b.expiringSoon !== a.expiringSoon) return b.expiringSoon - a.expiringSoon;
+    if (b.total !== a.total) return b.total - a.total;
+    return a.label.localeCompare(b.label);
+  });
+
+  if (!vehicleIdFilter && scopedDrivers.length > 0) {
+    const driversBucket: ComplianceClassRiskBucket = {
+      key: 'DRIVERS',
+      label: 'Drivers',
+      groupType: 'DRIVERS',
+      assetCount: scopedDrivers.length,
+      expired: 0,
+      expiringSoon: 0,
+      compliant: 0,
+      notSet: 0,
+      atRiskCount: 0,
+      total: 0,
+    };
+    for (const d of scopedDrivers) {
+      recordStatus(
+        driversBucket,
+        evaluateDocumentExpiry(d.licenceExpiry, now, COMPLIANCE_WARNING_WINDOW_DAYS).status
+      );
+    }
+    expiryRiskByClass.push(driversBucket);
+  }
+
+  const summary: ComplianceAnalyticsSummary = expiryRiskByClass.reduce(
+    (acc, b) => {
+      acc.total += b.total;
+      acc.expired += b.expired;
+      acc.expiringSoon += b.expiringSoon;
+      acc.compliant += b.compliant;
+      acc.notSet += b.notSet;
+      acc.atRiskCount += b.atRiskCount;
+      return acc;
+    },
+    { total: 0, expired: 0, expiringSoon: 0, compliant: 0, notSet: 0, atRiskCount: 0 }
+  );
+
+  // 2. Renewal turnaround time stats (avg & median in hours across completed reviews)
+  const durationsByReq = new Map<
+    ComplianceRequirementType,
+    {
+      hours: number[];
+      approvedCount: number;
+      changesRequestedCount: number;
+      rejectedCount: number;
+    }
+  >();
+  for (const reqType of COMPLIANCE_REQUIREMENT_TYPES) {
+    durationsByReq.set(reqType, {
+      hours: [],
+      approvedCount: 0,
+      changesRequestedCount: 0,
+      rejectedCount: 0,
+    });
+  }
+
+  const allDurations: number[] = [];
+  let pendingCount = 0;
+  let approvedCount = 0;
+  let changesRequestedCount = 0;
+  let rejectedCount = 0;
+
+  for (const rev of params.reviews) {
+    if (vehicleIdFilter && (rev.assetType !== 'VEHICLE' || rev.assetId !== vehicleIdFilter)) {
+      continue;
+    }
+    if (rev.status === 'PENDING_REVIEW') {
+      pendingCount += 1;
+      continue;
+    }
+    if (!rev.reviewedAt) continue;
+
+    const submittedMs = new Date(rev.submittedAt).getTime();
+    const reviewedMs = new Date(rev.reviewedAt).getTime();
+    if (!Number.isFinite(submittedMs) || !Number.isFinite(reviewedMs) || reviewedMs < submittedMs) {
+      continue;
+    }
+
+    const reviewedIsoDay = new Date(reviewedMs).toISOString().slice(0, 10);
+    if (fromFilter && reviewedIsoDay < fromFilter) continue;
+    if (toFilter && reviewedIsoDay > toFilter) continue;
+
+    const elapsedHours = (reviewedMs - submittedMs) / 3_600_000;
+    const reqKey = rev.requirementType as ComplianceRequirementType;
+    const reqEntry = durationsByReq.get(reqKey);
+    if (!reqEntry) continue;
+
+    allDurations.push(elapsedHours);
+    reqEntry.hours.push(elapsedHours);
+
+    if (rev.status === 'APPROVED') {
+      approvedCount += 1;
+      reqEntry.approvedCount += 1;
+    } else if (rev.status === 'CHANGES_REQUESTED') {
+      changesRequestedCount += 1;
+      reqEntry.changesRequestedCount += 1;
+    } else if (rev.status === 'REJECTED') {
+      rejectedCount += 1;
+      reqEntry.rejectedCount += 1;
+    }
+  }
+
+  const overallStats = computeDurationStats(allDurations);
+  const byRequirement: ComplianceTurnaroundMetric[] = COMPLIANCE_REQUIREMENT_TYPES.map((reqType) => {
+    const meta = COMPLIANCE_REQUIREMENT_META[reqType];
+    const entry = durationsByReq.get(reqType)!;
+    const stats = computeDurationStats(entry.hours);
+    return {
+      requirementType: reqType,
+      label: meta.label,
+      shortLabel: meta.shortLabel,
+      ...stats,
+      completedCount: entry.hours.length,
+      approvedCount: entry.approvedCount,
+      changesRequestedCount: entry.changesRequestedCount,
+      rejectedCount: entry.rejectedCount,
+    };
+  });
+
+  return {
+    filters: {
+      vehicleId: vehicleIdFilter,
+      vehicleLabel: matchedVehicleLabel,
+      from: fromFilter,
+      to: toFilter,
+    },
+    turnaround: {
+      ...overallStats,
+      completedCount: allDurations.length,
+      pendingCount,
+      approvedCount,
+      changesRequestedCount,
+      rejectedCount,
+      byRequirement,
+    },
+    expiryRiskByClass,
+    summary,
+    generatedAt: now.toISOString(),
+  };
+}

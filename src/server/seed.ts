@@ -1,7 +1,8 @@
-import { eq } from 'drizzle-orm';
+import { and, eq, inArray } from 'drizzle-orm';
 import { db } from '../db/index.ts';
 import {
   auditLogs,
+  complianceReviews,
   departments,
   drivers,
   expenses,
@@ -31,6 +32,7 @@ import { buildCatalogScopeKey, KENYAN_LOGISTICS_CATALOG } from '../shared/vehicl
 let plansSeedPromise: Promise<void> | null = null;
 let catalogSeedPromise: Promise<void> | null = null;
 let demoSeedPromise: Promise<string> | null = null;
+const demoComplianceSeedPromises = new Map<string, Promise<void>>();
 
 export const DEMO_ORG_SLUG = 'savanna-freight-kenya';
 
@@ -187,6 +189,7 @@ export async function ensureDemoWorkspaceSeeded(): Promise<string> {
         .limit(1);
 
       if (existingOrg) {
+        await ensureDemoComplianceReviewsSeeded(existingOrg.id);
         return existingOrg.id;
       }
 
@@ -1193,9 +1196,217 @@ export async function ensureDemoWorkspaceSeeded(): Promise<string> {
         },
       ]);
 
+      await ensureDemoComplianceReviewsSeeded(org.id);
       return org.id;
     })();
   }
 
   return demoSeedPromise;
+}
+
+export async function ensureDemoComplianceReviewsSeeded(organizationId: string): Promise<void> {
+  const inFlight = demoComplianceSeedPromises.get(organizationId);
+  if (inFlight) return inFlight;
+
+  const task = (async () => {
+    try {
+      const [org] = await db
+        .select({ id: organizations.id, isDemo: organizations.isDemo })
+        .from(organizations)
+        .where(eq(organizations.id, organizationId))
+        .limit(1);
+
+      if (!org || !org.isDemo) return;
+
+      const existing = await db
+        .select({ id: complianceReviews.id })
+        .from(complianceReviews)
+        .where(eq(complianceReviews.organizationId, organizationId))
+        .limit(1);
+
+      if (existing.length > 0) return;
+
+      const [orgVehicles, orgDrivers, demoUsers] = await Promise.all([
+        db
+          .select({
+            id: vehicles.id,
+            registrationNumber: vehicles.registrationNumber,
+            insuranceExpiry: vehicles.insuranceExpiry,
+            insurancePolicyNo: vehicles.insurancePolicyNo,
+            insuranceProvider: vehicles.insuranceProvider,
+            ntsaInspectionExpiry: vehicles.ntsaInspectionExpiry,
+          })
+          .from(vehicles)
+          .where(and(eq(vehicles.organizationId, organizationId), eq(vehicles.isArchived, false))),
+        db
+          .select({
+            id: drivers.id,
+            fullName: drivers.fullName,
+            licenceNumber: drivers.licenceNumber,
+            licenceExpiry: drivers.licenceExpiry,
+          })
+          .from(drivers)
+          .where(eq(drivers.organizationId, organizationId)),
+        db
+          .select({ id: users.id, uid: users.uid, email: users.email })
+          .from(users)
+          .where(
+            inArray(users.uid, [
+              DEMO_ROLE_USERS.ORGANIZATION_OWNER.uid,
+              DEMO_ROLE_USERS.FLEET_MANAGER.uid,
+              DEMO_ROLE_USERS.MAINTENANCE_OFFICER.uid,
+              DEMO_ROLE_USERS.DRIVER.uid,
+            ])
+          ),
+      ]);
+
+      if (orgVehicles.length === 0 && orgDrivers.length === 0) return;
+
+      const userByUid = new Map(demoUsers.map((u) => [u.uid, u]));
+      const fleetMgr = userByUid.get(DEMO_ROLE_USERS.FLEET_MANAGER.uid);
+      const maintOff = userByUid.get(DEMO_ROLE_USERS.MAINTENANCE_OFFICER.uid);
+      const owner = userByUid.get(DEMO_ROLE_USERS.ORGANIZATION_OWNER.uid);
+      const driverUser = userByUid.get(DEMO_ROLE_USERS.DRIVER.uid);
+
+      const nowMs = Date.now();
+      const HOUR = 3_600_000;
+      const DAY = 24 * HOUR;
+      const shiftYear = (iso: string | null | undefined, deltaYears: number) => {
+        if (!iso || !/^\d{4}-\d{2}-\d{2}$/.test(iso)) return null;
+        const yr = Number(iso.slice(0, 4)) + deltaYears;
+        return `${yr}${iso.slice(4)}`;
+      };
+      const makeWindow = (daysAgoReviewed: number, durationHours: number) => {
+        const reviewedAt = new Date(nowMs - daysAgoReviewed * DAY);
+        const submittedAt = new Date(reviewedAt.getTime() - durationHours * HOUR);
+        return { submittedAt, reviewedAt };
+      };
+
+      const rows: Array<typeof complianceReviews.$inferInsert> = [];
+      const vAt = (idx: number) => orgVehicles[idx % orgVehicles.length];
+      const dAt = (idx: number) => orgDrivers[idx % orgDrivers.length];
+
+      if (orgVehicles.length > 0) {
+        const insSeeds = [
+          { idx: 0, daysAgo: 48, hours: 6.5, status: 'APPROVED', note: 'Comprehensive cover verified with underwriter schedule.' },
+          { idx: 1, daysAgo: 34, hours: 31.5, status: 'CHANGES_REQUESTED', note: 'Schedule page missing stamp; requested updated broker PDF.' },
+          { idx: 2, daysAgo: 21, hours: 18.0, status: 'APPROVED', note: 'Sticker serial confirmed on AKI portal.' },
+          { idx: 3, daysAgo: 9, hours: 42.0, status: 'APPROVED', note: 'Fleet renewal endorsed after payment receipt confirmation.' },
+        ];
+        for (const s of insSeeds) {
+          const v = vAt(s.idx);
+          const { submittedAt, reviewedAt } = makeWindow(s.daysAgo, s.hours);
+          const targetExpiry = v.insuranceExpiry || new Date(nowMs + 180 * DAY).toISOString().slice(0, 10);
+          rows.push({
+            organizationId,
+            assetType: 'VEHICLE',
+            assetId: v.id,
+            requirementType: 'VEHICLE_INSURANCE',
+            status: s.status,
+            previousExpiryDate: shiftYear(targetExpiry, -1),
+            proposedExpiryDate: targetExpiry,
+            approvedExpiryDate: s.status === 'APPROVED' ? targetExpiry : null,
+            referenceNumber: v.insurancePolicyNo || `POL-KE-${v.registrationNumber.replace(/\s+/g, '')}`,
+            issuerName: v.insuranceProvider || 'Jubilee Insurance',
+            submissionNotes: 'Annual policy renewal packet uploaded for verification.',
+            submittedByUserId: maintOff?.id ?? fleetMgr?.id ?? null,
+            submittedByEmail: maintOff?.email ?? DEMO_ROLE_USERS.MAINTENANCE_OFFICER.email,
+            submittedByRole: 'MAINTENANCE_OFFICER',
+            submittedAt,
+            reviewerNotes: s.note,
+            reviewedByUserId: fleetMgr?.id ?? owner?.id ?? null,
+            reviewedByEmail: fleetMgr?.email ?? DEMO_ROLE_USERS.FLEET_MANAGER.email,
+            reviewedAt,
+            createdAt: submittedAt,
+            updatedAt: reviewedAt,
+          });
+        }
+
+        const ntsaSeeds = [
+          { idx: 0, daysAgo: 41, hours: 4.0, status: 'APPROVED', note: 'NTSA Likoni Road inspection pass certificate verified.' },
+          { idx: 2, daysAgo: 26, hours: 22.0, status: 'REJECTED', note: 'Certificate showed prior registration copy; awaiting fresh scan.' },
+          { idx: 4, daysAgo: 12, hours: 11.5, status: 'APPROVED', note: 'Brake and emissions checks cleared; sticker matched.' },
+        ];
+        for (const s of ntsaSeeds) {
+          const v = vAt(s.idx);
+          const { submittedAt, reviewedAt } = makeWindow(s.daysAgo, s.hours);
+          const targetExpiry = v.ntsaInspectionExpiry || new Date(nowMs + 210 * DAY).toISOString().slice(0, 10);
+          rows.push({
+            organizationId,
+            assetType: 'VEHICLE',
+            assetId: v.id,
+            requirementType: 'NTSA_INSPECTION',
+            status: s.status,
+            previousExpiryDate: shiftYear(targetExpiry, -1),
+            proposedExpiryDate: targetExpiry,
+            approvedExpiryDate: s.status === 'APPROVED' ? targetExpiry : null,
+            referenceNumber: `NTSA-MV-${440100 + s.daysAgo * 13}`,
+            issuerName: 'NTSA',
+            submissionNotes: 'Completed motor vehicle inspection certificate attached.',
+            submittedByUserId: maintOff?.id ?? fleetMgr?.id ?? null,
+            submittedByEmail: maintOff?.email ?? DEMO_ROLE_USERS.MAINTENANCE_OFFICER.email,
+            submittedByRole: 'MAINTENANCE_OFFICER',
+            submittedAt,
+            reviewerNotes: s.note,
+            reviewedByUserId: owner?.id ?? fleetMgr?.id ?? null,
+            reviewedByEmail: owner?.email ?? DEMO_ROLE_USERS.ORGANIZATION_OWNER.email,
+            reviewedAt,
+            createdAt: submittedAt,
+            updatedAt: reviewedAt,
+          });
+        }
+      }
+
+      if (orgDrivers.length > 0) {
+        const licSeeds = [
+          { idx: 0, daysAgo: 37, hours: 3.0, status: 'APPROVED', selfService: true, note: 'Smart DL front and back verified against TIMS record.' },
+          { idx: 1, daysAgo: 19, hours: 28.0, status: 'CHANGES_REQUESTED', selfService: false, note: 'Photo glare obscured expiry date; please upload sharper scan.' },
+          { idx: 2, daysAgo: 6, hours: 9.5, status: 'APPROVED', selfService: true, note: 'Renewed Class BCE licence confirmed valid.' },
+        ];
+        for (const s of licSeeds) {
+          const drv = dAt(s.idx);
+          const { submittedAt, reviewedAt } = makeWindow(s.daysAgo, s.hours);
+          const targetExpiry = drv.licenceExpiry || new Date(nowMs + 300 * DAY).toISOString().slice(0, 10);
+          rows.push({
+            organizationId,
+            assetType: 'DRIVER',
+            assetId: drv.id,
+            requirementType: 'DRIVER_LICENCE',
+            status: s.status,
+            previousExpiryDate: shiftYear(targetExpiry, -3),
+            proposedExpiryDate: targetExpiry,
+            approvedExpiryDate: s.status === 'APPROVED' ? targetExpiry : null,
+            referenceNumber: drv.licenceNumber,
+            issuerName: 'NTSA',
+            submissionNotes: s.selfService
+              ? 'Uploaded renewed smart driving licence via Driver Portal.'
+              : 'Submitted copy from driver onboarding folder.',
+            submittedByUserId: s.selfService ? (driverUser?.id ?? null) : (fleetMgr?.id ?? null),
+            submittedByEmail: s.selfService
+              ? (driverUser?.email ?? DEMO_ROLE_USERS.DRIVER.email)
+              : (fleetMgr?.email ?? DEMO_ROLE_USERS.FLEET_MANAGER.email),
+            submittedByRole: s.selfService ? 'DRIVER' : 'FLEET_MANAGER',
+            submittedAt,
+            reviewerNotes: s.note,
+            reviewedByUserId: fleetMgr?.id ?? owner?.id ?? null,
+            reviewedByEmail: fleetMgr?.email ?? DEMO_ROLE_USERS.FLEET_MANAGER.email,
+            reviewedAt,
+            createdAt: submittedAt,
+            updatedAt: reviewedAt,
+          });
+        }
+      }
+
+      if (rows.length > 0) {
+        await db.insert(complianceReviews).values(rows);
+      }
+    } catch (error) {
+      console.error('Seed demo compliance reviews failed:', error);
+    } finally {
+      demoComplianceSeedPromises.delete(organizationId);
+    }
+  })();
+
+  demoComplianceSeedPromises.set(organizationId, task);
+  return task;
 }

@@ -28,6 +28,7 @@ export function invalidateFleetOdometerQueries(qc: QueryClient) {
 
 const COMPLIANCE_SYNC_QUERY_KEYS = [
   'compliance-overview',
+  'compliance-analytics',
   'compliance-asset',
   'compliance-my-licence',
   'vehicles',

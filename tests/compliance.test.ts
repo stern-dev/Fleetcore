@@ -3,9 +3,11 @@ import {
   COMPLIANCE_OVERRIDE_MIN_REASON_LENGTH,
   COMPLIANCE_WARNING_WINDOW_DAYS,
   buildComplianceAlertDedupKey,
+  buildComplianceAnalytics,
   buildComplianceOverview,
   canReviewTransitionTo,
   classifyExpiryAlertStage,
+  formatTurnaroundDuration,
   isRequirementValidForAsset,
   requiresReviewerNote,
   validateDispatchOverride,
@@ -270,3 +272,236 @@ describe('RBAC, schema, RLS, indexes, and notification routing', () => {
     });
   });
 });
+
+describe('Compliance analytics formatting & aggregation', () => {
+  it('formats turnaround durations cleanly across empty, minute, hour, and day ranges', () => {
+    expect(formatTurnaroundDuration(null)).toBe('—');
+    expect(formatTurnaroundDuration(undefined)).toBe('—');
+    expect(formatTurnaroundDuration(-2)).toBe('—');
+    expect(formatTurnaroundDuration(Number.NaN)).toBe('—');
+    expect(formatTurnaroundDuration(0.5)).toBe('30 min');
+    expect(formatTurnaroundDuration(1)).toBe('1 hr');
+    expect(formatTurnaroundDuration(14.25)).toBe('14.3 hrs');
+    expect(formatTurnaroundDuration(48)).toBe('2 days');
+    expect(formatTurnaroundDuration(60)).toBe('2.5 days');
+  });
+
+  const sampleVehicles = [
+    {
+      id: 'v-1',
+      registrationNumber: 'KDK 100A',
+      category: 'Cargo Truck',
+      insuranceExpiry: '2026-12-01', // expired
+      ntsaInspectionExpiry: '2026-12-25', // expiringSoon
+    },
+    {
+      id: 'v-2',
+      registrationNumber: 'KDK 200B',
+      category: 'Delivery Van',
+      insuranceExpiry: '2027-06-01', // valid
+      ntsaInspectionExpiry: '2026-12-28', // expiringSoon
+    },
+    {
+      id: 'v-3',
+      registrationNumber: 'KDK 300C',
+      category: '   ', // Uncategorized
+      insuranceExpiry: '2027-09-01', // valid
+      ntsaInspectionExpiry: null, // notSet
+    },
+    {
+      id: 'v-4',
+      registrationNumber: 'KDK 400D',
+      category: 'Cargo Truck',
+      insuranceExpiry: '2027-05-01', // valid
+      ntsaInspectionExpiry: '2027-05-15', // valid
+    },
+  ];
+
+  const sampleDrivers = [
+    { id: 'd-1', licenceExpiry: '2026-12-02' }, // expired
+    { id: 'd-2', licenceExpiry: '2027-08-01' }, // valid
+  ];
+
+  const sampleReviews = [
+    // Insurance (odd count = 3): 4h, 10h, 22h -> avg 12, median 10
+    {
+      assetType: 'VEHICLE',
+      assetId: 'v-1',
+      requirementType: 'VEHICLE_INSURANCE',
+      status: 'APPROVED',
+      submittedAt: '2026-11-10T08:00:00Z',
+      reviewedAt: '2026-11-10T12:00:00Z',
+    },
+    {
+      assetType: 'VEHICLE',
+      assetId: 'v-2',
+      requirementType: 'VEHICLE_INSURANCE',
+      status: 'CHANGES_REQUESTED',
+      submittedAt: '2026-12-01T08:00:00Z',
+      reviewedAt: '2026-12-01T18:00:00Z',
+    },
+    {
+      assetType: 'VEHICLE',
+      assetId: 'v-1',
+      requirementType: 'VEHICLE_INSURANCE',
+      status: 'REJECTED',
+      submittedAt: '2026-12-05T00:00:00Z',
+      reviewedAt: '2026-12-05T22:00:00Z',
+    },
+    // NTSA Inspection (even count = 2): 6h, 18h -> avg 12, median 12
+    {
+      assetType: 'VEHICLE',
+      assetId: 'v-1',
+      requirementType: 'NTSA_INSPECTION',
+      status: 'APPROVED',
+      submittedAt: '2026-12-02T06:00:00Z',
+      reviewedAt: '2026-12-02T12:00:00Z',
+    },
+    {
+      assetType: 'VEHICLE',
+      assetId: 'v-3',
+      requirementType: 'NTSA_INSPECTION',
+      status: 'APPROVED',
+      submittedAt: '2026-12-03T00:00:00Z',
+      reviewedAt: '2026-12-03T18:00:00Z',
+    },
+    // Driver licence (1 review): 12h
+    {
+      assetType: 'DRIVER',
+      assetId: 'd-1',
+      requirementType: 'DRIVER_LICENCE',
+      status: 'APPROVED',
+      submittedAt: '2026-12-04T00:00:00Z',
+      reviewedAt: '2026-12-04T12:00:00Z',
+    },
+    // Pending review (counted in pendingCount, excluded from turnaround)
+    {
+      assetType: 'VEHICLE',
+      assetId: 'v-1',
+      requirementType: 'VEHICLE_INSURANCE',
+      status: 'PENDING_REVIEW',
+      submittedAt: '2026-12-14T10:00:00Z',
+      reviewedAt: null,
+    },
+    // Inverted timestamp (ignored)
+    {
+      assetType: 'VEHICLE',
+      assetId: 'v-2',
+      requirementType: 'NTSA_INSPECTION',
+      status: 'APPROVED',
+      submittedAt: '2026-12-10T10:00:00Z',
+      reviewedAt: '2026-12-10T08:00:00Z',
+    },
+  ];
+
+  it('computes odd/even medians, averages, min/max, decision counts, and urgency-sorted risk buckets', () => {
+    const result = buildComplianceAnalytics({
+      vehicles: sampleVehicles,
+      drivers: sampleDrivers,
+      reviews: sampleReviews,
+      now: NOW,
+    });
+
+    // Overall sorted: [4, 6, 10, 12, 18, 22] -> avg 12, median 11, min 4, max 22
+    expect(result.turnaround).toMatchObject({
+      completedCount: 6,
+      pendingCount: 1,
+      approvedCount: 4,
+      changesRequestedCount: 1,
+      rejectedCount: 1,
+      avgHours: 12,
+      medianHours: 11,
+      minHours: 4,
+      maxHours: 22,
+    });
+
+    const ins = result.turnaround.byRequirement.find((r) => r.requirementType === 'VEHICLE_INSURANCE');
+    const ntsa = result.turnaround.byRequirement.find((r) => r.requirementType === 'NTSA_INSPECTION');
+    const lic = result.turnaround.byRequirement.find((r) => r.requirementType === 'DRIVER_LICENCE');
+    expect(ins).toMatchObject({ completedCount: 3, avgHours: 12, medianHours: 10, minHours: 4, maxHours: 22 });
+    expect(ntsa).toMatchObject({ completedCount: 2, avgHours: 12, medianHours: 12, minHours: 6, maxHours: 18 });
+    expect(lic).toMatchObject({ completedCount: 1, avgHours: 12, medianHours: 12 });
+
+    // Vehicle classes sorted by expired DESC, expiringSoon DESC, total DESC, label ASC; Drivers appended last
+    expect(result.expiryRiskByClass.map((b) => b.label)).toEqual([
+      'Cargo Truck',
+      'Delivery Van',
+      'Uncategorized',
+      'Drivers',
+    ]);
+    expect(result.expiryRiskByClass[0]).toMatchObject({
+      assetCount: 2,
+      expired: 1,
+      expiringSoon: 1,
+      compliant: 2,
+      notSet: 0,
+      atRiskCount: 2,
+      total: 4,
+    });
+    expect(result.expiryRiskByClass[2]).toMatchObject({
+      label: 'Uncategorized',
+      compliant: 1,
+      notSet: 1,
+      total: 2,
+    });
+    expect(result.expiryRiskByClass[3]).toMatchObject({
+      groupType: 'DRIVERS',
+      assetCount: 2,
+      expired: 1,
+      compliant: 1,
+      total: 2,
+    });
+    expect(result.summary).toEqual({
+      total: 10,
+      expired: 2,
+      expiringSoon: 2,
+      compliant: 5,
+      notSet: 1,
+      atRiskCount: 4,
+    });
+  });
+
+  it('filters turnaround metrics by from/to dates while keeping expiry risk distribution live', () => {
+    const result = buildComplianceAnalytics({
+      vehicles: sampleVehicles,
+      drivers: sampleDrivers,
+      reviews: sampleReviews,
+      filters: { from: '2026-12-01', to: '2026-12-03' },
+      now: NOW,
+    });
+
+    // Only reviews on Dec 1 (10h), Dec 2 (6h), Dec 3 (18h)
+    expect(result.turnaround.completedCount).toBe(3);
+    expect(result.turnaround.medianHours).toBe(10);
+    expect(result.turnaround.avgHours).toBe(11.33);
+    // Expiry risk remains current across all 10 active obligations
+    expect(result.summary.total).toBe(10);
+    expect(result.expiryRiskByClass).toHaveLength(4);
+  });
+
+  it('scopes both turnaround reviews and expiry risk to a single vehicle and omits Drivers bar', () => {
+    const result = buildComplianceAnalytics({
+      vehicles: sampleVehicles,
+      drivers: sampleDrivers,
+      reviews: sampleReviews,
+      filters: { vehicleId: 'v-1' },
+      now: NOW,
+    });
+
+    expect(result.filters.vehicleLabel).toBe('KDK 100A');
+    // v-1 reviews: 4h, 22h, 6h -> sorted [4, 6, 22], avg 10.67, median 6 + 1 pending
+    expect(result.turnaround.completedCount).toBe(3);
+    expect(result.turnaround.pendingCount).toBe(1);
+    expect(result.turnaround.medianHours).toBe(6);
+    expect(result.expiryRiskByClass).toHaveLength(1);
+    expect(result.expiryRiskByClass[0]).toMatchObject({
+      label: 'Cargo Truck',
+      assetCount: 1,
+      expired: 1,
+      expiringSoon: 1,
+      total: 2,
+    });
+    expect(result.summary.total).toBe(2);
+  });
+});
+

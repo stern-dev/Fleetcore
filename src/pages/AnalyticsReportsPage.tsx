@@ -15,6 +15,7 @@ import {
 } from '../shared/documents.ts';
 import { formatMoney } from '../shared/rbac.ts';
 import { Button, EmptyState, FieldLabel, GlassCard, Input, Modal, SelectInput } from '../components/ui/primitives.tsx';
+import { ComplianceAnalyticsCard } from '../components/ComplianceAnalyticsCard.tsx';
 
 const CHART_TOOLTIP_STYLE = {
   backgroundColor: 'rgba(10, 19, 36, 0.94)',
@@ -100,7 +101,7 @@ export function AnalyticsPage() {
       <div>
         <h1 className="text-2xl font-bold text-white font-display">Analytics &amp; Business Intelligence</h1>
         <p className="text-xs text-slate-300 mt-0.5">
-          Real PostgreSQL aggregations across cost per kilometre, fuel efficiency, downtime, and driver performance
+          Real PostgreSQL aggregations across cost per kilometre, fuel efficiency, downtime, compliance turnaround, and driver performance
         </p>
       </div>
 
@@ -218,6 +219,17 @@ export function AnalyticsPage() {
               </div>
             </GlassCard>
           </div>
+
+          <ComplianceAnalyticsCard
+            vehicleId={vehicleId}
+            from={from}
+            to={to}
+            selectedVehicleLabel={
+              vehicleId
+                ? (vehData?.vehicles || []).find((v) => v.id === vehicleId)?.registrationNumber
+                : undefined
+            }
+          />
 
           <GlassCard>
             <h2 className="text-base font-bold text-white mb-3">Driver Performance Leaderboard</h2>

@@ -11,6 +11,7 @@ import {
 } from '../auth.ts';
 import { createNotificationIfNew, recordAuditLog } from '../audit.ts';
 import { broadcastToOrganization } from '../ws.ts';
+import { ensureDemoComplianceReviewsSeeded } from '../seed.ts';
 import { hasPermission } from '../../shared/rbac.ts';
 import {
   evaluateDocumentExpiry,
@@ -23,6 +24,7 @@ import {
   COMPLIANCE_DECISIONS,
   COMPLIANCE_REQUIREMENT_TYPES,
   COMPLIANCE_WARNING_WINDOW_DAYS,
+  buildComplianceAnalytics,
   buildComplianceOverview,
   canReviewTransitionTo,
   getRequirementMeta,
@@ -1061,3 +1063,103 @@ complianceRouter.post(
     }
   }
 );
+
+// GET /analytics/compliance — Renewal turnaround times & expiry risk distribution across vehicle classes
+complianceRouter.get(
+  '/analytics/compliance',
+  requireAuth,
+  requireOrgContext,
+  requirePermission('analytics:read'),
+  async (req: AuthRequest, res) => {
+    if (req.orgContext!.role === 'DRIVER') {
+      return res.status(403).json({
+        error: 'Drivers do not have access to organization compliance analytics.',
+        code: 'FORBIDDEN',
+      });
+    }
+
+    const rawVehicleId = req.query.vehicleId;
+    const rawFrom = req.query.from;
+    const rawTo = req.query.to;
+
+    if (
+      (rawVehicleId !== undefined && typeof rawVehicleId !== 'string') ||
+      (rawFrom !== undefined && typeof rawFrom !== 'string') ||
+      (rawTo !== undefined && typeof rawTo !== 'string')
+    ) {
+      return res.status(400).json({ error: 'Invalid query parameters.', code: 'VALIDATION_ERROR' });
+    }
+
+    const vehicleId = typeof rawVehicleId === 'string' ? rawVehicleId.trim() : '';
+    const from = typeof rawFrom === 'string' ? rawFrom.trim() : '';
+    const to = typeof rawTo === 'string' ? rawTo.trim() : '';
+
+    if (vehicleId && !isUuid(vehicleId)) {
+      return res.status(400).json({ error: 'Invalid vehicle identifier.', code: 'VALIDATION_ERROR' });
+    }
+    if (from && !isIsoDateString(from)) {
+      return res.status(400).json({ error: 'Invalid from date. Expected YYYY-MM-DD.', code: 'VALIDATION_ERROR' });
+    }
+    if (to && !isIsoDateString(to)) {
+      return res.status(400).json({ error: 'Invalid to date. Expected YYYY-MM-DD.', code: 'VALIDATION_ERROR' });
+    }
+    if (from && to && from > to) {
+      return res.status(400).json({ error: 'From date cannot be later than to date.', code: 'VALIDATION_ERROR' });
+    }
+
+    const orgId = req.orgContext!.organizationId;
+    try {
+      if (req.orgContext!.isDemo) {
+        await ensureDemoComplianceReviewsSeeded(orgId);
+      }
+
+      const [orgVehicles, orgDrivers, reviewRows] = await Promise.all([
+        db
+          .select({
+            id: vehicles.id,
+            registrationNumber: vehicles.registrationNumber,
+            category: vehicles.category,
+            insuranceExpiry: vehicles.insuranceExpiry,
+            ntsaInspectionExpiry: vehicles.ntsaInspectionExpiry,
+          })
+          .from(vehicles)
+          .where(and(eq(vehicles.organizationId, orgId), eq(vehicles.isArchived, false))),
+        db
+          .select({
+            id: drivers.id,
+            licenceExpiry: drivers.licenceExpiry,
+          })
+          .from(drivers)
+          .where(eq(drivers.organizationId, orgId)),
+        db
+          .select({
+            assetType: complianceReviews.assetType,
+            assetId: complianceReviews.assetId,
+            requirementType: complianceReviews.requirementType,
+            status: complianceReviews.status,
+            submittedAt: complianceReviews.submittedAt,
+            reviewedAt: complianceReviews.reviewedAt,
+          })
+          .from(complianceReviews)
+          .where(eq(complianceReviews.organizationId, orgId)),
+      ]);
+
+      return res.json(
+        buildComplianceAnalytics({
+          vehicles: orgVehicles,
+          drivers: orgDrivers,
+          reviews: reviewRows,
+          filters: {
+            vehicleId: vehicleId || null,
+            from: from || null,
+            to: to || null,
+          },
+        })
+      );
+    } catch (error) {
+      console.error('Load compliance analytics failed:', error);
+      return res.status(500).json({ error: 'Unable to load compliance analytics.', code: 'INTERNAL_ERROR' });
+    }
+  }
+);
+
