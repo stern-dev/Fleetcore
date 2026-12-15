@@ -31,6 +31,8 @@ export const TENANT_SCOPED_TABLES = [
   'compliance_reviews',
   'notifications',
   'notification_preferences',
+  'organization_notification_settings',
+  'outbound_messages',
   'audit_logs',
   'telematics_samples',
   'telematics_alerts',

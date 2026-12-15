@@ -18,8 +18,10 @@ import {
   mpesaTransactions,
   notificationPreferences,
   notifications,
+  organizationNotificationSettings,
   organizationSubscriptions,
   organizations,
+  outboundMessages,
   subscriptionPlans,
   telematicsAlerts,
   telematicsGatewayDevices,
@@ -41,6 +43,27 @@ import { getOrganizationUsageAndLimits } from '../quotas.ts';
 import { getWatchdogStatus, runSilentGatewayCheck } from '../watchdog.ts';
 import { getActiveWebSocketCount } from '../ws.ts';
 import { ensurePlansSeeded } from '../seed.ts';
+import {
+  OUTBOUND_CHANNELS,
+  OUTBOUND_EVENT_TYPES,
+  OUTBOUND_RECIPIENT_ROLES,
+  OUTBOUND_STATUSES,
+  SMS_MIN_SEVERITIES,
+  buildBrandedEmailHtml,
+  normalizeOutboundEmail,
+  normalizeOutboundPhone,
+  parseRecipientList,
+} from '../../shared/outboundAlerts.ts';
+import {
+  buildAndSendWeeklyDigest,
+  checkOutboundRateLimit,
+  dispatchOutboundMessage,
+  getOrDefaultOrgNotificationSettings,
+  getOutboundProviderStatus,
+  resolvePublicAppOrigin,
+  retryOutboundMessage,
+  serializeOutboundMessage,
+} from '../services/outboundDelivery.ts';
 import {
   dispatchStkPush,
   getMpesaEnvironment,
@@ -727,11 +750,14 @@ intelligenceAdminRouter.get(
         preferences: prefs || {
           inAppEnabled: true,
           emailEnabled: true,
+          smsEnabled: false,
           complianceAlerts: true,
           fuelAnomalies: true,
           tripUpdates: true,
           maintenanceReminders: true,
+          telematicsAlerts: true,
         },
+        providerStatus: getOutboundProviderStatus(),
       });
     } catch (error) {
       console.error('Load notifications failed:', error);
@@ -785,13 +811,26 @@ intelligenceAdminRouter.put(
       .object({
         inAppEnabled: z.boolean(),
         emailEnabled: z.boolean(),
+        smsEnabled: z.boolean().optional(),
         complianceAlerts: z.boolean(),
         fuelAnomalies: z.boolean(),
         tripUpdates: z.boolean(),
         maintenanceReminders: z.boolean(),
+        telematicsAlerts: z.boolean().optional(),
       })
       .safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ error: 'Invalid preferences' });
+
+    const payload = {
+      inAppEnabled: parsed.data.inAppEnabled,
+      emailEnabled: parsed.data.emailEnabled,
+      smsEnabled: parsed.data.smsEnabled ?? false,
+      complianceAlerts: parsed.data.complianceAlerts,
+      fuelAnomalies: parsed.data.fuelAnomalies,
+      tripUpdates: parsed.data.tripUpdates,
+      maintenanceReminders: parsed.data.maintenanceReminders,
+      telematicsAlerts: parsed.data.telematicsAlerts ?? true,
+    };
 
     try {
       const orgId = req.orgContext!.organizationId;
@@ -804,7 +843,7 @@ intelligenceAdminRouter.put(
       if (existing) {
         const [updated] = await db
           .update(notificationPreferences)
-          .set({ ...parsed.data, updatedAt: new Date() })
+          .set({ ...payload, updatedAt: new Date() })
           .where(eq(notificationPreferences.id, existing.id))
           .returning();
         return res.json({ preferences: updated });
@@ -812,12 +851,409 @@ intelligenceAdminRouter.put(
 
       const [created] = await db
         .insert(notificationPreferences)
-        .values({ organizationId: orgId, userId: req.authUser!.id, ...parsed.data })
+        .values({ organizationId: orgId, userId: req.authUser!.id, ...payload })
         .returning();
       res.json({ preferences: created });
     } catch (error) {
       console.error('Save preferences failed:', error);
       res.status(500).json({ error: 'Unable to save preferences' });
+    }
+  }
+);
+
+// --- OUTBOUND EMAIL / SMS DELIVERY SETTINGS, LOGS & WEEKLY DIGEST ---
+
+const orgDeliverySettingsSchema = z.object({
+  emailEnabled: z.boolean(),
+  smsEnabled: z.boolean(),
+  autoSendInvites: z.boolean(),
+  autoSendPasswordResets: z.boolean(),
+  complianceExpiryEmail: z.boolean(),
+  complianceExpirySms: z.boolean(),
+  renewalReviewEmail: z.boolean(),
+  offlineTrackerEmail: z.boolean(),
+  offlineTrackerSms: z.boolean(),
+  maintenanceEmail: z.boolean(),
+  fuelAnomalyEmail: z.boolean(),
+  notifyDriverOnLicenceExpiry: z.boolean(),
+  smsMinSeverity: z.enum(SMS_MIN_SEVERITIES),
+  recipientRoles: z.array(z.enum(OUTBOUND_RECIPIENT_ROLES)).max(10),
+  additionalEmails: z.array(z.string().max(254)).max(25),
+  additionalPhones: z.array(z.string().max(32)).max(25),
+  weeklyDigestEnabled: z.boolean(),
+  weeklyDigestDay: z.number().int().min(0).max(6),
+  weeklyDigestHourUtc: z.number().int().min(0).max(23),
+});
+
+function canReadDeliverySettings(req: AuthRequest): boolean {
+  const ctx = req.orgContext;
+  if (!ctx) return false;
+  return (
+    hasPermission(ctx.role, 'org:manage', ctx.customPermissions) ||
+    hasPermission(ctx.role, 'audit:read', ctx.customPermissions)
+  );
+}
+
+intelligenceAdminRouter.get(
+  '/notifications/delivery/settings',
+  requireAuth,
+  requireOrgContext,
+  async (req: AuthRequest, res) => {
+    if (!canReadDeliverySettings(req)) {
+      return res.status(403).json({ error: 'Insufficient permissions to view delivery settings', code: 'FORBIDDEN' });
+    }
+    try {
+      const settings = await getOrDefaultOrgNotificationSettings(req.orgContext!.organizationId);
+      return res.json({
+        settings,
+        providerStatus: getOutboundProviderStatus(),
+        isDemo: req.orgContext!.isDemo,
+      });
+    } catch (error) {
+      console.error('Load outbound delivery settings failed:', error);
+      return res.status(500).json({ error: 'Unable to load outbound delivery settings', code: 'INTERNAL_ERROR' });
+    }
+  }
+);
+
+intelligenceAdminRouter.put(
+  '/notifications/delivery/settings',
+  requireAuth,
+  requireOrgContext,
+  requirePermission('org:manage'),
+  async (req: AuthRequest, res) => {
+    const parsed = orgDeliverySettingsSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({
+        error: parsed.error.issues[0]?.message || 'Invalid outbound delivery settings',
+        code: 'VALIDATION_ERROR',
+      });
+    }
+
+    const parsedEmails = parseRecipientList(parsed.data.additionalEmails, 'email', 15);
+    if (parsedEmails.invalid.length > 0) {
+      return res.status(400).json({
+        error: `Invalid email recipient: ${parsedEmails.invalid[0]}`,
+        code: 'VALIDATION_ERROR',
+      });
+    }
+    const parsedPhones = parseRecipientList(parsed.data.additionalPhones, 'phone', 15);
+    if (parsedPhones.invalid.length > 0) {
+      return res.status(400).json({
+        error: `Invalid SMS phone number: ${parsedPhones.invalid[0]} (use +2547... or E.164 format)`,
+        code: 'VALIDATION_ERROR',
+      });
+    }
+
+    const uniqueRoles = Array.from(new Set(parsed.data.recipientRoles));
+    const orgId = req.orgContext!.organizationId;
+    const now = new Date();
+    const values = {
+      emailEnabled: parsed.data.emailEnabled,
+      smsEnabled: parsed.data.smsEnabled,
+      autoSendInvites: parsed.data.autoSendInvites,
+      autoSendPasswordResets: parsed.data.autoSendPasswordResets,
+      complianceExpiryEmail: parsed.data.complianceExpiryEmail,
+      complianceExpirySms: parsed.data.complianceExpirySms,
+      renewalReviewEmail: parsed.data.renewalReviewEmail,
+      offlineTrackerEmail: parsed.data.offlineTrackerEmail,
+      offlineTrackerSms: parsed.data.offlineTrackerSms,
+      maintenanceEmail: parsed.data.maintenanceEmail,
+      fuelAnomalyEmail: parsed.data.fuelAnomalyEmail,
+      notifyDriverOnLicenceExpiry: parsed.data.notifyDriverOnLicenceExpiry,
+      smsMinSeverity: parsed.data.smsMinSeverity,
+      recipientRoles: uniqueRoles,
+      additionalEmails: parsedEmails.valid,
+      additionalPhones: parsedPhones.valid,
+      weeklyDigestEnabled: parsed.data.weeklyDigestEnabled,
+      weeklyDigestDay: parsed.data.weeklyDigestDay,
+      weeklyDigestHourUtc: parsed.data.weeklyDigestHourUtc,
+      updatedByUserId: req.authUser!.id,
+      updatedAt: now,
+    };
+
+    try {
+      const [existing] = await db
+        .select({ id: organizationNotificationSettings.id })
+        .from(organizationNotificationSettings)
+        .where(eq(organizationNotificationSettings.organizationId, orgId))
+        .limit(1);
+
+      if (existing) {
+        await db
+          .update(organizationNotificationSettings)
+          .set(values)
+          .where(eq(organizationNotificationSettings.id, existing.id));
+      } else {
+        await db.insert(organizationNotificationSettings).values({
+          organizationId: orgId,
+          ...values,
+        });
+      }
+
+      await recordAuditLog({
+        organizationId: orgId,
+        userId: req.authUser!.id,
+        actorEmail: req.authUser!.email,
+        action: 'NOTIFICATION_DELIVERY_SETTINGS_UPDATED',
+        entityType: 'ORGANIZATION',
+        entityId: orgId,
+        newValues: {
+          emailEnabled: values.emailEnabled,
+          smsEnabled: values.smsEnabled,
+          smsMinSeverity: values.smsMinSeverity,
+          recipientRoles: values.recipientRoles,
+          additionalEmailCount: values.additionalEmails.length,
+          additionalPhoneCount: values.additionalPhones.length,
+          weeklyDigestEnabled: values.weeklyDigestEnabled,
+        },
+        ipAddress: req.ip,
+      });
+
+      const settings = await getOrDefaultOrgNotificationSettings(orgId);
+      return res.json({
+        settings,
+        providerStatus: getOutboundProviderStatus(),
+        isDemo: req.orgContext!.isDemo,
+      });
+    } catch (error) {
+      console.error('Save outbound delivery settings failed:', error);
+      return res.status(500).json({ error: 'Unable to save outbound delivery settings', code: 'INTERNAL_ERROR' });
+    }
+  }
+);
+
+intelligenceAdminRouter.get(
+  '/notifications/delivery/logs',
+  requireAuth,
+  requireOrgContext,
+  async (req: AuthRequest, res) => {
+    if (!canReadDeliverySettings(req)) {
+      return res.status(403).json({ error: 'Insufficient permissions to view delivery logs', code: 'FORBIDDEN' });
+    }
+
+    const rawChannel = typeof req.query.channel === 'string' ? req.query.channel.trim().toUpperCase() : '';
+    const rawStatus = typeof req.query.status === 'string' ? req.query.status.trim().toUpperCase() : '';
+    const rawEvent = typeof req.query.eventType === 'string' ? req.query.eventType.trim().toUpperCase() : '';
+    const rawSearch = typeof req.query.q === 'string' ? req.query.q.trim().slice(0, 120) : '';
+    const page = Math.max(1, Number.parseInt(String(req.query.page || '1'), 10) || 1);
+    const pageSize = Math.max(5, Math.min(50, Number.parseInt(String(req.query.pageSize || '20'), 10) || 20));
+
+    if (rawChannel && rawChannel !== 'ALL' && !(OUTBOUND_CHANNELS as readonly string[]).includes(rawChannel)) {
+      return res.status(400).json({ error: 'Invalid channel filter', code: 'VALIDATION_ERROR' });
+    }
+    if (rawStatus && rawStatus !== 'ALL' && !(OUTBOUND_STATUSES as readonly string[]).includes(rawStatus)) {
+      return res.status(400).json({ error: 'Invalid status filter', code: 'VALIDATION_ERROR' });
+    }
+    if (rawEvent && rawEvent !== 'ALL' && !(OUTBOUND_EVENT_TYPES as readonly string[]).includes(rawEvent)) {
+      return res.status(400).json({ error: 'Invalid eventType filter', code: 'VALIDATION_ERROR' });
+    }
+
+    const orgId = req.orgContext!.organizationId;
+    const conditions = [eq(outboundMessages.organizationId, orgId)];
+    if (rawChannel && rawChannel !== 'ALL') conditions.push(eq(outboundMessages.channel, rawChannel));
+    if (rawStatus && rawStatus !== 'ALL') conditions.push(eq(outboundMessages.status, rawStatus));
+    if (rawEvent && rawEvent !== 'ALL') conditions.push(eq(outboundMessages.eventType, rawEvent));
+    if (rawSearch) {
+      const pattern = `%${rawSearch}%`;
+      conditions.push(
+        or(
+          ilike(outboundMessages.recipient, pattern),
+          ilike(outboundMessages.subject, pattern),
+          ilike(outboundMessages.bodyPreview, pattern),
+        )!,
+      );
+    }
+
+    try {
+      const whereClause = and(...conditions);
+      const [rows, countRows, summaryRows] = await Promise.all([
+        db
+          .select()
+          .from(outboundMessages)
+          .where(whereClause)
+          .orderBy(desc(outboundMessages.createdAt))
+          .limit(pageSize)
+          .offset((page - 1) * pageSize),
+        db.select({ count: sql<number>`count(*)::int` }).from(outboundMessages).where(whereClause),
+        db
+          .select({ status: outboundMessages.status, count: sql<number>`count(*)::int` })
+          .from(outboundMessages)
+          .where(eq(outboundMessages.organizationId, orgId))
+          .groupBy(outboundMessages.status),
+      ]);
+
+      const total = Number(countRows[0]?.count ?? 0);
+      const summary = { total: 0, sent: 0, failed: 0, notConfigured: 0, skippedDemo: 0 };
+      for (const s of summaryRows) {
+        const c = Number(s.count ?? 0);
+        summary.total += c;
+        if (s.status === 'SENT') summary.sent += c;
+        else if (s.status === 'FAILED') summary.failed += c;
+        else if (s.status === 'NOT_CONFIGURED') summary.notConfigured += c;
+        else if (s.status === 'SKIPPED_DEMO') summary.skippedDemo += c;
+      }
+
+      return res.json({
+        items: rows.map(serializeOutboundMessage),
+        pagination: {
+          page,
+          limit: pageSize,
+          pageSize,
+          total,
+          totalPages: Math.max(1, Math.ceil(total / pageSize)),
+        },
+        summary,
+        providerStatus: getOutboundProviderStatus(),
+      });
+    } catch (error) {
+      console.error('Load outbound delivery logs failed:', error);
+      return res.status(500).json({ error: 'Unable to load outbound delivery logs', code: 'INTERNAL_ERROR' });
+    }
+  }
+);
+
+intelligenceAdminRouter.post(
+  '/notifications/delivery/test',
+  requireAuth,
+  requireOrgContext,
+  requirePermission('org:manage'),
+  async (req: AuthRequest, res) => {
+    const parsed = z
+      .object({
+        channel: z.enum(OUTBOUND_CHANNELS),
+        recipient: z.string().trim().min(3).max(254),
+      })
+      .safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: 'Provide a valid channel and recipient.', code: 'VALIDATION_ERROR' });
+    }
+
+    const { channel, recipient } = parsed.data;
+    const normalized = channel === 'EMAIL' ? normalizeOutboundEmail(recipient) : normalizeOutboundPhone(recipient);
+    if (!normalized) {
+      return res.status(400).json({
+        error:
+          channel === 'EMAIL'
+            ? 'Enter a valid email address.'
+            : 'Enter a valid phone number (e.g. +254712345678 or 0712345678).',
+        code: 'VALIDATION_ERROR',
+      });
+    }
+
+    const orgId = req.orgContext!.organizationId;
+    if (!checkOutboundRateLimit(`test_send:${orgId}`, 10, 60 * 60 * 1000)) {
+      return res.status(429).json({
+        error: 'Test message rate limit reached (10 per hour). Please wait before sending another.',
+        code: 'RATE_LIMITED',
+      });
+    }
+
+    try {
+      const orgName = req.orgContext!.organizationName;
+      const origin = resolvePublicAppOrigin(req);
+      const subject = `FleetCore Test Notification — ${orgName}`;
+      const text =
+        channel === 'EMAIL'
+          ? `This is a test notification from ${orgName} on FleetCore triggered by ${req.authUser!.email}. If you received this email, outbound delivery is working.\n\nManage settings: ${origin}/app/settings?tab=delivery`
+          : `FleetCore test SMS for ${orgName}. Outbound SMS delivery is active.`;
+
+      const delivery = await dispatchOutboundMessage({
+        organizationId: orgId,
+        orgName,
+        isDemo: req.orgContext!.isDemo,
+        channel,
+        eventType: 'TEST',
+        severity: 'INFO',
+        recipient: normalized,
+        subject: channel === 'EMAIL' ? subject : null,
+        text,
+        html:
+          channel === 'EMAIL'
+            ? buildBrandedEmailHtml({
+                orgName,
+                eyebrow: 'Delivery Test',
+                heading: 'Outbound Email Connected',
+                intro: `This test message was sent by ${req.authUser!.email} to verify outbound email delivery for ${orgName}.`,
+                ctaLabel: 'Open Delivery Settings',
+                ctaUrl: `${origin}/app/settings?tab=delivery`,
+                tone: 'emerald',
+              })
+            : null,
+        bodyPreview: `Test ${channel.toLowerCase()} dispatched by ${req.authUser!.email}.`,
+        triggeredByUserId: req.authUser!.id,
+      });
+
+      return res.json({ ok: true, delivery });
+    } catch (error) {
+      console.error('Send test outbound message failed:', error);
+      return res.status(500).json({ error: 'Unable to dispatch test message', code: 'INTERNAL_ERROR' });
+    }
+  }
+);
+
+intelligenceAdminRouter.post(
+  '/notifications/delivery/logs/:id/retry',
+  requireAuth,
+  requireOrgContext,
+  requirePermission('org:manage'),
+  async (req: AuthRequest, res) => {
+    try {
+      const result = await retryOutboundMessage(req.orgContext!.organizationId, req.params.id);
+      if (!result.ok) {
+        return res.status(result.status).json({ error: result.error, code: result.status === 404 ? 'NOT_FOUND' : 'VALIDATION_ERROR' });
+      }
+      return res.json({ ok: true, record: result.record });
+    } catch (error) {
+      console.error('Retry outbound message failed:', error);
+      return res.status(500).json({ error: 'Unable to retry delivery', code: 'INTERNAL_ERROR' });
+    }
+  }
+);
+
+intelligenceAdminRouter.post(
+  '/notifications/delivery/digest/send',
+  requireAuth,
+  requireOrgContext,
+  requirePermission('org:manage'),
+  async (req: AuthRequest, res) => {
+    const orgId = req.orgContext!.organizationId;
+    if (!checkOutboundRateLimit(`digest_send:${orgId}`, 4, 60 * 60 * 1000)) {
+      return res.status(429).json({
+        error: 'Digest send limit reached (4 per hour). Please wait before triggering another summary.',
+        code: 'RATE_LIMITED',
+      });
+    }
+
+    try {
+      const result = await buildAndSendWeeklyDigest(orgId, {
+        triggeredByUserId: req.authUser!.id,
+        origin: resolvePublicAppOrigin(req),
+        force: true,
+      });
+
+      await recordAuditLog({
+        organizationId: orgId,
+        userId: req.authUser!.id,
+        actorEmail: req.authUser!.email,
+        action: 'WEEKLY_DIGEST_SENT',
+        entityType: 'ORGANIZATION',
+        entityId: orgId,
+        newValues: {
+          weekKey: result.weekKey,
+          recipientCount: result.recipientCount,
+          sentCount: result.sentCount,
+          demoCount: result.demoCount,
+          failedCount: result.failedCount,
+          notConfiguredCount: result.notConfiguredCount,
+        },
+        ipAddress: req.ip,
+      });
+
+      return res.json({ ok: true, ...result });
+    } catch (error) {
+      console.error('Send weekly digest failed:', error);
+      return res.status(500).json({ error: 'Unable to dispatch weekly digest', code: 'INTERNAL_ERROR' });
     }
   }
 );

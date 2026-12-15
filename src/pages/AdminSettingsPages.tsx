@@ -17,9 +17,11 @@ import {
   Layers,
   Link2,
   LogOut,
+  Mail,
   Plus,
   Printer,
   RefreshCw,
+  Send,
   ShieldAlert,
   ShieldCheck,
   Smartphone,
@@ -43,7 +45,9 @@ import {
   type BillingInvoiceRecord,
 } from '../components/MpesaPaymentModal.tsx';
 import { ReceiptPreviewModal } from '../components/ReceiptPreviewModal.tsx';
+import { OutboundDeliveryPanel, formatDeliveryToast } from '../components/OutboundDeliveryPanel.tsx';
 import { PaginationBar, type PaginationMeta } from '../components/PaginationBar.tsx';
+import type { OutboundDispatchSummary, OutboundProviderStatus } from '../shared/outboundAlerts.ts';
 import {
   Button,
   EmptyState,
@@ -61,9 +65,10 @@ import {
 // 1. NOTIFICATIONS & COMPLIANCE ALERTS PAGE
 // ---------------------------------------------------------------------------
 export function NotificationsPage() {
-  const { activeOrg, apiFetch } = useAuth();
+  const { activeOrg, apiFetch, can } = useAuth();
   const cardNavigate = useCardNavigate();
   const qc = useQueryClient();
+  const canOpenDelivery = can('org:manage') || can('audit:read');
 
   const { data, isLoading } = useQuery({
     queryKey: ['notifications-page', activeOrg?.id],
@@ -74,11 +79,14 @@ export function NotificationsPage() {
         preferences: {
           inAppEnabled: boolean;
           emailEnabled: boolean;
+          smsEnabled?: boolean;
           complianceAlerts: boolean;
           fuelAnomalies: boolean;
           tripUpdates: boolean;
           maintenanceReminders: boolean;
+          telematicsAlerts?: boolean;
         };
+        providerStatus?: OutboundProviderStatus;
       }>('/notifications'),
     enabled: Boolean(activeOrg?.id),
   });
@@ -86,15 +94,26 @@ export function NotificationsPage() {
   const [prefs, setPrefs] = useState({
     inAppEnabled: true,
     emailEnabled: true,
+    smsEnabled: false,
     complianceAlerts: true,
     fuelAnomalies: true,
     tripUpdates: true,
     maintenanceReminders: true,
+    telematicsAlerts: true,
   });
 
   useEffect(() => {
     if (data?.preferences) {
-      setPrefs(data.preferences);
+      setPrefs({
+        inAppEnabled: data.preferences.inAppEnabled,
+        emailEnabled: data.preferences.emailEnabled,
+        smsEnabled: Boolean(data.preferences.smsEnabled),
+        complianceAlerts: data.preferences.complianceAlerts,
+        fuelAnomalies: data.preferences.fuelAnomalies,
+        tripUpdates: data.preferences.tripUpdates,
+        maintenanceReminders: data.preferences.maintenanceReminders,
+        telematicsAlerts: data.preferences.telematicsAlerts ?? true,
+      });
     }
   }, [data?.preferences]);
 
@@ -154,6 +173,15 @@ export function NotificationsPage() {
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2.5">
+          {canOpenDelivery && (
+            <Link to="/app/settings?tab=delivery">
+              <Button variant="outline" size="sm" className="whitespace-nowrap shrink-0">
+                <Mail className="w-4 h-4" />
+                <span>Email / SMS Delivery</span>
+                <ArrowUpRight className="w-3.5 h-3.5" />
+              </Button>
+            </Link>
+          )}
           <Button
             variant="outline"
             size="sm"
@@ -234,8 +262,10 @@ export function NotificationsPage() {
           <div className="space-y-3 text-sm">
             {[
               { key: 'inAppEnabled', label: 'In-App Command Center Alerts' },
-              { key: 'emailEnabled', label: 'Email Digest Notifications' },
+              { key: 'emailEnabled', label: 'Email Alerts & Weekly Digest' },
+              { key: 'smsEnabled', label: 'SMS Alerts for Critical Events' },
               { key: 'complianceAlerts', label: 'NTSA & Insurance Expiry Warnings' },
+              { key: 'telematicsAlerts', label: 'Offline Tracker & Telematics Alerts' },
               { key: 'fuelAnomalies', label: 'Fuel Efficiency & Fraud Anomalies' },
               { key: 'tripUpdates', label: 'Dispatch & Trip State Transitions' },
               { key: 'maintenanceReminders', label: 'Preventive Service Reminders' },
@@ -273,10 +303,10 @@ export function NotificationsPage() {
 // ---------------------------------------------------------------------------
 // 2. ORGANIZATION SETTINGS, DEPARTMENTS, TEAM & RBAC MATRIX PAGE
 // ---------------------------------------------------------------------------
-type SettingsTab = 'general' | 'team' | 'roles' | 'security';
+type SettingsTab = 'general' | 'delivery' | 'team' | 'roles' | 'security';
 
 function isSettingsTab(value: string | null): value is SettingsTab {
-  return value === 'general' || value === 'team' || value === 'roles' || value === 'security';
+  return value === 'general' || value === 'delivery' || value === 'team' || value === 'roles' || value === 'security';
 }
 
 function quotaBarFillClass(status: QuotaStatus): string {
@@ -331,6 +361,7 @@ export function OrganizationSettingsPage() {
 
   const canManageUsers = can('users:manage');
   const canManageOrg = can('org:manage');
+  const canViewDelivery = canManageOrg || can('audit:read');
   const defaultTab: SettingsTab = canManageOrg || canManageUsers ? 'general' : 'security';
 
   const [tab, setTab] = useState<SettingsTab>(() => {
@@ -376,11 +407,13 @@ export function OrganizationSettingsPage() {
     role: string;
     token: string;
     expiresAt: string;
+    delivery?: OutboundDispatchSummary | null;
   } | null>(null);
   const [recoveryCodeInfo, setRecoveryCodeInfo] = useState<{
     code: string;
     email: string;
     expiresAt: string;
+    delivery?: { email: OutboundDispatchSummary | null; sms: OutboundDispatchSummary | null } | null;
   } | null>(null);
 
   const { data: orgData } = useQuery({
@@ -540,6 +573,7 @@ export function OrganizationSettingsPage() {
       apiFetch<{
         invitation: { email: string; role: string; token: string; expiresAt: string };
         usage?: OrganizationUsageSummary;
+        delivery?: OutboundDispatchSummary | null;
       }>('/team/invite', {
         method: 'POST',
         body: JSON.stringify({ email: inviteEmail, role: inviteRole }),
@@ -552,13 +586,34 @@ export function OrganizationSettingsPage() {
           role: inv.role,
           token: inv.token,
           expiresAt: inv.expiresAt,
+          delivery: res.delivery ?? null,
         });
       }
-      toast.success(`Invitation issued for ${inv?.email || inviteEmail}`);
+      const outcome = formatDeliveryToast(res.delivery, `Invitation created for ${inv?.email || inviteEmail}.`);
+      if (outcome.level === 'success') toast.success(outcome.message);
+      else if (outcome.level === 'error') toast.error(outcome.message);
+      else toast.info(outcome.message);
       setInviteEmail('');
       setInviteOpen(false);
       qc.invalidateQueries({ queryKey: ['org-team'] });
       qc.invalidateQueries({ queryKey: ['billing-overview'] });
+      qc.invalidateQueries({ queryKey: ['outbound-delivery-logs'] });
+    },
+    onError: (err: Error) => toast.error(err.message),
+  });
+
+  const resendInviteMutation = useMutation({
+    mutationFn: (id: string) =>
+      apiFetch<{ ok: boolean; email: string; delivery?: OutboundDispatchSummary | null }>(
+        `/team/invitations/${id}/resend`,
+        { method: 'POST' }
+      ),
+    onSuccess: (res) => {
+      const outcome = formatDeliveryToast(res.delivery, `Invite resend for ${res.email}.`);
+      if (outcome.level === 'success') toast.success(outcome.message);
+      else if (outcome.level === 'error') toast.error(outcome.message);
+      else toast.info(outcome.message);
+      qc.invalidateQueries({ queryKey: ['outbound-delivery-logs'] });
     },
     onError: (err: Error) => toast.error(err.message),
   });
@@ -616,13 +671,18 @@ export function OrganizationSettingsPage() {
 
   const issueRecoveryMutation = useMutation({
     mutationFn: (id: string) =>
-      apiFetch<{ code: string; email: string; expiresAt: string }>(
-        `/team/members/${id}/reset-code`,
-        { method: 'POST' }
-      ),
+      apiFetch<{
+        code: string;
+        email: string;
+        expiresAt: string;
+        delivery?: { email: OutboundDispatchSummary | null; sms: OutboundDispatchSummary | null } | null;
+      }>(`/team/members/${id}/reset-code`, { method: 'POST' }),
     onSuccess: (res) => {
       setRecoveryCodeInfo(res);
-      toast.success(`15-minute recovery code issued for ${res.email}`);
+      const outcome = formatDeliveryToast(res.delivery?.email, `Recovery code issued for ${res.email}.`);
+      if (outcome.level === 'success') toast.success(outcome.message);
+      else toast.info(outcome.message);
+      qc.invalidateQueries({ queryKey: ['outbound-delivery-logs'] });
     },
     onError: (err: Error) => toast.error(err.message),
   });
@@ -676,6 +736,7 @@ export function OrganizationSettingsPage() {
             {(
               [
                 { id: 'general', label: 'Organization & Units', icon: Building2 },
+                ...(canViewDelivery ? [{ id: 'delivery' as const, label: 'Alerts & Delivery', icon: Mail }] : []),
                 { id: 'team', label: 'Team & Invitations', icon: Users },
                 { id: 'roles', label: 'RBAC Matrix', icon: ShieldCheck },
                 { id: 'security', label: 'Security & Sessions', icon: KeyRound },
@@ -700,6 +761,8 @@ export function OrganizationSettingsPage() {
           </div>
         </div>
       </div>
+
+      {tab === 'delivery' && <OutboundDeliveryPanel />}
 
       {tab === 'general' && (
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
@@ -1015,6 +1078,15 @@ export function OrganizationSettingsPage() {
                       </span>
                       .
                     </p>
+                    {latestInviteInfo.delivery && (
+                      <p className="text-[11px] text-sky-200/90">
+                        {latestInviteInfo.delivery.status === 'SENT'
+                          ? `Invitation email sent automatically via ${latestInviteInfo.delivery.provider}. You can also copy the link below.`
+                          : latestInviteInfo.delivery.status === 'SKIPPED_DEMO'
+                            ? 'Demo workspace: external email suppressed and logged in Alerts & Delivery. Share the link below manually.'
+                            : 'Email provider not configured or rejected — share the link below manually.'}
+                      </p>
+                    )}
                   </div>
                   <div className="flex flex-wrap items-center gap-2">
                     <Button
@@ -1075,6 +1147,15 @@ export function OrganizationSettingsPage() {
                       </span>
                       .
                     </p>
+                    {recoveryCodeInfo.delivery?.email && (
+                      <p className="text-[11px] text-emerald-200/90">
+                        {recoveryCodeInfo.delivery.email.status === 'SENT'
+                          ? `Recovery email sent via ${recoveryCodeInfo.delivery.email.provider}${recoveryCodeInfo.delivery.sms?.status === 'SENT' ? ' and SMS delivered' : ''}.`
+                          : recoveryCodeInfo.delivery.email.status === 'SKIPPED_DEMO'
+                            ? 'Demo workspace: external email suppressed (code redacted in delivery log).'
+                            : 'Email provider not configured — share this code or recovery link manually.'}
+                      </p>
+                    )}
                   </div>
                   <div className="flex flex-wrap items-center gap-2">
                     <code className="px-3 py-1.5 rounded-lg bg-slate-950/70 border border-white/15 text-sm font-mono-tabular font-bold tracking-widest text-emerald-300">
@@ -1242,6 +1323,16 @@ export function OrganizationSettingsPage() {
                               >
                                 <Copy className="w-3.5 h-3.5" />
                                 <span>Copy Code</span>
+                              </Button>
+                              <Button
+                                variant="outline"
+                                size="sm"
+                                className="whitespace-nowrap shrink-0"
+                                disabled={resendInviteMutation.isPending}
+                                onClick={() => resendInviteMutation.mutate(inv.id)}
+                              >
+                                <Send className="w-3.5 h-3.5" />
+                                <span>Resend Email</span>
                               </Button>
                               <Button
                                 variant="outline"

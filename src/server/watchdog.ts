@@ -2,6 +2,7 @@ import { and, eq } from 'drizzle-orm';
 import { db } from '../db/index.ts';
 import { organizations, telematicsGatewayDevices, vehicles } from '../db/schema.ts';
 import { createNotificationIfNew, runAutomatedComplianceScan } from './audit.ts';
+import { runScheduledWeeklyDigests } from './services/outboundDelivery.ts';
 
 export interface WatchdogStatusSnapshot {
   started: boolean;
@@ -16,6 +17,7 @@ export interface WatchdogStatusSnapshot {
     orgsChecked: number;
     complianceAlertsCreated: number;
     silentGatewayAlertsCreated: number;
+    digestsSent?: number;
   } | null;
 }
 
@@ -110,6 +112,8 @@ export async function runWatchdogCycle(): Promise<WatchdogStatusSnapshot> {
       silentGateways += await runSilentGatewayCheck(org.id);
     }
 
+    const digestsSent = await runScheduledWeeklyDigests();
+
     const alertsCreated = complianceAlertsCreated + silentGateways;
     watchdogState.lastRunAt = new Date().toISOString();
     watchdogState.lastDurationMs = Date.now() - startedAt;
@@ -120,6 +124,7 @@ export async function runWatchdogCycle(): Promise<WatchdogStatusSnapshot> {
       orgsChecked: orgsScanned,
       complianceAlertsCreated,
       silentGatewayAlertsCreated: silentGateways,
+      digestsSent,
     };
   } catch (err) {
     console.warn('[watchdog] Cycle failed:', err instanceof Error ? err.message : String(err));

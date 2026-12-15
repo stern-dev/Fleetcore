@@ -571,12 +571,81 @@ export const notificationPreferences = pgTable('notification_preferences', {
     .references(() => users.id, { onDelete: 'cascade' }),
   inAppEnabled: boolean('in_app_enabled').notNull().default(true),
   emailEnabled: boolean('email_enabled').notNull().default(true),
+  smsEnabled: boolean('sms_enabled').notNull().default(false),
   complianceAlerts: boolean('compliance_alerts').notNull().default(true),
   fuelAnomalies: boolean('fuel_anomalies').notNull().default(true),
   tripUpdates: boolean('trip_updates').notNull().default(true),
   maintenanceReminders: boolean('maintenance_reminders').notNull().default(true),
+  telematicsAlerts: boolean('telematics_alerts').notNull().default(true),
   updatedAt: timestamp('updated_at').notNull().defaultNow(),
 });
+
+export const organizationNotificationSettings = pgTable('organization_notification_settings', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  organizationId: uuid('organization_id')
+    .notNull()
+    .unique()
+    .references(() => organizations.id, { onDelete: 'cascade' }),
+  emailEnabled: boolean('email_enabled').notNull().default(true),
+  smsEnabled: boolean('sms_enabled').notNull().default(false),
+  autoSendInvites: boolean('auto_send_invites').notNull().default(true),
+  autoSendPasswordResets: boolean('auto_send_password_resets').notNull().default(true),
+  complianceExpiryEmail: boolean('compliance_expiry_email').notNull().default(true),
+  complianceExpirySms: boolean('compliance_expiry_sms').notNull().default(true),
+  renewalReviewEmail: boolean('renewal_review_email').notNull().default(true),
+  offlineTrackerEmail: boolean('offline_tracker_email').notNull().default(true),
+  offlineTrackerSms: boolean('offline_tracker_sms').notNull().default(true),
+  maintenanceEmail: boolean('maintenance_email').notNull().default(true),
+  fuelAnomalyEmail: boolean('fuel_anomaly_email').notNull().default(false),
+  notifyDriverOnLicenceExpiry: boolean('notify_driver_on_licence_expiry').notNull().default(true),
+  smsMinSeverity: text('sms_min_severity').notNull().default('CRITICAL'),
+  recipientRoles: jsonb('recipient_roles')
+    .$type<string[]>()
+    .notNull()
+    .default(['ORGANIZATION_OWNER', 'FLEET_MANAGER']),
+  additionalEmails: jsonb('additional_emails').$type<string[]>().notNull().default([]),
+  additionalPhones: jsonb('additional_phones').$type<string[]>().notNull().default([]),
+  weeklyDigestEnabled: boolean('weekly_digest_enabled').notNull().default(true),
+  weeklyDigestDay: integer('weekly_digest_day').notNull().default(1),
+  weeklyDigestHourUtc: integer('weekly_digest_hour_utc').notNull().default(6),
+  lastDigestWeekKey: text('last_digest_week_key'),
+  lastDigestSentAt: timestamp('last_digest_sent_at'),
+  updatedByUserId: integer('updated_by_user_id').references(() => users.id, { onDelete: 'set null' }),
+  updatedAt: timestamp('updated_at').notNull().defaultNow(),
+});
+
+export const outboundMessages = pgTable(
+  'outbound_messages',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    organizationId: uuid('organization_id').references(() => organizations.id, { onDelete: 'cascade' }),
+    notificationId: uuid('notification_id').references(() => notifications.id, { onDelete: 'set null' }),
+    channel: text('channel').notNull(), // 'EMAIL' | 'SMS'
+    eventType: text('event_type').notNull(),
+    severity: text('severity').notNull().default('INFO'),
+    provider: text('provider').notNull(),
+    recipient: text('recipient').notNull(),
+    recipientName: text('recipient_name'),
+    subject: text('subject'),
+    bodyPreview: text('body_preview').notNull(),
+    bodyText: text('body_text'),
+    isSensitive: boolean('is_sensitive').notNull().default(false),
+    status: text('status').notNull(), // 'SENT' | 'FAILED' | 'NOT_CONFIGURED' | 'SKIPPED_DEMO'
+    providerMessageId: text('provider_message_id'),
+    errorMessage: text('error_message'),
+    dedupKey: text('dedup_key'),
+    attemptCount: integer('attempt_count').notNull().default(1),
+    triggeredByUserId: integer('triggered_by_user_id').references(() => users.id, { onDelete: 'set null' }),
+    sentAt: timestamp('sent_at'),
+    createdAt: timestamp('created_at').notNull().defaultNow(),
+    updatedAt: timestamp('updated_at').notNull().defaultNow(),
+  },
+  (table) => [
+    index('outbound_messages_org_created_idx').on(table.organizationId, table.createdAt),
+    index('outbound_messages_org_status_idx').on(table.organizationId, table.status, table.channel),
+    index('outbound_messages_org_dedup_idx').on(table.organizationId, table.dedupKey),
+  ]
+);
 
 export const auditLogs = pgTable(
   'audit_logs',

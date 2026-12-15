@@ -22,6 +22,10 @@ export interface EnvironmentReadinessReport {
   mpesaConfigured: boolean;
   mpesaEnvironment: 'sandbox' | 'production';
   resendConfigured: boolean;
+  emailConfigured: boolean;
+  emailProvider: 'RESEND' | 'SENDGRID' | 'NONE';
+  smsConfigured: boolean;
+  smsProvider: 'AFRICASTALKING' | 'TWILIO' | 'NONE';
   warnings: string[];
   checks: EnvCheckItem[];
 }
@@ -77,6 +81,30 @@ export function validateEnvironment(
     isNonEmpty(env.MPESA_PASSKEY);
 
   const resendConfigured = isNonEmpty(env.RESEND_API_KEY);
+  const sendgridConfigured = isNonEmpty(env.SENDGRID_API_KEY);
+  const emailConfigured = resendConfigured || sendgridConfigured;
+  const emailProvider: 'RESEND' | 'SENDGRID' | 'NONE' = resendConfigured
+    ? 'RESEND'
+    : sendgridConfigured
+      ? 'SENDGRID'
+      : 'NONE';
+
+  const africasTalkingConfigured =
+    isNonEmpty(env.AFRICASTALKING_API_KEY) && isNonEmpty(env.AFRICASTALKING_USERNAME);
+  const twilioConfigured =
+    isNonEmpty(env.TWILIO_ACCOUNT_SID) &&
+    isNonEmpty(env.TWILIO_AUTH_TOKEN) &&
+    isNonEmpty(env.TWILIO_FROM_NUMBER);
+  const smsConfigured = africasTalkingConfigured || twilioConfigured;
+  const smsProvider: 'AFRICASTALKING' | 'TWILIO' | 'NONE' = africasTalkingConfigured
+    ? 'AFRICASTALKING'
+    : twilioConfigured
+      ? 'TWILIO'
+      : 'NONE';
+  const smsEnv: 'sandbox' | 'production' =
+    env.AFRICASTALKING_ENV?.trim().toLowerCase() === 'production' || twilioConfigured
+      ? 'production'
+      : 'sandbox';
 
   const checks: EnvCheckItem[] = [
     {
@@ -133,13 +161,23 @@ export function validateEnvironment(
     },
     {
       key: 'resend',
-      label: 'Resend Email Delivery',
-      configured: resendConfigured,
+      label: 'Outbound Email Delivery',
+      configured: emailConfigured,
       required: false,
-      status: resendConfigured ? 'READY' : 'WARNING',
-      detail: resendConfigured
-        ? 'Transactional email key present'
-        : 'Not configured (admin-issued reset codes active)',
+      status: emailConfigured ? 'READY' : 'WARNING',
+      detail: emailConfigured
+        ? `Active provider: ${emailProvider === 'RESEND' ? 'Resend' : 'SendGrid'}`
+        : 'Not configured (copyable links & codes active)',
+    },
+    {
+      key: 'sms',
+      label: 'Outbound SMS Delivery',
+      configured: smsConfigured,
+      required: false,
+      status: smsConfigured ? 'READY' : 'WARNING',
+      detail: smsConfigured
+        ? `Active provider: ${smsProvider === 'AFRICASTALKING' ? `Africa's Talking (${smsEnv})` : 'Twilio'}`
+        : "Not configured (set Africa's Talking or Twilio env vars)",
     },
   ];
 
@@ -157,6 +195,10 @@ export function validateEnvironment(
     mpesaConfigured,
     mpesaEnvironment,
     resendConfigured,
+    emailConfigured,
+    emailProvider,
+    smsConfigured,
+    smsProvider,
     warnings,
     checks,
   };

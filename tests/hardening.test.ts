@@ -303,6 +303,9 @@ describe('Environment Readiness & Structured API Errors', () => {
       MPESA_CONSUMER_SECRET: 'MPESA_SECRET_CONSUMER_SECRET_XYZ',
       MPESA_PASSKEY: 'MPESA_SECRET_PASSKEY_XYZ',
       RESEND_API_KEY: 're_SUPER_SECRET_RESEND_KEY',
+      AFRICASTALKING_USERNAME: 'fleetcore_ke',
+      AFRICASTALKING_API_KEY: 'atsk_SUPER_SECRET_SMS_KEY',
+      AFRICASTALKING_ENV: 'production',
     };
 
     const report = validateEnvironment(fakeEnv, { firebaseConfigPresent: true });
@@ -312,6 +315,10 @@ describe('Environment Readiness & Structured API Errors', () => {
     expect(report.mpesaConfigured).toBe(true);
     expect(report.mpesaEnvironment).toBe('production');
     expect(report.resendConfigured).toBe(true);
+    expect(report.emailConfigured).toBe(true);
+    expect(report.emailProvider).toBe('RESEND');
+    expect(report.smsConfigured).toBe(true);
+    expect(report.smsProvider).toBe('AFRICASTALKING');
     expect(report.warnings).toHaveLength(0);
 
     const serialized = JSON.stringify(report);
@@ -319,6 +326,7 @@ describe('Environment Readiness & Structured API Errors', () => {
     expect(serialized).not.toContain('SUPER_SECRET_SESSION_KEY_1234567890');
     expect(serialized).not.toContain('MPESA_SECRET_PASSKEY_XYZ');
     expect(serialized).not.toContain('re_SUPER_SECRET_RESEND_KEY');
+    expect(serialized).not.toContain('atsk_SUPER_SECRET_SMS_KEY');
 
     const emptyReport = validateEnvironment({ NODE_ENV: 'development', APP_URL: 'MY_APP_URL' }, { firebaseConfigPresent: false });
     expect(emptyReport.ready).toBe(false);

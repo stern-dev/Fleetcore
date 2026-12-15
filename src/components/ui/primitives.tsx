@@ -177,11 +177,12 @@ export function StatusText({ status }: { status?: string | null }) {
       'HEALTHY',
       'ACCEPTED',
       'COMPLIANT',
+      'SENT',
     ].includes(norm)
   ) {
     tone = 'text-emerald-400 font-semibold';
   } else if (
-    ['ON TRIP', 'ON_TRIP', 'IN_PROGRESS', 'ASSIGNED', 'TRIAL', 'PROCESSING', 'INITIATED'].includes(norm)
+    ['ON TRIP', 'ON_TRIP', 'IN_PROGRESS', 'ASSIGNED', 'TRIAL', 'PROCESSING', 'INITIATED', 'SKIPPED_DEMO', 'SKIPPED DEMO', 'DEMO LOGGED'].includes(norm)
   ) {
     tone = 'text-sky-400 font-semibold';
   } else if (
@@ -202,6 +203,8 @@ export function StatusText({ status }: { status?: string | null }) {
       'PENDING REVIEW',
       'CHANGES_REQUESTED',
       'CHANGES REQUESTED',
+      'NOT_CONFIGURED',
+      'NOT CONFIGURED',
     ].includes(norm)
   ) {
     tone = 'text-amber-400 font-semibold';

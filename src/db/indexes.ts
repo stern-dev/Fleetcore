@@ -81,6 +81,24 @@ export const PERFORMANCE_INDEX_DEFINITIONS: PerformanceIndexDefinition[] = [
     columns: ['organization_id', 'asset_type', 'asset_id', 'requirement_type'],
     ddl: 'CREATE INDEX IF NOT EXISTS compliance_reviews_org_asset_idx ON compliance_reviews (organization_id, asset_type, asset_id, requirement_type)',
   },
+  {
+    name: 'outbound_messages_org_created_idx',
+    table: 'outbound_messages',
+    columns: ['organization_id', 'created_at'],
+    ddl: 'CREATE INDEX IF NOT EXISTS outbound_messages_org_created_idx ON outbound_messages (organization_id, created_at DESC)',
+  },
+  {
+    name: 'outbound_messages_org_status_idx',
+    table: 'outbound_messages',
+    columns: ['organization_id', 'status', 'channel'],
+    ddl: 'CREATE INDEX IF NOT EXISTS outbound_messages_org_status_idx ON outbound_messages (organization_id, status, channel)',
+  },
+  {
+    name: 'outbound_messages_org_dedup_idx',
+    table: 'outbound_messages',
+    columns: ['organization_id', 'dedup_key'],
+    ddl: 'CREATE INDEX IF NOT EXISTS outbound_messages_org_dedup_idx ON outbound_messages (organization_id, dedup_key)',
+  },
 ];
 
 let ensuredPromise: Promise<{ ensured: number; errors: string[] }> | null = null;

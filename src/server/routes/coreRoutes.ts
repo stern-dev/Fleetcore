@@ -31,6 +31,15 @@ import { AppError } from '../errors.ts';
 import { assertUserQuota, getOrganizationUsageAndLimits } from '../quotas.ts';
 import { DEMO_ROLE_USERS, ensureDemoWorkspaceSeeded, ensurePlansSeeded } from '../seed.ts';
 import { disconnectUserWebSockets, getUserWebSocketCount } from '../ws.ts';
+import {
+  checkOutboundRateLimit,
+  findPrimaryOrgForUser,
+  getOrDefaultOrgNotificationSettings,
+  isValidUuid,
+  resolvePublicAppOrigin,
+  sendPasswordResetMessages,
+  sendTeamInviteEmail,
+} from '../services/outboundDelivery.ts';
 import { ROLE_DESCRIPTIONS, ROLE_LABELS, ROLE_PERMISSIONS, type RoleKey } from '../../shared/rbac.ts';
 
 async function loadUserOrganizations(userId: number) {
@@ -571,21 +580,25 @@ coreRouter.post('/auth/password-reset/request', async (req, res) => {
         })
         .where(eq(users.id, dbUser.id));
 
-      if (process.env.RESEND_API_KEY) {
-        const fromEmail = process.env.RESEND_FROM_EMAIL || 'FleetCore <noreply@fleetcore.app>';
-        await fetch('https://api.resend.com/emails', {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${process.env.RESEND_API_KEY}`,
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({
-            from: fromEmail,
-            to: [dbUser.email],
-            subject: 'FleetCore Password Recovery Code',
-            text: `Your FleetCore password recovery code is: ${code}\n\nThis code expires in 15 minutes.`,
-          }),
-        }).catch((err) => console.error('Resend delivery failed:', err));
+      const primaryOrg = await findPrimaryOrgForUser(dbUser.id);
+      const isDemoAccount = dbUser.uid.startsWith('demo_') || Boolean(primaryOrg?.isDemo);
+      let shouldDispatch = true;
+      if (primaryOrg) {
+        const orgSettings = await getOrDefaultOrgNotificationSettings(primaryOrg.id);
+        shouldDispatch = orgSettings.autoSendPasswordResets;
+      }
+      if (shouldDispatch && checkOutboundRateLimit(`pw_reset:${email}`, 6, 60 * 60 * 1000)) {
+        await sendPasswordResetMessages({
+          organizationId: primaryOrg?.id ?? null,
+          organizationName: primaryOrg?.name ?? null,
+          isDemo: isDemoAccount,
+          email: dbUser.email,
+          phone: dbUser.phone,
+          code,
+          expiresAt,
+          origin: resolvePublicAppOrigin(req),
+          isAdminIssued: false,
+        }).catch((err) => console.error('Password reset outbound delivery failed:', err));
       }
     }
 
@@ -1144,8 +1157,28 @@ coreRouter.post(
         ipAddress: req.ip,
       });
 
+      let delivery = null;
+      const orgSettings = await getOrDefaultOrgNotificationSettings(orgId);
+      if (orgSettings.autoSendInvites) {
+        delivery = await sendTeamInviteEmail({
+          organizationId: orgId,
+          organizationName: req.orgContext!.organizationName,
+          isDemo: req.orgContext!.isDemo,
+          email: invite.email,
+          role: invite.role,
+          token: invite.token,
+          expiresAt: invite.expiresAt,
+          invitedByEmail: req.authUser!.email,
+          inviterUserId: req.authUser!.id,
+          origin: resolvePublicAppOrigin(req),
+        }).catch((err) => {
+          console.error('Team invite email dispatch failed:', err);
+          return null;
+        });
+      }
+
       const usage = await getOrganizationUsageAndLimits(orgId);
-      res.status(201).json({ invitation: invite, usage });
+      res.status(201).json({ invitation: invite, usage, delivery });
     } catch (error) {
       if (error instanceof AppError) {
         return res.status(error.status).json({
@@ -1157,6 +1190,71 @@ coreRouter.post(
       }
       console.error('Invitation failed:', error);
       res.status(500).json({ error: 'Unable to send invitation', code: 'INTERNAL_ERROR' });
+    }
+  }
+);
+
+coreRouter.post(
+  '/team/invitations/:id/resend',
+  requireAuth,
+  requireOrgContext,
+  requirePermission('users:manage'),
+  async (req: AuthRequest, res) => {
+    if (!isValidUuid(req.params.id)) {
+      return res.status(400).json({ error: 'Invalid invitation identifier', code: 'VALIDATION_ERROR' });
+    }
+    try {
+      const orgId = req.orgContext!.organizationId;
+      const [invite] = await db
+        .select()
+        .from(invitations)
+        .where(
+          and(
+            eq(invitations.id, req.params.id),
+            eq(invitations.organizationId, orgId),
+            eq(invitations.status, 'PENDING'),
+          ),
+        )
+        .limit(1);
+
+      if (!invite) {
+        return res.status(404).json({ error: 'Pending invitation not found', code: 'NOT_FOUND' });
+      }
+      if (invite.expiresAt <= new Date()) {
+        return res.status(400).json({ error: 'This invitation has expired. Create a new invitation instead.', code: 'VALIDATION_ERROR' });
+      }
+      if (!checkOutboundRateLimit(`invite_resend:${orgId}:${invite.id}`, 5, 60 * 60 * 1000)) {
+        return res.status(429).json({ error: 'Too many resend attempts for this invitation. Please wait before trying again.', code: 'RATE_LIMITED' });
+      }
+
+      const delivery = await sendTeamInviteEmail({
+        organizationId: orgId,
+        organizationName: req.orgContext!.organizationName,
+        isDemo: req.orgContext!.isDemo,
+        email: invite.email,
+        role: invite.role,
+        token: invite.token,
+        expiresAt: invite.expiresAt,
+        invitedByEmail: req.authUser!.email,
+        inviterUserId: req.authUser!.id,
+        origin: resolvePublicAppOrigin(req),
+      });
+
+      await recordAuditLog({
+        organizationId: orgId,
+        userId: req.authUser!.id,
+        actorEmail: req.authUser!.email,
+        action: 'INVITATION_RESENT',
+        entityType: 'INVITATION',
+        entityId: invite.id,
+        newValues: { email: invite.email, role: invite.role, deliveryStatus: delivery?.status ?? 'SKIPPED' },
+        ipAddress: req.ip,
+      });
+
+      return res.json({ ok: true, email: invite.email, delivery });
+    } catch (error) {
+      console.error('Resend invitation failed:', error);
+      return res.status(500).json({ error: 'Unable to resend invitation', code: 'INTERNAL_ERROR' });
     }
   }
 );
@@ -1338,10 +1436,31 @@ coreRouter.post(
         ipAddress: req.ip,
       });
 
+      let delivery: { email: unknown; sms: unknown } | null = null;
+      const orgSettings = await getOrDefaultOrgNotificationSettings(orgId);
+      if (orgSettings.autoSendPasswordResets) {
+        delivery = await sendPasswordResetMessages({
+          organizationId: orgId,
+          organizationName: req.orgContext!.organizationName,
+          isDemo: req.orgContext!.isDemo,
+          email: row.user.email,
+          phone: row.user.phone,
+          code,
+          expiresAt,
+          triggeredByUserId: req.authUser!.id,
+          origin: resolvePublicAppOrigin(req),
+          isAdminIssued: true,
+        }).catch((err) => {
+          console.error('Admin recovery code outbound dispatch failed:', err);
+          return null;
+        });
+      }
+
       res.json({
         code,
         email: row.user.email,
         expiresAt: expiresAt.toISOString(),
+        delivery,
       });
     } catch (error) {
       console.error('Recovery code generation failed:', error);

@@ -15,6 +15,7 @@ import {
   classifyExpiryAlertStage,
 } from '../shared/compliance.ts';
 import { broadcastToOrganization } from './ws.ts';
+import { fanOutNotificationAlert } from './services/outboundDelivery.ts';
 
 export async function recordAuditLog(params: {
   organizationId?: string | null;
@@ -89,6 +90,10 @@ export async function createNotificationIfNew(params: {
       type: 'notification:created',
       payload: created,
     });
+
+    void fanOutNotificationAlert(created).catch((err) =>
+      console.warn('[audit] Outbound alert fan-out error:', err instanceof Error ? err.message : String(err))
+    );
 
     return created;
   } catch (error) {
