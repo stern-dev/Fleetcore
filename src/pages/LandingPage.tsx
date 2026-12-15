@@ -5,6 +5,7 @@ import { ArrowRight, Check, MapPin, ShieldCheck, Truck } from 'lucide-react';
 import { useAuth } from '../context/AuthContext.tsx';
 import { ROLE_DESCRIPTIONS, ROLE_LABELS, formatMoney, type RoleKey } from '../shared/rbac.ts';
 import { Button, MaasaiDivider } from '../components/ui/primitives.tsx';
+import { FleetCoreLogo } from '../components/FleetCoreLogo.tsx';
 
 interface PlanRow {
   id: number;
@@ -74,8 +75,8 @@ export function LandingPage() {
       {/* Top Bar Contract: 3 zones separated by gap-8 */}
       <header className="sticky top-0 z-40 bg-[#060B14]/80 backdrop-blur-2xl border-b border-white/10">
         <div className="max-w-7xl mx-auto px-6 h-16 flex items-center justify-between gap-8">
-          <Link to="/" className="text-xl font-extrabold tracking-tight text-white font-display whitespace-nowrap shrink-0">
-            FleetCore
+          <Link to="/" className="whitespace-nowrap shrink-0 flex items-center" aria-label="FleetCore Home">
+            <FleetCoreLogo size="sm" />
           </Link>
 
           <nav className="hidden md:flex items-center gap-7 text-sm font-medium text-slate-300">
@@ -390,7 +391,7 @@ export function LandingPage() {
         <MaasaiDivider className="opacity-70" />
         <div className="max-w-7xl mx-auto px-6 py-8 flex flex-col sm:flex-row items-center justify-between gap-4 text-xs text-slate-400">
           <div className="flex items-center gap-3">
-            <span className="font-bold text-white font-display">FleetCore</span>
+            <FleetCoreLogo size="xs" wordmarkClassName="text-sm font-bold" />
             <span>·</span>
             <span>Enterprise Fleet Management &amp; Intelligence SaaS</span>
           </div>

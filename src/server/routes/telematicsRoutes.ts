@@ -1,11 +1,17 @@
 import { Router } from 'express';
-import { and, desc, eq, inArray, ne } from 'drizzle-orm';
+import { and, desc, eq, gte, inArray, lte, ne } from 'drizzle-orm';
 import { z } from 'zod';
 import { db } from '../../db/index.ts';
 import {
   fuelTransactions,
   maintenanceRecords,
+  maintenanceSchedules,
   telematicsAlerts,
+  telematicsFirmwareReleases,
+  telematicsGatewayDevices,
+  telematicsGateways,
+  telematicsOtaJobs,
+  telematicsOtaRollouts,
   telematicsSamples,
   trips,
   vehicles,
@@ -20,6 +26,19 @@ import {
   type Obd2MetricInput,
   type SimulatedFaultScenario,
 } from '../../shared/obd2.ts';
+import {
+  buildSampleFrameForRule,
+  decodeCustomCanFrames,
+  type CanPidMappingRule,
+} from '../../shared/canPidMappings.ts';
+import {
+  evaluateCanFuelAnomaly,
+  evaluateOdometerMaintenanceTriggers,
+} from '../../shared/fleetIntelligence.ts';
+import {
+  getActiveCanPidMappingsForOrg,
+  recordCanPidMappingHits,
+} from '../telematicsPidService.ts';
 
 export const telematicsRouter = Router();
 
@@ -77,8 +96,10 @@ export async function ingestTelemetryForVehicle(params: {
   orgId: string;
   veh: typeof vehicles.$inferSelect;
   input: Obd2MetricInput;
+  customRules?: CanPidMappingRule[];
 }) {
   const { orgId, veh, input } = params;
+  const activeRules = params.customRules ?? (await getActiveCanPidMappingsForOrg(orgId));
 
   let validTripId: string | null = null;
   if (input.tripId) {
@@ -90,10 +111,32 @@ export async function ingestTelemetryForVehicle(params: {
     validTripId = trip?.id ?? null;
   }
 
-  const normalized = normalizeTelemetryFrame({
-    ...input,
-    fuelType: veh.fuelType,
-  });
+  const rawFrameList =
+    Array.isArray(input.rawFrames) && input.rawFrames.length > 0
+      ? input.rawFrames
+      : activeRules.length > 0 && typeof input.rawFrameHex === 'string' && input.rawFrameHex.trim()
+        ? input.rawFrameHex
+            .split('|')
+            .map((s) => s.trim())
+            .filter(Boolean)
+        : [];
+
+  const customDecoded =
+    activeRules.length > 0 && rawFrameList.length > 0
+      ? decodeCustomCanFrames(rawFrameList, activeRules)
+      : { metrics: {}, steps: [], matchedRuleIds: [] };
+
+  const normalized = normalizeTelemetryFrame(
+    {
+      ...input,
+      fuelType: veh.fuelType,
+    },
+    activeRules
+  );
+
+  if (customDecoded.matchedRuleIds.length > 0) {
+    await recordCanPidMappingHits(orgId, customDecoded.matchedRuleIds);
+  }
 
   const recordedAt = input.recordedAt ? new Date(input.recordedAt) : new Date();
   const safeRecordedAt = Number.isNaN(recordedAt.getTime()) ? new Date() : recordedAt;
@@ -187,10 +230,174 @@ export async function ingestTelemetryForVehicle(params: {
     });
   }
 
+  // Evaluate CAN tank fuel theft & unlogged refill vs fuel receipts (+/- 6h window)
+  if (normalized.fuelLevelPct !== null && veh.lastFuelLevelPct !== null) {
+    const windowStart = new Date(safeRecordedAt.getTime() - 6 * 60 * 60 * 1000);
+    const windowEnd = new Date(safeRecordedAt.getTime() + 6 * 60 * 60 * 1000);
+    const nearbyReceipts = await db
+      .select({ id: fuelTransactions.id })
+      .from(fuelTransactions)
+      .where(
+        and(
+          eq(fuelTransactions.organizationId, orgId),
+          eq(fuelTransactions.vehicleId, veh.id),
+          gte(fuelTransactions.purchasedAt, windowStart),
+          lte(fuelTransactions.purchasedAt, windowEnd)
+        )
+      )
+      .limit(1);
+
+    const fuelAnomaly = evaluateCanFuelAnomaly({
+      prevFuelLevelPct: Number(veh.lastFuelLevelPct),
+      currFuelLevelPct: normalized.fuelLevelPct,
+      prevOdometerKm: veh.currentOdometerKm,
+      currOdometerKm: normalized.odometerKm ?? veh.currentOdometerKm,
+      matchingReceiptRecently: nearbyReceipts.length > 0,
+    });
+
+    if (fuelAnomaly && fuelAnomaly.type) {
+      const duplicateFuelAlert = existingOpenAlerts.find((a) => a.alertType === fuelAnomaly.type);
+      if (!duplicateFuelAlert) {
+        const [createdFuelAlert] = await db
+          .insert(telematicsAlerts)
+          .values({
+            organizationId: orgId,
+            vehicleId: veh.id,
+            sampleId: sample.id,
+            alertType: fuelAnomaly.type,
+            severity: fuelAnomaly.severity,
+            dtcCode: null,
+            title: `${veh.registrationNumber}: ${fuelAnomaly.title}`,
+            description: fuelAnomaly.description,
+            metricValue: `${fuelAnomaly.deltaPct > 0 ? '+' : ''}${fuelAnomaly.deltaPct}% (~${fuelAnomaly.estimatedLitres} L)`,
+            source: normalized.source,
+            status: 'ACTIVE',
+          })
+          .returning();
+
+        createdAlerts.push(createdFuelAlert);
+        existingOpenAlerts.push(createdFuelAlert);
+
+        await createNotificationIfNew({
+          organizationId: orgId,
+          category: 'FUEL',
+          severity: fuelAnomaly.severity,
+          title: `${veh.registrationNumber}: ${fuelAnomaly.title}`,
+          message: fuelAnomaly.description,
+          dedupKey: `can_fuel_${fuelAnomaly.type}_${veh.id}_${new Date().toISOString().slice(0, 13)}`,
+          entityType: 'VEHICLE',
+          entityId: veh.id,
+        });
+
+        broadcastToOrganization(orgId, {
+          type: 'telematics:alert',
+          payload: {
+            ...createdFuelAlert,
+            vehicleReg: veh.registrationNumber,
+            vehicleModel: `${veh.make} ${veh.model}`,
+          },
+        });
+      }
+    }
+  }
+
   const nextOdometer =
     normalized.odometerKm && normalized.odometerKm > veh.currentOdometerKm
       ? normalized.odometerKm
       : veh.currentOdometerKm;
+
+  // Auto-generate deduplicated preventive maintenance work orders from CAN odometer thresholds
+  if (nextOdometer >= veh.nextServiceOdometerKm || nextOdometer > veh.currentOdometerKm) {
+    const [activeScheds, openWos] = await Promise.all([
+      db
+        .select({
+          id: maintenanceSchedules.id,
+          serviceType: maintenanceSchedules.serviceType,
+          nextDueOdometerKm: maintenanceSchedules.nextDueOdometerKm,
+        })
+        .from(maintenanceSchedules)
+        .where(
+          and(
+            eq(maintenanceSchedules.organizationId, orgId),
+            eq(maintenanceSchedules.vehicleId, veh.id),
+            eq(maintenanceSchedules.isActive, true)
+          )
+        ),
+      db
+        .select({ title: maintenanceRecords.title })
+        .from(maintenanceRecords)
+        .where(
+          and(
+            eq(maintenanceRecords.organizationId, orgId),
+            eq(maintenanceRecords.vehicleId, veh.id),
+            inArray(maintenanceRecords.status, ['REQUESTED', 'IN_PROGRESS'])
+          )
+        ),
+    ]);
+
+    const maintDecision = evaluateOdometerMaintenanceTriggers({
+      vehicleId: veh.id,
+      registrationNumber: veh.registrationNumber,
+      currentOdometerKm: nextOdometer,
+      nextServiceOdometerKm: veh.nextServiceOdometerKm,
+      activeSchedules: activeScheds,
+      openMaintenanceTitles: openWos.map((w) => w.title),
+    });
+
+    const autoTitles: Array<{ title: string; desc: string; dedupKey: string }> = [];
+    if (maintDecision.shouldCreateVehicleWo) {
+      autoTitles.push({
+        title: maintDecision.vehicleWoTitle,
+        desc: `Auto-generated from live CAN odometer (${nextOdometer.toLocaleString()} km >= ${veh.nextServiceOdometerKm.toLocaleString()} km interval).`,
+        dedupKey: `auto_wo_veh_${veh.id}_${veh.nextServiceOdometerKm}`,
+      });
+    }
+    for (const ds of maintDecision.dueSchedules) {
+      autoTitles.push({
+        title: ds.title,
+        desc: `Auto-generated from active service schedule "${ds.serviceType}" at CAN odometer ${nextOdometer.toLocaleString()} km (threshold ${ds.dueOdometerKm.toLocaleString()} km).`,
+        dedupKey: `auto_wo_sched_${ds.scheduleId}_${ds.dueOdometerKm}`,
+      });
+    }
+
+    for (const item of autoTitles) {
+      const [createdWo] = await db
+        .insert(maintenanceRecords)
+        .values({
+          organizationId: orgId,
+          vehicleId: veh.id,
+          maintenanceType: 'PREVENTIVE',
+          title: item.title,
+          description: item.desc,
+          garageName: 'Preventive Service Queue',
+          mechanicName: 'Pending Assignment',
+          labourCost: '0.00',
+          partsCost: '0.00',
+          totalCost: '0.00',
+          odometerAtServiceKm: nextOdometer,
+          downtimeHours: '0',
+          scheduledDate: new Date().toISOString().slice(0, 10),
+          status: 'REQUESTED',
+        })
+        .returning();
+
+      await createNotificationIfNew({
+        organizationId: orgId,
+        category: 'MAINTENANCE',
+        severity: 'WARNING',
+        title: `Auto Work Order: ${veh.registrationNumber}`,
+        message: `${item.title} queued automatically from CAN odometer telemetry.`,
+        dedupKey: item.dedupKey,
+        entityType: 'MAINTENANCE',
+        entityId: createdWo.id,
+      });
+
+      broadcastToOrganization(orgId, {
+        type: 'maintenance:created',
+        payload: createdWo,
+      });
+    }
+  }
 
   const activeAlertCount = existingOpenAlerts.length;
 
@@ -312,7 +519,7 @@ telematicsRouter.get(
 
       if (!veh) return res.status(404).json({ error: 'Vehicle not found' });
 
-      const [samplesDesc, alertRows, fuelRows] = await Promise.all([
+      const [samplesDesc, alertRows, fuelRows, linkedDevices, latestOtaRows] = await Promise.all([
         db
           .select()
           .from(telematicsSamples)
@@ -336,6 +543,42 @@ telematicsRouter.get(
           .where(and(eq(fuelTransactions.organizationId, orgId), eq(fuelTransactions.vehicleId, veh.id)))
           .orderBy(desc(fuelTransactions.purchasedAt))
           .limit(10),
+        db
+          .select({
+            device: telematicsGatewayDevices,
+            gatewayName: telematicsGateways.name,
+            gatewaySlug: telematicsGateways.slug,
+            gatewayPreset: telematicsGateways.providerPreset,
+          })
+          .from(telematicsGatewayDevices)
+          .leftJoin(telematicsGateways, eq(telematicsGatewayDevices.gatewayId, telematicsGateways.id))
+          .where(
+            and(
+              eq(telematicsGatewayDevices.organizationId, orgId),
+              eq(telematicsGatewayDevices.vehicleId, veh.id),
+              eq(telematicsGatewayDevices.isActive, true)
+            )
+          )
+          .orderBy(desc(telematicsGatewayDevices.updatedAt))
+          .limit(1),
+        db
+          .select({
+            job: telematicsOtaJobs,
+            rolloutName: telematicsOtaRollouts.name,
+            rolloutStatus: telematicsOtaRollouts.status,
+            vendor: telematicsFirmwareReleases.vendor,
+          })
+          .from(telematicsOtaJobs)
+          .innerJoin(telematicsOtaRollouts, eq(telematicsOtaJobs.rolloutId, telematicsOtaRollouts.id))
+          .innerJoin(telematicsFirmwareReleases, eq(telematicsOtaRollouts.releaseId, telematicsFirmwareReleases.id))
+          .where(
+            and(
+              eq(telematicsOtaJobs.organizationId, orgId),
+              eq(telematicsOtaJobs.vehicleId, veh.id)
+            )
+          )
+          .orderBy(desc(telematicsOtaJobs.createdAt))
+          .limit(1),
       ]);
 
       const samples = [...samplesDesc].reverse();
@@ -364,6 +607,9 @@ telematicsRouter.get(
           ? Number((fuelSlipEffs.reduce((a, b) => a + b, 0) / fuelSlipEffs.length).toFixed(2))
           : null;
 
+      const linked = linkedDevices[0];
+      const latestOta = latestOtaRows[0];
+
       res.json({
         vehicle: veh,
         samples,
@@ -372,6 +618,22 @@ telematicsRouter.get(
           maintenanceTitle: r.maintenanceTitle,
           maintenanceStatus: r.maintenanceStatus,
         })),
+        linkedDevice: linked
+          ? {
+              ...linked.device,
+              gatewayName: linked.gatewayName,
+              gatewaySlug: linked.gatewaySlug,
+              gatewayPreset: linked.gatewayPreset,
+            }
+          : null,
+        latestOtaJob: latestOta
+          ? {
+              ...latestOta.job,
+              rolloutName: latestOta.rolloutName,
+              rolloutStatus: latestOta.rolloutStatus,
+              vendor: latestOta.vendor,
+            }
+          : null,
         reconciliation: {
           avgCanEconomyKmPerL,
           avgFuelRateLph,
@@ -405,6 +667,7 @@ telematicsRouter.post(
     try {
       const orgId = req.orgContext!.organizationId;
       const frames = 'frames' in parsed.data ? parsed.data.frames : [parsed.data];
+      const activeRules = await getActiveCanPidMappingsForOrg(orgId);
 
       const vehicleIds = Array.from(new Set(frames.map((f) => f.vehicleId).filter(Boolean) as string[]));
       const vehicleList =
@@ -440,6 +703,7 @@ telematicsRouter.post(
           orgId,
           veh,
           input: frame,
+          customRules: activeRules,
         });
         ingestedSamples.push(result.sample);
         createdAlerts.push(...result.createdAlerts);
@@ -469,6 +733,8 @@ const simStepSchema = z.object({
   injectFault: z
     .enum(['NONE', 'COOLANT_SPIKE', 'MISFIRE_P0300', 'LOW_FUEL_RAIL_P0087', 'LOW_VOLTAGE_P0562'])
     .default('NONE'),
+  customFrameHex: z.string().max(400).optional(),
+  applyCustomPidRules: z.boolean().default(true),
 });
 
 telematicsRouter.post(
@@ -484,7 +750,8 @@ telematicsRouter.post(
 
     try {
       const orgId = req.orgContext!.organizationId;
-      const { vehicleId, injectFault } = parsed.data;
+      const { vehicleId, injectFault, customFrameHex, applyCustomPidRules } = parsed.data;
+      const activeRules = applyCustomPidRules ? await getActiveCanPidMappingsForOrg(orgId) : [];
 
       let targetVehicles: Array<typeof vehicles.$inferSelect> = [];
       if (vehicleId) {
@@ -519,6 +786,12 @@ telematicsRouter.post(
 
       const samples: unknown[] = [];
       const alertsCreated: unknown[] = [];
+      const injectedFrames = customFrameHex
+        ? customFrameHex
+            .split(/[\r\n|]+/)
+            .map((s) => s.trim())
+            .filter(Boolean)
+        : [];
 
       for (let i = 0; i < targetVehicles.length; i++) {
         const veh = targetVehicles[i];
@@ -540,10 +813,47 @@ telematicsRouter.post(
           injectFault: faultForUnit,
         });
 
+        const simInput: Obd2MetricInput = { ...generated };
+        const extraRawFrames: string[] = [];
+
+        if (i === 0 && injectedFrames.length > 0) {
+          extraRawFrames.push(...injectedFrames);
+          const customProbe = decodeCustomCanFrames(injectedFrames, activeRules);
+          if (customProbe.metrics.fuelRateLph !== undefined) delete simInput.fuelRateLph;
+          if (customProbe.metrics.fuelLevelPct !== undefined) delete simInput.fuelLevelPct;
+          if (customProbe.metrics.odometerKm !== undefined) delete simInput.odometerKm;
+          if (customProbe.metrics.rpm !== undefined) delete simInput.rpm;
+          if (customProbe.metrics.speedKmh !== undefined) delete simInput.speedKmh;
+          if (customProbe.metrics.coolantTempC !== undefined) delete simInput.coolantTempC;
+          if (customProbe.metrics.batteryVoltage !== undefined) delete simInput.batteryVoltage;
+          if (customProbe.metrics.engineLoadPct !== undefined) delete simInput.engineLoadPct;
+        } else if (activeRules.length > 0) {
+          const fuelRule = activeRules.find((r) => r.targetMetric === 'fuelRateLph');
+          if (fuelRule && generated.fuelRateLph >= (fuelRule.minValid ?? 0) && generated.fuelRateLph <= (fuelRule.maxValid ?? 999)) {
+            extraRawFrames.push(buildSampleFrameForRule(fuelRule, generated.fuelRateLph));
+            delete simInput.fuelRateLph;
+          }
+          const odoRule = activeRules.find((r) => r.targetMetric === 'odometerKm');
+          const nextOdo = (veh.currentOdometerKm || 0) + 1;
+          if (odoRule && nextOdo >= (odoRule.minValid ?? 0) && nextOdo <= (odoRule.maxValid ?? 9999999)) {
+            extraRawFrames.push(buildSampleFrameForRule(odoRule, nextOdo));
+            delete simInput.odometerKm;
+          }
+        }
+
+        if (extraRawFrames.length > 0) {
+          const baseFrames = generated.rawFrameHex
+            ? generated.rawFrameHex.split('|').map((s) => s.trim()).filter(Boolean)
+            : [];
+          simInput.rawFrames = [...baseFrames, ...extraRawFrames];
+          simInput.rawFrameHex = simInput.rawFrames.join(' | ').slice(0, 500);
+        }
+
         const result = await ingestTelemetryForVehicle({
           orgId,
           veh,
-          input: generated,
+          input: simInput,
+          customRules: activeRules,
         });
         samples.push(result.sample);
         alertsCreated.push(...result.createdAlerts);
@@ -752,3 +1062,112 @@ telematicsRouter.post(
     }
   }
 );
+
+// --- CAN FUEL THEFT & REFILL RECONCILIATION ---
+telematicsRouter.get(
+  '/telematics/fuel-reconciliation',
+  requireAuth,
+  requireOrgContext,
+  requirePermission('fuel:read'),
+  async (req: AuthRequest, res) => {
+    try {
+      const orgId = req.orgContext!.organizationId;
+      const [fuelAlertRows, fleetVehicles, recentSamples, recentReceipts] = await Promise.all([
+        db
+          .select({
+            alert: telematicsAlerts,
+            vehicleReg: vehicles.registrationNumber,
+            vehicleMake: vehicles.make,
+            vehicleModel: vehicles.model,
+          })
+          .from(telematicsAlerts)
+          .innerJoin(vehicles, eq(telematicsAlerts.vehicleId, vehicles.id))
+          .where(
+            and(
+              eq(telematicsAlerts.organizationId, orgId),
+              inArray(telematicsAlerts.alertType, ['FUEL_THEFT_SUSPECTED', 'UNLOGGED_REFILL'])
+            )
+          )
+          .orderBy(desc(telematicsAlerts.createdAt))
+          .limit(50),
+        db
+          .select()
+          .from(vehicles)
+          .where(and(eq(vehicles.organizationId, orgId), eq(vehicles.isArchived, false))),
+        db
+          .select()
+          .from(telematicsSamples)
+          .where(eq(telematicsSamples.organizationId, orgId))
+          .orderBy(desc(telematicsSamples.recordedAt))
+          .limit(300),
+        db
+          .select()
+          .from(fuelTransactions)
+          .where(eq(fuelTransactions.organizationId, orgId))
+          .orderBy(desc(fuelTransactions.purchasedAt))
+          .limit(200),
+      ]);
+
+      const vehicleComparisons = fleetVehicles
+        .map((veh) => {
+          const vSamples = recentSamples.filter(
+            (s) => s.vehicleId === veh.id && Number(s.instantKmPerL || 0) > 0
+          );
+          const vReceipts = recentReceipts.filter((f) => f.vehicleId === veh.id);
+          const receiptEffs = vReceipts
+            .map((r) => Number(r.calculatedEfficiencyKmPerL || 0))
+            .filter((n) => n > 0);
+          const avgCanKmPerL =
+            vSamples.length > 0
+              ? Number(
+                  (vSamples.reduce((a, s) => a + Number(s.instantKmPerL || 0), 0) / vSamples.length).toFixed(2)
+                )
+              : null;
+          const avgSlipKmPerL =
+            receiptEffs.length > 0
+              ? Number((receiptEffs.reduce((a, b) => a + b, 0) / receiptEffs.length).toFixed(2))
+              : null;
+          const variancePct =
+            avgCanKmPerL && avgSlipKmPerL
+              ? Number((((avgSlipKmPerL - avgCanKmPerL) / avgCanKmPerL) * 100).toFixed(1))
+              : null;
+          const openAlerts = fuelAlertRows.filter(
+            (a) => a.alert.vehicleId === veh.id && a.alert.status !== 'RESOLVED'
+          ).length;
+
+          return {
+            vehicleId: veh.id,
+            registrationNumber: veh.registrationNumber,
+            makeModel: `${veh.make} ${veh.model}`,
+            currentFuelLevelPct: veh.lastFuelLevelPct !== null ? Number(veh.lastFuelLevelPct) : null,
+            avgCanKmPerL,
+            avgSlipKmPerL,
+            variancePct,
+            receiptCount: vReceipts.length,
+            openAlerts,
+          };
+        })
+        .filter((v) => v.avgCanKmPerL !== null || v.avgSlipKmPerL !== null || v.openAlerts > 0);
+
+      const alerts = fuelAlertRows.map((r) => ({
+        ...r.alert,
+        vehicleReg: r.vehicleReg,
+        vehicleModel: `${r.vehicleMake} ${r.vehicleModel}`,
+      }));
+
+      res.json({
+        alerts,
+        summary: {
+          openTheftAlerts: alerts.filter((a) => a.alertType === 'FUEL_THEFT_SUSPECTED' && a.status !== 'RESOLVED').length,
+          openUnloggedRefills: alerts.filter((a) => a.alertType === 'UNLOGGED_REFILL' && a.status !== 'RESOLVED').length,
+          flaggedReceipts: recentReceipts.filter((r) => r.isAnomaly).length,
+        },
+        vehicleComparisons,
+      });
+    } catch (error) {
+      console.error('Fuel reconciliation failed:', error);
+      res.status(500).json({ error: 'Unable to compute CAN fuel reconciliation' });
+    }
+  }
+);
+

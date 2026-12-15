@@ -5,7 +5,10 @@ import { financeComplianceRouter } from './financeComplianceRoutes.ts';
 import { intelligenceAdminRouter } from './intelligenceAdminRoutes.ts';
 import { telematicsRouter } from './telematicsRoutes.ts';
 import { telematicsGatewayRouter } from './telematicsGatewayRoutes.ts';
+import { telematicsOtaRouter } from './telematicsOtaRoutes.ts';
+import { telematicsPidRouter } from './telematicsPidRoutes.ts';
 import { openApiSpec, serveSwaggerUi } from '../openapi.ts';
+import { apiErrorHandler } from '../errors.ts';
 
 export const apiV1Router = Router();
 
@@ -20,7 +23,15 @@ apiV1Router.use(financeComplianceRouter);
 apiV1Router.use(intelligenceAdminRouter);
 apiV1Router.use(telematicsRouter);
 apiV1Router.use(telematicsGatewayRouter);
+apiV1Router.use(telematicsOtaRouter);
+apiV1Router.use(telematicsPidRouter);
 
-apiV1Router.use((_req, res) => {
-  res.status(404).json({ error: 'API endpoint not found' });
+apiV1Router.use((req, res) => {
+  res.status(404).json({
+    error: 'API endpoint not found',
+    code: 'NOT_FOUND',
+    requestId: req.requestId || 'unknown',
+  });
 });
+
+apiV1Router.use(apiErrorHandler);

@@ -48,8 +48,16 @@ export const createPool = () => {
   return global._postgresPool;
 };
 
-const pool = createPool();
+export const pool = createPool();
 export const db = drizzle(pool, { schema });
+
+export async function closeDbPool(): Promise<void> {
+  if (global._postgresPool) {
+    const activePool = global._postgresPool;
+    global._postgresPool = undefined;
+    await activePool.end();
+  }
+}
 
 export type TenantDbExecutor = Parameters<Parameters<typeof db.transaction>[0]>[0];
 

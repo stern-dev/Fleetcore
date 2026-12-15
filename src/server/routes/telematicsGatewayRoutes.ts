@@ -9,10 +9,12 @@ import {
   telematicsGatewayDeliveries,
   telematicsGatewayDevices,
   telematicsGateways,
+  tripLocations,
   vehicles,
 } from '../../db/schema.ts';
 import { type AuthRequest, requireAuth, requireOrgContext, requirePermission } from '../auth.ts';
 import { recordAuditLog } from '../audit.ts';
+import { evaluateVehicleGeofences } from '../geofenceService.ts';
 import { broadcastToOrganization } from '../ws.ts';
 import {
   computeWebhookHmacSignature,
@@ -30,6 +32,8 @@ import {
   type GatewayProviderPreset,
 } from '../../shared/telematicsGateways.ts';
 import { ingestTelemetryForVehicle } from './telematicsRoutes.ts';
+import { ensureDemoOtaSeeded, processDeviceFirmwareCheckIn } from '../telematicsOtaService.ts';
+import { getActiveCanPidMappingsForOrg } from '../telematicsPidService.ts';
 
 export const telematicsGatewayRouter = Router();
 
@@ -269,10 +273,12 @@ async function processAuthenticatedGatewayIngest(params: {
     return { status: 400, body: { error: 'Invalid gateway telemetry payload' }, delivery };
   }
 
+  const activeCanRules = await getActiveCanPidMappingsForOrg(orgId);
   const ingestedSamples: unknown[] = [];
   const createdAlerts: unknown[] = [];
   let firstVehicle: typeof vehicles.$inferSelect | undefined;
   const firstExternalId = adaptedFrames.find((f) => f.externalDeviceId)?.externalDeviceId || null;
+  let lastOtaCheckIn: Awaited<ReturnType<typeof processDeviceFirmwareCheckIn>> = null;
 
   for (const frame of adaptedFrames.slice(0, 100)) {
     const veh = await resolveVehicleForGatewayFrame(orgId, frame);
@@ -286,9 +292,70 @@ async function processAuthenticatedGatewayIngest(params: {
         ...frame,
         source: 'HARDWARE_CAN',
       },
+      customRules: activeCanRules,
     });
     ingestedSamples.push(result.sample);
     createdAlerts.push(...result.createdAlerts);
+
+    if (frame.lat !== undefined && frame.lng !== undefined) {
+      await db.insert(tripLocations).values({
+        organizationId: orgId,
+        vehicleId: veh.id,
+        tripId: frame.tripId ?? null,
+        lat: frame.lat.toFixed(6),
+        lng: frame.lng.toFixed(6),
+        speedKmh: (frame.speedKmh ?? 0).toFixed(2),
+        heading: frame.heading ?? 0,
+        source: 'HARDWARE_GPS',
+      });
+
+      await db
+        .update(vehicles)
+        .set({
+          lastLat: frame.lat.toFixed(6),
+          lastLng: frame.lng.toFixed(6),
+          lastLocationSource: 'HARDWARE_GPS',
+          lastLocationAt: new Date(),
+        })
+        .where(eq(vehicles.id, veh.id));
+
+      const geofenceEvents = await evaluateVehicleGeofences({
+        organizationId: orgId,
+        vehicleId: veh.id,
+        registrationNumber: veh.registrationNumber,
+        prevLat: veh.lastLat,
+        prevLng: veh.lastLng,
+        currLat: frame.lat,
+        currLng: frame.lng,
+        source: 'HARDWARE_GPS',
+      });
+
+      broadcastToOrganization(orgId, {
+        type: 'location:updated',
+        payload: {
+          vehicleId: veh.id,
+          registrationNumber: veh.registrationNumber,
+          lat: frame.lat,
+          lng: frame.lng,
+          speedKmh: frame.speedKmh ?? 0,
+          source: 'HARDWARE_GPS',
+          recordedAt: new Date().toISOString(),
+          geofenceEvents,
+        },
+      });
+    }
+
+    const otaCheckIn = await processDeviceFirmwareCheckIn({
+      orgId,
+      externalDeviceId: frame.externalDeviceId,
+      vehicleId: veh.id,
+      firmwareVersion: frame.firmwareVersion,
+      otaStatus: frame.otaStatus,
+      otaError: frame.otaError,
+    });
+    if (otaCheckIn) {
+      lastOtaCheckIn = otaCheckIn;
+    }
   }
 
   if (ingestedSamples.length === 0) {
@@ -347,6 +414,7 @@ async function processAuthenticatedGatewayIngest(params: {
       matchedVehicleReg: firstVehicle?.registrationNumber || null,
       ingestedCount: ingestedSamples.length,
       alertsCreatedCount: createdAlerts.length,
+      otaCheckIn: lastOtaCheckIn,
     },
     delivery,
   };
@@ -540,6 +608,7 @@ telematicsGatewayRouter.get(
   async (req: AuthRequest, res) => {
     try {
       const orgId = req.orgContext!.organizationId;
+      await ensureDemoOtaSeeded(orgId);
       const [gatewayRows, deviceRows, deliveryRows, legacyOrgRows, fleetVehicles] = await Promise.all([
         db
           .select()

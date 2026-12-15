@@ -13,14 +13,17 @@ import {
   inspections,
   maintenanceRecords,
   maintenanceSchedules,
+  telematicsSamples,
   tripLocations,
   trips,
   vehicles,
 } from '../../db/schema.ts';
 import { type AuthRequest, requireAuth, requireOrgContext, requirePermission } from '../auth.ts';
 import { createNotificationIfNew, recordAuditLog } from '../audit.ts';
-import { calculateFuelMetrics, hasPermission, haversineDistanceMeters } from '../../shared/rbac.ts';
+import { evaluateVehicleGeofences } from '../geofenceService.ts';
+import { calculateFuelMetrics, hasPermission } from '../../shared/rbac.ts';
 import { validateMonotonicOdometer } from '../../shared/fleetIntegrity.ts';
+import { computePaginationMeta, slicePaginatedRows } from '../../shared/fleetIntelligence.ts';
 import { isSafeHttpOrRelativeUrl, verifyTenantEntityRefs } from '../tenantGuards.ts';
 import { broadcastToOrganization } from '../ws.ts';
 
@@ -57,14 +60,45 @@ financeComplianceRouter.get(
         .where(eq(fuelTransactions.organizationId, orgId))
         .orderBy(desc(fuelTransactions.purchasedAt));
 
+      const search = String(req.query.search || '').trim().toLowerCase();
+      const statusFilter = String(req.query.status || '').trim();
+      const anomalyOnly = req.query.anomalyOnly === 'true';
+
+      let mapped = rows.map((r) => ({
+        ...r.fuel,
+        vehicleReg: r.vehicleReg,
+        vehicleModel: r.vehicleModel,
+        driverName: r.driverName,
+        tripCode: r.tripCode,
+      }));
+
+      if (statusFilter && statusFilter !== 'ALL') {
+        mapped = mapped.filter((t) => t.status === statusFilter);
+      }
+      if (anomalyOnly) {
+        mapped = mapped.filter((t) => t.isAnomaly);
+      }
+      if (search) {
+        mapped = mapped.filter(
+          (t) =>
+            t.vehicleReg.toLowerCase().includes(search) ||
+            t.station.toLowerCase().includes(search) ||
+            (t.driverName || '').toLowerCase().includes(search) ||
+            (t.tripCode || '').toLowerCase().includes(search)
+        );
+      }
+
+      const hasPagination = req.query.page !== undefined || req.query.limit !== undefined;
+      if (hasPagination) {
+        const page = Math.max(1, Number.parseInt(String(req.query.page || '1'), 10) || 1);
+        const limit = Math.min(100, Math.max(1, Number.parseInt(String(req.query.limit || '25'), 10) || 25));
+        const sliced = slicePaginatedRows(mapped, page, limit);
+        return res.json({ transactions: sliced.items, pagination: sliced.pagination });
+      }
+
       res.json({
-        transactions: rows.map((r) => ({
-          ...r.fuel,
-          vehicleReg: r.vehicleReg,
-          vehicleModel: r.vehicleModel,
-          driverName: r.driverName,
-          tripCode: r.tripCode,
-        })),
+        transactions: mapped,
+        pagination: computePaginationMeta({ page: 1, limit: Math.max(1, mapped.length), total: mapped.length }),
       });
     } catch (error) {
       console.error('List fuel failed:', error);
@@ -394,13 +428,35 @@ financeComplianceRouter.get(
         .where(and(...conditions))
         .orderBy(desc(expenses.expenseDate));
 
+      const search = String(req.query.search || '').trim().toLowerCase();
+      let mapped = rows.map((r) => ({
+        ...r.expense,
+        vehicleReg: r.vehicleReg,
+        driverName: r.driverName,
+        tripCode: r.tripCode,
+      }));
+
+      if (search) {
+        mapped = mapped.filter(
+          (e) =>
+            e.description.toLowerCase().includes(search) ||
+            e.category.toLowerCase().includes(search) ||
+            (e.vehicleReg || '').toLowerCase().includes(search) ||
+            (e.driverName || '').toLowerCase().includes(search)
+        );
+      }
+
+      const hasPagination = req.query.page !== undefined || req.query.limit !== undefined;
+      if (hasPagination) {
+        const page = Math.max(1, Number.parseInt(String(req.query.page || '1'), 10) || 1);
+        const limit = Math.min(100, Math.max(1, Number.parseInt(String(req.query.limit || '25'), 10) || 25));
+        const sliced = slicePaginatedRows(mapped, page, limit);
+        return res.json({ expenses: sliced.items, pagination: sliced.pagination });
+      }
+
       res.json({
-        expenses: rows.map((r) => ({
-          ...r.expense,
-          vehicleReg: r.vehicleReg,
-          driverName: r.driverName,
-          tripCode: r.tripCode,
-        })),
+        expenses: mapped,
+        pagination: computePaginationMeta({ page: 1, limit: Math.max(1, mapped.length), total: mapped.length }),
       });
     } catch (error) {
       console.error('List expenses failed:', error);
@@ -1288,48 +1344,17 @@ financeComplianceRouter.post(
         })
         .where(eq(vehicles.id, veh.id));
 
-      // Evaluate geofence proximity
-      const orgGeofences = await db
-        .select()
-        .from(geofences)
-        .where(and(eq(geofences.organizationId, orgId), eq(geofences.isActive, true)));
-
-      const geofenceEvents: Array<{ geofenceName: string; event: 'ENTRY' | 'EXIT' }> = [];
-      for (const gf of orgGeofences) {
-        const prevDist =
-          veh.lastLat && veh.lastLng
-            ? haversineDistanceMeters(Number(veh.lastLat), Number(veh.lastLng), Number(gf.centerLat), Number(gf.centerLng))
-            : Infinity;
-        const currDist = haversineDistanceMeters(d.lat, d.lng, Number(gf.centerLat), Number(gf.centerLng));
-        const wasInside = prevDist <= gf.radiusMeters;
-        const isInside = currDist <= gf.radiusMeters;
-
-        if (!wasInside && isInside && gf.alertOnEntry) {
-          geofenceEvents.push({ geofenceName: gf.name, event: 'ENTRY' });
-          await createNotificationIfNew({
-            organizationId: orgId,
-            category: 'GEOFENCE',
-            severity: 'INFO',
-            title: `Geofence Entry: ${veh.registrationNumber}`,
-            message: `${veh.registrationNumber} entered ${gf.name} (${d.source}).`,
-            dedupKey: `gf_in_${veh.id}_${gf.id}_${new Date().toISOString().slice(0, 13)}`,
-            entityType: 'VEHICLE',
-            entityId: veh.id,
-          });
-        } else if (wasInside && !isInside && gf.alertOnExit) {
-          geofenceEvents.push({ geofenceName: gf.name, event: 'EXIT' });
-          await createNotificationIfNew({
-            organizationId: orgId,
-            category: 'GEOFENCE',
-            severity: 'INFO',
-            title: `Geofence Exit: ${veh.registrationNumber}`,
-            message: `${veh.registrationNumber} exited ${gf.name} (${d.source}).`,
-            dedupKey: `gf_out_${veh.id}_${gf.id}_${new Date().toISOString().slice(0, 13)}`,
-            entityType: 'VEHICLE',
-            entityId: veh.id,
-          });
-        }
-      }
+      // Evaluate geofence proximity using unified service
+      const geofenceEvents = await evaluateVehicleGeofences({
+        organizationId: orgId,
+        vehicleId: veh.id,
+        registrationNumber: veh.registrationNumber,
+        prevLat: veh.lastLat,
+        prevLng: veh.lastLng,
+        currLat: d.lat,
+        currLng: d.lng,
+        source: d.source,
+      });
 
       broadcastToOrganization(orgId, {
         type: 'location:updated',
@@ -1403,6 +1428,17 @@ financeComplianceRouter.post(
           })
           .where(eq(vehicles.id, veh.id));
 
+        const geofenceEvents = await evaluateVehicleGeofences({
+          organizationId: orgId,
+          vehicleId: veh.id,
+          registrationNumber: veh.registrationNumber,
+          prevLat: veh.lastLat,
+          prevLng: veh.lastLng,
+          currLat: nextLat,
+          currLng: nextLng,
+          source: 'SIMULATED',
+        });
+
         const payload = {
           vehicleId: veh.id,
           registrationNumber: veh.registrationNumber,
@@ -1411,6 +1447,7 @@ financeComplianceRouter.post(
           speedKmh,
           source: 'SIMULATED',
           recordedAt: new Date().toISOString(),
+          geofenceEvents,
         };
         updates.push(payload);
         broadcastToOrganization(orgId, { type: 'location:updated', payload });
@@ -1420,6 +1457,133 @@ financeComplianceRouter.post(
     } catch (error) {
       console.error('Simulation step failed:', error);
       res.status(500).json({ error: 'Unable to step GPS simulation' });
+    }
+  }
+);
+
+financeComplianceRouter.get(
+  '/tracking/trips/:tripId/replay',
+  requireAuth,
+  requireOrgContext,
+  requirePermission('tracking:read'),
+  async (req: AuthRequest, res) => {
+    try {
+      const orgId = req.orgContext!.organizationId;
+      const [tripRow] = await db
+        .select({
+          trip: trips,
+          vehicleReg: vehicles.registrationNumber,
+          vehicleMake: vehicles.make,
+          vehicleModel: vehicles.model,
+          driverName: drivers.fullName,
+        })
+        .from(trips)
+        .leftJoin(vehicles, eq(trips.vehicleId, vehicles.id))
+        .leftJoin(drivers, eq(trips.driverId, drivers.id))
+        .where(and(eq(trips.id, req.params.tripId), eq(trips.organizationId, orgId)))
+        .limit(1);
+
+      if (!tripRow) return res.status(404).json({ error: 'Trip not found' });
+
+      const [rawLocations, orgGeofences, tripSamples] = await Promise.all([
+        db
+          .select()
+          .from(tripLocations)
+          .where(and(eq(tripLocations.organizationId, orgId), eq(tripLocations.tripId, tripRow.trip.id)))
+          .orderBy(asc(tripLocations.recordedAt)),
+        db.select().from(geofences).where(and(eq(geofences.organizationId, orgId), eq(geofences.isActive, true))),
+        tripRow.trip.vehicleId
+          ? db
+              .select()
+              .from(telematicsSamples)
+              .where(
+                and(
+                  eq(telematicsSamples.organizationId, orgId),
+                  eq(telematicsSamples.vehicleId, tripRow.trip.vehicleId)
+                )
+              )
+              .orderBy(desc(telematicsSamples.recordedAt))
+              .limit(200)
+          : Promise.resolve([]),
+      ]);
+
+      // Fallback synthetic anchor points if trip has departure/destination coordinates but zero GPS pings yet
+      const baseLocations =
+        rawLocations.length > 0
+          ? rawLocations
+          : tripRow.trip.departureLat && tripRow.trip.destinationLat
+            ? [
+                {
+                  id: `${tripRow.trip.id}-start`,
+                  lat: tripRow.trip.departureLat,
+                  lng: tripRow.trip.departureLng || '36.890200',
+                  speedKmh: '0',
+                  heading: 0,
+                  source: 'PLANNED_ORIGIN',
+                  recordedAt: tripRow.trip.actualDeparture || tripRow.trip.plannedDeparture,
+                },
+                {
+                  id: `${tripRow.trip.id}-end`,
+                  lat: tripRow.trip.destinationLat,
+                  lng: tripRow.trip.destinationLng || '39.668200',
+                  speedKmh: '0',
+                  heading: 0,
+                  source: 'PLANNED_DEST',
+                  recordedAt: tripRow.trip.actualArrival || tripRow.trip.plannedArrival,
+                },
+              ]
+            : [];
+
+      const waypoints = baseLocations.map((pt, idx) => {
+        const ptTime = new Date(pt.recordedAt).getTime();
+        let matchedSample: (typeof tripSamples)[number] | null = null;
+        let bestDelta = 15 * 60 * 1000;
+        for (const s of tripSamples) {
+          const delta = Math.abs(new Date(s.recordedAt).getTime() - ptTime);
+          if (delta <= bestDelta) {
+            bestDelta = delta;
+            matchedSample = s;
+          }
+        }
+        return {
+          index: idx,
+          id: pt.id,
+          lat: Number(pt.lat),
+          lng: Number(pt.lng),
+          speedKmh: Number(pt.speedKmh || matchedSample?.speedKmh || 0),
+          heading: Number(pt.heading || 0),
+          source: pt.source,
+          recordedAt: new Date(pt.recordedAt).toISOString(),
+          rpm: matchedSample ? matchedSample.rpm : null,
+          fuelRateLph: matchedSample?.fuelRateLph ? Number(matchedSample.fuelRateLph) : null,
+          fuelLevelPct: matchedSample?.fuelLevelPct ? Number(matchedSample.fuelLevelPct) : null,
+          coolantTempC: matchedSample?.coolantTempC ? Number(matchedSample.coolantTempC) : null,
+          instantKmPerL: matchedSample?.instantKmPerL ? Number(matchedSample.instantKmPerL) : null,
+        };
+      });
+
+      const speeds = waypoints.map((w) => w.speedKmh).filter((s) => s > 0);
+      res.json({
+        trip: {
+          ...tripRow.trip,
+          vehicleReg: tripRow.vehicleReg,
+          vehicleModel: tripRow.vehicleMake ? `${tripRow.vehicleMake} ${tripRow.vehicleModel}` : null,
+          driverName: tripRow.driverName,
+        },
+        waypoints,
+        geofences: orgGeofences,
+        summary: {
+          waypointCount: waypoints.length,
+          hasLiveTrace: rawLocations.length > 0,
+          maxSpeedKmh: speeds.length ? Math.max(...speeds) : 0,
+          avgSpeedKmh: speeds.length
+            ? Number((speeds.reduce((a, b) => a + b, 0) / speeds.length).toFixed(1))
+            : 0,
+        },
+      });
+    } catch (error) {
+      console.error('Trip replay query failed:', error);
+      res.status(500).json({ error: 'Unable to load trip replay telemetry' });
     }
   }
 );

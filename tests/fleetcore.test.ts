@@ -28,9 +28,13 @@ import {
   mpesaTransactions,
   organizations,
   telematicsAlerts,
+  telematicsCanPidMappings,
+  telematicsFirmwareReleases,
   telematicsGatewayDeliveries,
   telematicsGatewayDevices,
   telematicsGateways,
+  telematicsOtaJobs,
+  telematicsOtaRollouts,
   telematicsSamples,
   users,
   vehicleCatalog,
@@ -50,6 +54,32 @@ import {
   parseIpAllowlistText,
 } from '../src/shared/telematicsGateways.ts';
 import {
+  CAN_PID_PRESETS,
+  buildSampleFrameForRule,
+  decodeCustomCanFrames,
+  evaluateRuleAgainstParsedFrame,
+  extractMode22PollCommands,
+  parseRawCanLine,
+  type CanPidMappingRule,
+} from '../src/shared/canPidMappings.ts';
+import {
+  EAST_AFRICAN_TRUCK_PACKS,
+  buildTelemetryDeltaSeries,
+  computeProfileImportPreview,
+  exportCanPidProfile,
+  getRuleConflictKey,
+  parseCanPidProfileText,
+} from '../src/shared/canPidProfiles.ts';
+import {
+  buildVendorOtaCommand,
+  buildVendorVersionCheckCommand,
+  compareVersionDrift,
+  evaluateRolloutState,
+  isValidHttpsFirmwareUrl,
+  isValidSha256Hex,
+  partitionCanaryDevices,
+} from '../src/shared/telematicsOta.ts';
+import {
   computeWebhookHmacSignature,
   generateGatewayBearerToken,
   generateHmacSecret,
@@ -57,6 +87,16 @@ import {
 } from '../src/server/telematicsCrypto.ts';
 import { buildRlsMigrationSql, TENANT_SCOPED_TABLES } from '../src/db/schema/rls.ts';
 import { isTransientPoolError, withTenantContext } from '../src/db/index.ts';
+import { PERFORMANCE_INDEX_DEFINITIONS } from '../src/db/indexes.ts';
+import {
+  DEFAULT_RATE_TIERS,
+  SlidingWindowRateLimiter,
+  computeDriverScorecards,
+  computePaginationMeta,
+  evaluateCanFuelAnomaly,
+  evaluateOdometerMaintenanceTriggers,
+  slicePaginatedRows,
+} from '../src/shared/fleetIntelligence.ts';
 import {
   formatDarajaTimestamp,
   generateDarajaPassword,
@@ -1651,6 +1691,623 @@ describe('Hardware Gateway Profiles, Provider Adapters, HMAC & IP Allowlist', ()
     expect(verifyWebhookHmacSignature(hmac.secret, `${payload} `, sig)).toBe(false);
     expect(verifyWebhookHmacSignature('wrong_secret', payload, sig)).toBe(false);
     expect(verifyWebhookHmacSignature(hmac.secret, payload, 'not-hex')).toBe(false);
+  });
+});
+
+describe('Remote Firmware OTA Scheduler, Canary Rollouts & Batch Version Verification', () => {
+  it('registers OTA releases, rollouts, and jobs in Drizzle schema and TENANT_SCOPED_TABLES', () => {
+    const relCols = getTableConfig(telematicsFirmwareReleases).columns.map((c) => c.name);
+    expect(relCols).toContain('vendor');
+    expect(relCols).toContain('checksum_sha256');
+    expect(relCols).toContain('download_url');
+
+    const rollCols = getTableConfig(telematicsOtaRollouts).columns.map((c) => c.name);
+    expect(rollCols).toContain('canary_pct');
+    expect(rollCols).toContain('failure_threshold_pct');
+    expect(rollCols).toContain('halted_reason');
+
+    const jobCols = getTableConfig(telematicsOtaJobs).columns.map((c) => c.name);
+    expect(jobCols).toContain('ring');
+    expect(jobCols).toContain('command_payload');
+    expect(jobCols).toContain('target_version');
+
+    expect(TENANT_SCOPED_TABLES).toContain('telematics_firmware_releases');
+    expect(TENANT_SCOPED_TABLES).toContain('telematics_ota_rollouts');
+    expect(TENANT_SCOPED_TABLES).toContain('telematics_ota_jobs');
+  });
+
+  it('validates HTTPS firmware URLs, blocks SSRF/local hosts, and verifies SHA-256 digests', () => {
+    expect(isValidHttpsFirmwareUrl('https://ota.fleetcore.africa/firmware/FMC003.bin')).toBe(true);
+    expect(isValidHttpsFirmwareUrl('http://ota.fleetcore.africa/firmware/FMC003.bin')).toBe(false);
+    expect(isValidHttpsFirmwareUrl('https://127.0.0.1/fw.bin')).toBe(false);
+    expect(isValidHttpsFirmwareUrl('https://169.254.169.254/latest')).toBe(false);
+    expect(isValidHttpsFirmwareUrl('https://10.0.0.5/fw.bin')).toBe(false);
+    expect(isValidHttpsFirmwareUrl('javascript:alert(1)')).toBe(false);
+
+    const validSha = '4a7f9c12d83e6b0f54a1c389b2e74d91a0f8c23b6e5d4a1c8f0b7e2d9c6a3e10';
+    expect(isValidSha256Hex(validSha)).toBe(true);
+    expect(isValidSha256Hex('short')).toBe(false);
+  });
+
+  it('builds Teltonika Codec 12 and Queclink AT+GTUPD commands plus version check queries', () => {
+    const sha = '4a7f9c12d83e6b0f54a1c389b2e74d91a0f8c23b6e5d4a1c8f0b7e2d9c6a3e10';
+    const telCmd = buildVendorOtaCommand({
+      vendor: 'TELTONIKA',
+      externalDeviceId: '352093089412781',
+      version: '03.29.00.Rev.14',
+      downloadUrl: 'https://ota.fleetcore.africa/tel.bin',
+      checksumSha256: sha,
+    });
+    const parsedTel = JSON.parse(telCmd);
+    expect(parsedTel.protocol).toBe('TELTONIKA_CODEC12');
+    expect(parsedTel.imei).toBe('352093089412781');
+    expect(parsedTel.fotaManifest.sha256).toBe(sha);
+    expect(buildVendorVersionCheckCommand('TELTONIKA', '352093089412781')).toContain('getver');
+
+    const queCmd = buildVendorOtaCommand({
+      vendor: 'QUECLINK',
+      externalDeviceId: '864920051184920',
+      version: 'GV500MAP_R04A12',
+      downloadUrl: 'https://ota.fleetcore.africa/que.bin',
+      checksumSha256: sha,
+    });
+    expect(queCmd).toContain('AT+GTUPD=fleetcore,0,3,5,2,,,https://ota.fleetcore.africa/que.bin');
+    expect(buildVendorVersionCheckCommand('QUECLINK', '864920051184920')).toContain('AT+GTRTO=gv');
+  });
+
+  it('partitions canary rings and triggers CANARY_PASSED, AUTO_HALTED, and COMPLETED transitions', () => {
+    const split = partitionCanaryDevices(['d1', 'd2', 'd3', 'd4', 'd5'], 20);
+    expect(split.canary).toEqual(['d1']);
+    expect(split.fleetBatch).toEqual(['d2', 'd3', 'd4', 'd5']);
+
+    const canaryPassed = evaluateRolloutState({
+      currentStatus: 'CANARY_ACTIVE',
+      failureThresholdPct: 25,
+      jobs: [
+        { ring: 'CANARY', status: 'VERIFIED' },
+        { ring: 'FLEET_BATCH', status: 'PENDING_PROMOTION' },
+        { ring: 'FLEET_BATCH', status: 'PENDING_PROMOTION' },
+      ],
+    });
+    expect(canaryPassed.nextRolloutStatus).toBe('CANARY_PASSED');
+    expect(canaryPassed.shouldAutoHalt).toBe(false);
+    expect(canaryPassed.heldCount).toBe(2);
+
+    const autoHalted = evaluateRolloutState({
+      currentStatus: 'CANARY_ACTIVE',
+      failureThresholdPct: 25,
+      jobs: [
+        { ring: 'CANARY', status: 'FAILED' },
+        { ring: 'CANARY', status: 'VERIFIED' },
+        { ring: 'FLEET_BATCH', status: 'PENDING_PROMOTION' },
+      ],
+    });
+    expect(autoHalted.canaryFailurePct).toBe(50);
+    expect(autoHalted.shouldAutoHalt).toBe(true);
+    expect(autoHalted.nextRolloutStatus).toBe('AUTO_HALTED');
+
+    const completed = evaluateRolloutState({
+      currentStatus: 'FLEET_ACTIVE',
+      failureThresholdPct: 25,
+      jobs: [
+        { ring: 'CANARY', status: 'VERIFIED' },
+        { ring: 'FLEET_BATCH', status: 'VERIFIED' },
+      ],
+    });
+    expect(completed.nextRolloutStatus).toBe('COMPLETED');
+  });
+
+  it('extracts firmwareVersion & OTA check-in status from hardware webhooks and compares drift', () => {
+    const frames = adaptIncomingProviderPayload(
+      {
+        imei: '352093089412781',
+        fw: '03.29.00.Rev.14',
+        otaStatus: 'VERIFIED',
+        io: { sp: 65, rpm: 1850 },
+      },
+      'TELTONIKA'
+    );
+    expect(frames[0].firmwareVersion).toBe('03.29.00.Rev.14');
+    expect(frames[0].otaStatus).toBe('VERIFIED');
+    expect(compareVersionDrift('03.29.00.Rev.14', '03.29.00.Rev.14')).toBe('UP_TO_DATE');
+    expect(compareVersionDrift('03.27.14.Rev.05', '03.29.00.Rev.14')).toBe('OUTDATED');
+    expect(compareVersionDrift(null, '03.29.00.Rev.14')).toBe('UNKNOWN');
+  });
+});
+
+describe('Custom CAN Bus PID Mapping Editor & SAE J1939 Decoder', () => {
+  it('defines telematics_can_pid_mappings columns and registers table in TENANT_SCOPED_TABLES', () => {
+    const pidCols = getTableConfig(telematicsCanPidMappings).columns.map((c) => c.name);
+    expect(pidCols).toContain('protocol_mode');
+    expect(pidCols).toContain('match_identifier');
+    expect(pidCols).toContain('target_metric');
+    expect(pidCols).toContain('j1939_pgn');
+    expect(pidCols).toContain('j1939_spn');
+    expect(pidCols).toContain('bit_mask_hex');
+    expect(pidCols).toContain('endianness');
+    expect(TENANT_SCOPED_TABLES).toContain('telematics_can_pid_mappings');
+  });
+
+  it('decodes J1939 PGNs, proprietary 11-bit bitmasked CAN IDs, and Mode 22 PIDs into fuel and odometer metrics', () => {
+    const activeRules: CanPidMappingRule[] = CAN_PID_PRESETS.map((p, idx) => ({
+      id: `rule-${idx}`,
+      isActive: true,
+      ...p.rule,
+    }));
+
+    const decoded = decodeRawCanFrames(
+      [
+        '18FEF200#4001FFFFFFFFFFFF', // J1939 PGN 65266 SPN 183 -> 16.00 L/h
+        '18FEC100#80D02B02FFFFFFFF', // J1939 PGN 65217 SPN 917 -> 182129 km
+        '7E8 04 62 10 4A 90',       // Toyota Mode 22 104A -> 72.0%
+      ],
+      activeRules
+    );
+
+    expect(decoded.fuelRateLph).toBe(16);
+    expect(decoded.odometerKm).toBe(182129);
+    expect(decoded.fuelLevelPct).toBe(72);
+    expect(decoded.matchedCustomRuleIds?.length).toBeGreaterThanOrEqual(3);
+
+    // Proprietary Isuzu 0x3B4 with 12-bit mask 0x0FFF & Big Endian bytes 2..3
+    const isuzuOnly = activeRules.filter((r) => r.matchIdentifier === '3B4');
+    const normalizedIsuzu = normalizeTelemetryFrame(
+      {
+        source: 'HARDWARE_CAN',
+        rawFrames: ['3B4#0000834800000000', '41 0C 1C 20', '41 0D 44'],
+      },
+      isuzuOnly
+    );
+    expect(normalizedIsuzu.fuelRateLph).toBe(16.8);
+    expect(normalizedIsuzu.rpm).toBe(1800);
+    expect(normalizedIsuzu.speedKmh).toBe(68);
+  });
+
+  it('supports bitShift, signed two-complement math, out-of-range filtering, and frame round-tripping', () => {
+    const signedRule: CanPidMappingRule = {
+      id: 'signed-coolant',
+      name: 'Signed Temp Rule',
+      manufacturer: 'CUSTOM',
+      protocolMode: 'CAN_ID',
+      matchIdentifier: '4A0',
+      targetMetric: 'coolantTempC',
+      j1939Pgn: 65262,
+      j1939Spn: 110,
+      startByte: 1,
+      byteLength: 2,
+      endianness: 'BIG_ENDIAN',
+      bitMaskHex: '0FF0',
+      bitShift: 4,
+      signed: true,
+      scale: 0.5,
+      offset: 0,
+      minValid: -40,
+      maxValid: 150,
+      isActive: true,
+    };
+
+    // Bytes 1..2 = 0xFE 0xC0 -> masked 0x0FF0 = 0x0EC0 -> >> 4 = 0xEC (236 in 8-bit signed = -20) * 0.5 = -10.0 °C
+    const parsedNeg = parseRawCanLine('4A0#00FEC00000000000');
+    expect(parsedNeg).not.toBeNull();
+    const negStep = evaluateRuleAgainstParsedFrame(signedRule, parsedNeg!);
+    expect(negStep.status).toBe('DECODED');
+    expect(negStep.roundedValue).toBe(-10);
+
+    // J1939 0xFFFF Not-Available sentinel must be rejected by maxValid bound
+    const j1939FuelRule: CanPidMappingRule = {
+      id: 'j1939-fuel',
+      isActive: true,
+      ...CAN_PID_PRESETS[0].rule,
+    };
+    const parsedNa = parseRawCanLine('18FEF200#FFFFFFFFFFFFFFFF');
+    const naStep = evaluateRuleAgainstParsedFrame(j1939FuelRule, parsedNa!);
+    expect(naStep.status).toBe('OUT_OF_RANGE');
+
+    // Round-trip sample frame generation
+    const encodedFrame = buildSampleFrameForRule(j1939FuelRule, 22.5);
+    const roundTripped = decodeCustomCanFrames([encodedFrame], [j1939FuelRule]);
+    expect(roundTripped.metrics.fuelRateLph).toBeCloseTo(22.5, 2);
+  });
+
+  it('extracts Mode 22 ELM327 poll commands and adapts gateway canFrames arrays', () => {
+    const mode22Rule: CanPidMappingRule = {
+      id: 'm22',
+      isActive: true,
+      ...CAN_PID_PRESETS[3].rule,
+    };
+    expect(extractMode22PollCommands([mode22Rule])).toEqual(['22104A']);
+
+    const adapted = adaptIncomingProviderPayload(
+      {
+        imei: '352093089412781',
+        canFrames: ['18FEF200#4001FFFFFFFFFFFF', '18FEC100#80D02B02FFFFFFFF'],
+        io: { sp: 70, rpm: 1900 },
+      },
+      'TELTONIKA'
+    );
+    expect(adapted[0].rawFrames).toEqual(['18FEF200#4001FFFFFFFFFFFF', '18FEC100#80D02B02FFFFFFFF']);
+  });
+});
+
+describe('CAN PID Profile JSON/YAML Portability, East African Packs & Odometer Delta Curve', () => {
+  it('round-trips rules through JSON and YAML export/import preserving hex masks and bounds', () => {
+    const isuzuPack = EAST_AFRICAN_TRUCK_PACKS.find((p) => p.id === 'ea-isuzu-nqr-frr-fvr')!;
+    const jsonText = exportCanPidProfile(isuzuPack.rules, {
+      format: 'json',
+      profileName: 'Isuzu Corridor JSON',
+    });
+    const yamlText = exportCanPidProfile(isuzuPack.rules, {
+      format: 'yaml',
+      profileName: 'Isuzu Corridor YAML',
+    });
+
+    const parsedJson = parseCanPidProfileText(jsonText, 'auto');
+    expect(parsedJson.ok).toBe(true);
+    expect(parsedJson.formatDetected).toBe('json');
+    expect(parsedJson.rules).toHaveLength(isuzuPack.rules.length);
+    expect(parsedJson.rules[0].bitMaskHex).toBe('0FFF');
+
+    const parsedYaml = parseCanPidProfileText(yamlText, 'auto');
+    expect(parsedYaml.ok).toBe(true);
+    expect(parsedYaml.formatDetected).toBe('yaml');
+    expect(parsedYaml.rules).toHaveLength(isuzuPack.rules.length);
+    expect(parsedYaml.rules[0].matchIdentifier).toBe('3B4');
+    expect(parsedYaml.rules[0].bitMaskHex).toBe('0FFF');
+  });
+
+  it('rejects out-of-bounds byte windows and unsafe custom YAML tags', () => {
+    const unsafeYaml = `schemaVersion: "1.0"
+rules:
+  - name: !!js/function 'function(){return 1}'
+    protocolMode: CAN_ID
+    matchIdentifier: "3B4"
+    targetMetric: fuelRateLph
+    startByte: 0
+    byteLength: 2
+    scale: 0.05`;
+    const unsafeRes = parseCanPidProfileText(unsafeYaml, 'yaml');
+    expect(unsafeRes.ok).toBe(false);
+
+    const invalidBoundsJson = JSON.stringify({
+      schemaVersion: '1.0',
+      rules: [
+        {
+          name: 'Broken Byte Window',
+          protocolMode: 'J1939_PGN',
+          matchIdentifier: 'FEF2',
+          targetMetric: 'fuelRateLph',
+          startByte: 6,
+          byteLength: 4,
+          scale: 0.05,
+        },
+      ],
+    });
+    const boundsRes = parseCanPidProfileText(invalidBoundsJson, 'json');
+    expect(boundsRes.ok).toBe(false);
+    expect(boundsRes.errors[0]).toContain('exceeds 8-byte CAN frame');
+  });
+
+  it('detects and skips duplicate rules across equivalent J1939/Mode22 identifiers and intra-file duplicates', () => {
+    const existingRules: CanPidMappingRule[] = [
+      {
+        id: 'existing-1',
+        name: 'Org J1939 Fuel Rate',
+        manufacturer: 'GENERIC_J1939',
+        protocolMode: 'J1939_PGN',
+        matchIdentifier: 'FEF2',
+        targetMetric: 'fuelRateLph',
+        j1939Pgn: 65266,
+        j1939Spn: 183,
+        startByte: 0,
+        byteLength: 2,
+        endianness: 'LITTLE_ENDIAN',
+        bitMaskHex: null,
+        bitShift: 0,
+        signed: false,
+        scale: 0.05,
+        offset: 0,
+        minValid: 0,
+        maxValid: 250,
+        isActive: true,
+      },
+      {
+        id: 'existing-2',
+        name: 'Org Mode 22 Fuel Level',
+        manufacturer: 'TOYOTA',
+        protocolMode: 'OBD_MODE22',
+        matchIdentifier: '22104A',
+        targetMetric: 'fuelLevelPct',
+        j1939Pgn: 65276,
+        j1939Spn: 96,
+        startByte: 0,
+        byteLength: 1,
+        endianness: 'BIG_ENDIAN',
+        bitMaskHex: null,
+        bitShift: 0,
+        signed: false,
+        scale: 0.5,
+        offset: 0,
+        minValid: 0,
+        maxValid: 100,
+        isActive: true,
+      },
+    ];
+
+    // Equivalent 29-bit J1939 CAN ID (18FEF200) must normalize to the same conflict key as FEF2
+    expect(
+      getRuleConflictKey({ protocolMode: 'J1939_PGN', matchIdentifier: '18FEF200', targetMetric: 'fuelRateLph' })
+    ).toBe(getRuleConflictKey({ protocolMode: 'J1939_PGN', matchIdentifier: 'FEF2', targetMetric: 'fuelRateLph' }));
+
+    const scaniaPack = EAST_AFRICAN_TRUCK_PACKS.find((p) => p.id === 'ea-scania-rg-coach')!;
+    const incomingWithIntraDup = [
+      ...scaniaPack.rules,
+      scaniaPack.rules[1], // duplicate high-res odometer inside same file
+      {
+        name: 'Short Mode 22 Fuel',
+        manufacturer: 'FUSO',
+        protocolMode: 'OBD_MODE22' as const,
+        matchIdentifier: '104A', // equivalent to 22104A
+        targetMetric: 'fuelLevelPct' as const,
+        j1939Pgn: 65276,
+        j1939Spn: 96,
+        startByte: 0,
+        byteLength: 1,
+        endianness: 'BIG_ENDIAN' as const,
+        bitMaskHex: null,
+        bitShift: 0,
+        signed: false,
+        scale: 0.5,
+        offset: 0,
+        minValid: 0,
+        maxValid: 100,
+        isActive: true,
+      },
+    ];
+
+    const preview = computeProfileImportPreview(incomingWithIntraDup, existingRules);
+    expect(preview.items[0].status).toBe('DUPLICATE_EXISTING');
+    expect(preview.items[0].matchedExistingRuleName).toBe('Org J1939 Fuel Rate');
+    expect(preview.items[1].status).toBe('NEW');
+    expect(preview.items[4].status).toBe('DUPLICATE_IN_FILE');
+    expect(preview.items[5].status).toBe('DUPLICATE_EXISTING');
+    expect(preview.newCount).toBe(3);
+    expect(preview.duplicateCount).toBe(3);
+  });
+
+  it('ships all 5 East African commercial truck packs and decodes every pack sample frame cleanly', () => {
+    expect(EAST_AFRICAN_TRUCK_PACKS.map((p) => p.id)).toEqual([
+      'ea-isuzu-nqr-frr-fvr',
+      'ea-scania-rg-coach',
+      'ea-mercedes-actros-axor',
+      'ea-faw-shacman-howo',
+      'ea-fuso-hino-500-700',
+    ]);
+
+    for (const pack of EAST_AFRICAN_TRUCK_PACKS) {
+      const typedRules: CanPidMappingRule[] = pack.rules.map((r, idx) => ({
+        id: `${pack.id}-${idx}`,
+        ...r,
+      }));
+      const sampleFrames = pack.rules
+        .map((r) => r.sampleFrameHex)
+        .filter((s): s is string => Boolean(s));
+      expect(sampleFrames.length).toBeGreaterThanOrEqual(3);
+
+      const decoded = decodeCustomCanFrames(sampleFrames, typedRules);
+      expect(decoded.metrics.fuelRateLph).toBeGreaterThan(0);
+      expect(decoded.metrics.odometerKm).toBeGreaterThan(0);
+      expect(decoded.matchedRuleIds.length).toBe(pack.rules.length);
+    }
+  });
+
+  it('computes sequential odometer deltas from live and simulated CAN streams', () => {
+    const series = buildTelemetryDeltaSeries([
+      {
+        timestampLabel: '10:00:00',
+        recordedAt: '2026-12-15T10:00:00Z',
+        fuelRateLph: 16.5,
+        odometerKm: 182129.0,
+        rawFrameHex: '18FEF200#4001FFFFFFFFFFFF | 18FEC100#80D02B02FFFFFFFF',
+        source: 'SIMULATOR',
+      },
+      {
+        timestampLabel: '10:00:02',
+        recordedAt: '2026-12-15T10:00:02Z',
+        fuelRateLph: 19.2,
+        odometerKm: 182129.25,
+        rawFrameHex: '18FEF200#8001FFFFFFFFFFFF | 18FEC100#B2D02B02FFFFFFFF',
+        source: 'SIMULATOR',
+      },
+      {
+        timestampLabel: '10:00:04',
+        recordedAt: '2026-12-15T10:00:04Z',
+        fuelRateLph: 18.0,
+        odometerKm: null, // burst without odometer frame preserves baseline
+        rawFrameHex: '18FEF200#6801FFFFFFFFFFFF',
+        source: 'SIMULATOR',
+      },
+      {
+        timestampLabel: '10:00:06',
+        recordedAt: '2026-12-15T10:00:06Z',
+        fuelRateLph: 22.4,
+        odometerKm: 182129.625,
+        rawFrameHex: '18FEF200#C001FFFFFFFFFFFF | 18FEC100#FCD02B02FFFFFFFF',
+        source: 'SIMULATOR',
+      },
+    ]);
+
+    expect(series).toHaveLength(4);
+    expect(series[0].odometerDeltaKm).toBe(0);
+    expect(series[1].odometerDeltaKm).toBe(0.25);
+    expect(series[2].odometerDeltaKm).toBe(0);
+    expect(series[3].odometerDeltaKm).toBe(0.375);
+  });
+});
+
+describe('Fleet Intelligence: Fuel Theft Reconciliation, Odometer Maintenance, Scorecards & Hardening', () => {
+  it('flags stationary CAN fuel siphoning drops and unlogged tank refills while ignoring matched receipts', () => {
+    const theft = evaluateCanFuelAnomaly({
+      prevFuelLevelPct: 78,
+      currFuelLevelPct: 54,
+      prevOdometerKm: 142000,
+      currOdometerKm: 142002,
+      tankCapacityLitres: 250,
+      matchingReceiptRecently: false,
+    });
+    expect(theft).not.toBeNull();
+    expect(theft?.type).toBe('FUEL_THEFT_SUSPECTED');
+    expect(theft?.severity).toBe('CRITICAL');
+    expect(theft?.estimatedLitres).toBe(60);
+
+    const unloggedRefill = evaluateCanFuelAnomaly({
+      prevFuelLevelPct: 22,
+      currFuelLevelPct: 62,
+      prevOdometerKm: 142002,
+      currOdometerKm: 142003,
+      tankCapacityLitres: 200,
+      matchingReceiptRecently: false,
+    });
+    expect(unloggedRefill?.type).toBe('UNLOGGED_REFILL');
+    expect(unloggedRefill?.severity).toBe('WARNING');
+    expect(unloggedRefill?.estimatedLitres).toBe(80);
+
+    const matchedRefill = evaluateCanFuelAnomaly({
+      prevFuelLevelPct: 22,
+      currFuelLevelPct: 62,
+      prevOdometerKm: 142002,
+      currOdometerKm: 142003,
+      tankCapacityLitres: 200,
+      matchingReceiptRecently: true,
+    });
+    expect(matchedRefill).toBeNull();
+
+    const normalDriving = evaluateCanFuelAnomaly({
+      prevFuelLevelPct: 70,
+      currFuelLevelPct: 55,
+      prevOdometerKm: 142000,
+      currOdometerKm: 142120,
+      tankCapacityLitres: 220,
+      matchingReceiptRecently: false,
+    });
+    expect(normalDriving).toBeNull();
+  });
+
+  it('triggers preventive maintenance work orders at odometer thresholds without duplicating open requests', () => {
+    const decision = evaluateOdometerMaintenanceTriggers({
+      vehicleId: 'veh-1',
+      registrationNumber: 'KDK 412T',
+      currentOdometerKm: 150250,
+      nextServiceOdometerKm: 150000,
+      activeSchedules: [
+        { id: 'sched-1', serviceType: 'Oil & Filter Service', nextDueOdometerKm: 150000 },
+        { id: 'sched-2', serviceType: 'Brake Pad Overhaul', nextDueOdometerKm: 165000 },
+      ],
+      openMaintenanceTitles: [],
+    });
+    expect(decision.shouldCreateVehicleWo).toBe(true);
+    expect(decision.dueSchedules).toHaveLength(1);
+    expect(decision.dueSchedules[0].serviceType).toBe('Oil & Filter Service');
+
+    const deduped = evaluateOdometerMaintenanceTriggers({
+      vehicleId: 'veh-1',
+      registrationNumber: 'KDK 412T',
+      currentOdometerKm: 150400,
+      nextServiceOdometerKm: 150000,
+      activeSchedules: [
+        { id: 'sched-1', serviceType: 'Oil & Filter Service', nextDueOdometerKm: 150000 },
+      ],
+      openMaintenanceTitles: [
+        decision.vehicleWoTitle,
+        decision.dueSchedules[0].title,
+      ],
+    });
+    expect(deduped.shouldCreateVehicleWo).toBe(false);
+    expect(deduped.dueSchedules).toHaveLength(0);
+  });
+
+  it('computes driver eco-driving, safety, and compliance scorecards accurately', () => {
+    const cards = computeDriverScorecards({
+      drivers: [
+        {
+          id: 'd-elite',
+          fullName: 'Amina Hassan',
+          licenceNumber: 'DL-101',
+          availabilityStatus: 'Available',
+          safetyScore: 90,
+          licenceExpiry: '2029-01-01',
+        },
+        {
+          id: 'd-coach',
+          fullName: 'John Otieno',
+          licenceNumber: 'DL-202',
+          availabilityStatus: 'Available',
+          safetyScore: 90,
+          licenceExpiry: '2025-01-01',
+        },
+      ],
+      trips: [
+        { driverId: 'd-elite', vehicleId: 'v1', status: 'COMPLETED', distanceTravelledKm: 420 },
+        { driverId: 'd-coach', vehicleId: 'v2', status: 'COMPLETED', distanceTravelledKm: 210 },
+      ],
+      fuelTransactions: [
+        { driverId: 'd-elite', calculatedEfficiencyKmPerL: 5.8, isAnomaly: false },
+        { driverId: 'd-coach', calculatedEfficiencyKmPerL: 2.9, isAnomaly: true },
+      ],
+      inspections: [
+        { driverId: 'd-elite', overallResult: 'PASS', hasCriticalFailure: false },
+        { driverId: 'd-coach', overallResult: 'FAIL', hasCriticalFailure: true },
+      ],
+      incidents: [
+        { driverId: 'd-coach', severity: 'CRITICAL' },
+      ],
+      telematicsAlerts: [
+        { vehicleId: 'v2', alertType: 'OVERSPEED', status: 'ACTIVE' },
+        { vehicleId: 'v2', alertType: 'EXCESSIVE_IDLE', status: 'ACTIVE' },
+      ],
+      todayStr: '2026-12-15',
+    });
+
+    expect(cards[0].driverId).toBe('d-elite');
+    expect(cards[0].tier).toBe('ELITE');
+    expect(cards[0].overallScore).toBeGreaterThanOrEqual(88);
+
+    expect(cards[1].driverId).toBe('d-coach');
+    expect(cards[1].tier).toBe('COACHING');
+    expect(cards[1].overallScore).toBeLessThan(72);
+  });
+
+  it('enforces tiered sliding-window rate limits, pagination math, and composite index definitions', () => {
+    const limiter = new SlidingWindowRateLimiter();
+    const t0 = 1_700_000_000_000;
+    for (let i = 0; i < DEFAULT_RATE_TIERS.auth.maxRequests; i++) {
+      const check = limiter.check('197.232.10.5', DEFAULT_RATE_TIERS.auth, t0);
+      expect(check.allowed).toBe(true);
+    }
+    const blocked = limiter.check('197.232.10.5', DEFAULT_RATE_TIERS.auth, t0 + 1000);
+    expect(blocked.allowed).toBe(false);
+    expect(blocked.retryAfterSec).toBeGreaterThan(0);
+
+    // Different tier does not collide with auth bucket
+    const apiAllowed = limiter.check('197.232.10.5', DEFAULT_RATE_TIERS.api, t0 + 1000);
+    expect(apiAllowed.allowed).toBe(true);
+
+    // Expired windows prune cleanly
+    const pruned = limiter.pruneExpired(t0 + DEFAULT_RATE_TIERS.auth.windowMs + 5000);
+    expect(pruned).toBe(2);
+    expect(limiter.bucketCount).toBe(0);
+
+    // Pagination metadata & slicing
+    const page2 = slicePaginatedRows(Array.from({ length: 53 }, (_, idx) => idx + 1), 2, 25);
+    expect(page2.items).toHaveLength(25);
+    expect(page2.items[0]).toBe(26);
+    expect(page2.pagination).toEqual({ page: 2, limit: 25, total: 53, totalPages: 3 });
+
+    const clamped = computePaginationMeta({ page: 99, limit: 25, total: 53 });
+    expect(clamped.page).toBe(3);
+
+    // Required composite performance indexes present
+    expect(PERFORMANCE_INDEX_DEFINITIONS.length).toBeGreaterThanOrEqual(10);
+    expect(PERFORMANCE_INDEX_DEFINITIONS.every((d) => d.ddl.includes('CREATE INDEX IF NOT EXISTS'))).toBe(true);
   });
 });
 

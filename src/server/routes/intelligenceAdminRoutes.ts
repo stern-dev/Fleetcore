@@ -1,7 +1,8 @@
 import { Router } from 'express';
-import { and, desc, eq, sql } from 'drizzle-orm';
+import { and, desc, eq, ilike, inArray, ne, or, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { db } from '../../db/index.ts';
+import { inspectPerformanceIndexes } from '../../db/indexes.ts';
 import { timingSafeEqual } from 'node:crypto';
 import {
   auditLogs,
@@ -9,6 +10,7 @@ import {
   drivers,
   expenses,
   fuelTransactions,
+  incidents,
   inspections,
   invoices,
   maintenanceRecords,
@@ -19,6 +21,9 @@ import {
   organizationSubscriptions,
   organizations,
   subscriptionPlans,
+  telematicsAlerts,
+  telematicsGatewayDevices,
+  telematicsGateways,
   tripLocations,
   trips,
   vehicles,
@@ -31,6 +36,10 @@ import {
   requireSuperAdmin,
 } from '../auth.ts';
 import { recordAuditLog, runAutomatedComplianceScan } from '../audit.ts';
+import { validateEnvironment } from '../env.ts';
+import { getOrganizationUsageAndLimits } from '../quotas.ts';
+import { getWatchdogStatus, runSilentGatewayCheck } from '../watchdog.ts';
+import { getActiveWebSocketCount } from '../ws.ts';
 import { ensurePlansSeeded } from '../seed.ts';
 import {
   dispatchStkPush,
@@ -41,7 +50,19 @@ import {
   queryLiveDarajaStkStatus,
   settleMpesaTransaction,
 } from '../services/mpesa.ts';
+import {
+  DOCUMENT_ENTITY_TYPES,
+  isIsoDateString,
+  isSafeDocumentMime,
+  normalizeDocumentMime,
+} from '../../shared/documents.ts';
 import { buildUtilizationHeatmap } from '../../shared/utilizationHeatmap.ts';
+import {
+  computeDriverScorecards,
+  computePaginationMeta,
+  slicePaginatedRows,
+} from '../../shared/fleetIntelligence.ts';
+import { hasPermission } from '../../shared/rbac.ts';
 
 export const intelligenceAdminRouter = Router();
 
@@ -316,6 +337,369 @@ intelligenceAdminRouter.get(
   }
 );
 
+// --- DRIVER ECO-DRIVING & SAFETY SCORECARDS ---
+intelligenceAdminRouter.get(
+  '/analytics/driver-scorecards',
+  requireAuth,
+  requireOrgContext,
+  requirePermission('drivers:read'),
+  async (req: AuthRequest, res) => {
+    try {
+      const orgId = req.orgContext!.organizationId;
+      const [orgDrivers, orgTrips, orgFuel, orgInspections, orgIncidents, orgAlerts] = await Promise.all([
+        db.select().from(drivers).where(eq(drivers.organizationId, orgId)),
+        db.select().from(trips).where(eq(trips.organizationId, orgId)),
+        db.select().from(fuelTransactions).where(eq(fuelTransactions.organizationId, orgId)),
+        db.select().from(inspections).where(eq(inspections.organizationId, orgId)),
+        db.select().from(incidents).where(eq(incidents.organizationId, orgId)),
+        db.select().from(telematicsAlerts).where(eq(telematicsAlerts.organizationId, orgId)),
+      ]);
+
+      const scorecards = computeDriverScorecards({
+        drivers: orgDrivers,
+        trips: orgTrips,
+        fuelTransactions: orgFuel,
+        inspections: orgInspections,
+        incidents: orgIncidents,
+        telematicsAlerts: orgAlerts,
+      });
+
+      const avgFleetScore =
+        scorecards.length > 0
+          ? Math.round(scorecards.reduce((a, s) => a + s.overallScore, 0) / scorecards.length)
+          : 0;
+
+      res.json({
+        scorecards,
+        summary: {
+          driverCount: scorecards.length,
+          avgFleetScore,
+          eliteCount: scorecards.filter((s) => s.tier === 'ELITE').length,
+          coachingCount: scorecards.filter((s) => s.tier === 'COACHING').length,
+        },
+      });
+    } catch (error) {
+      console.error('Compute driver scorecards failed:', error);
+      res.status(500).json({ error: 'Unable to compute driver scorecards' });
+    }
+  }
+);
+
+intelligenceAdminRouter.post(
+  '/analytics/driver-scorecards/sync',
+  requireAuth,
+  requireOrgContext,
+  requirePermission('drivers:write'),
+  async (req: AuthRequest, res) => {
+    try {
+      const orgId = req.orgContext!.organizationId;
+      const [orgDrivers, orgTrips, orgFuel, orgInspections, orgIncidents, orgAlerts] = await Promise.all([
+        db.select().from(drivers).where(eq(drivers.organizationId, orgId)),
+        db.select().from(trips).where(eq(trips.organizationId, orgId)),
+        db.select().from(fuelTransactions).where(eq(fuelTransactions.organizationId, orgId)),
+        db.select().from(inspections).where(eq(inspections.organizationId, orgId)),
+        db.select().from(incidents).where(eq(incidents.organizationId, orgId)),
+        db.select().from(telematicsAlerts).where(eq(telematicsAlerts.organizationId, orgId)),
+      ]);
+
+      const scorecards = computeDriverScorecards({
+        drivers: orgDrivers,
+        trips: orgTrips,
+        fuelTransactions: orgFuel,
+        inspections: orgInspections,
+        incidents: orgIncidents,
+        telematicsAlerts: orgAlerts,
+      });
+
+      for (const sc of scorecards) {
+        await db
+          .update(drivers)
+          .set({ safetyScore: sc.overallScore.toFixed(2), updatedAt: new Date() })
+          .where(and(eq(drivers.id, sc.driverId), eq(drivers.organizationId, orgId)));
+      }
+
+      await recordAuditLog({
+        organizationId: orgId,
+        userId: req.authUser!.id,
+        actorEmail: req.authUser!.email,
+        action: 'DRIVER_SCORECARDS_SYNCED',
+        entityType: 'DRIVER',
+        newValues: { driversUpdated: scorecards.length },
+        ipAddress: req.ip,
+      });
+
+      res.json({ updatedCount: scorecards.length, scorecards });
+    } catch (error) {
+      console.error('Sync driver scorecards failed:', error);
+      res.status(500).json({ error: 'Unable to sync driver scorecards' });
+    }
+  }
+);
+
+// --- DAILY FLEET DIGEST ---
+intelligenceAdminRouter.get(
+  '/analytics/daily-digest',
+  requireAuth,
+  requireOrgContext,
+  async (req: AuthRequest, res) => {
+    try {
+      const orgId = req.orgContext!.organizationId;
+      const now = new Date();
+      const in14Days = new Date(now.getTime() + 14 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+      const staleCutoff = new Date(now.getTime() - 6 * 60 * 60 * 1000);
+
+      const [orgVehicles, orgDrivers, activeTripsRows, openAlertsRows, openMaintRows, devicesRows, unreadNotifs] =
+        await Promise.all([
+          db.select().from(vehicles).where(and(eq(vehicles.organizationId, orgId), eq(vehicles.isArchived, false))),
+          db.select().from(drivers).where(eq(drivers.organizationId, orgId)),
+          db
+            .select({ id: trips.id })
+            .from(trips)
+            .where(and(eq(trips.organizationId, orgId), eq(trips.status, 'IN_PROGRESS'))),
+          db
+            .select({ id: telematicsAlerts.id, alertType: telematicsAlerts.alertType, severity: telematicsAlerts.severity })
+            .from(telematicsAlerts)
+            .where(and(eq(telematicsAlerts.organizationId, orgId), ne(telematicsAlerts.status, 'RESOLVED'))),
+          db
+            .select({ id: maintenanceRecords.id })
+            .from(maintenanceRecords)
+            .where(
+              and(
+                eq(maintenanceRecords.organizationId, orgId),
+                inArray(maintenanceRecords.status, ['REQUESTED', 'IN_PROGRESS'])
+              )
+            ),
+          db
+            .select({ id: telematicsGatewayDevices.id, lastSeenAt: telematicsGatewayDevices.lastSeenAt })
+            .from(telematicsGatewayDevices)
+            .where(and(eq(telematicsGatewayDevices.organizationId, orgId), eq(telematicsGatewayDevices.isActive, true))),
+          db
+            .select({ id: notifications.id, severity: notifications.severity })
+            .from(notifications)
+            .where(and(eq(notifications.organizationId, orgId), eq(notifications.isRead, false))),
+        ]);
+
+      const expiringCompliance14d =
+        orgVehicles.filter(
+          (v) =>
+            (v.insuranceExpiry && v.insuranceExpiry <= in14Days) ||
+            (v.ntsaInspectionExpiry && v.ntsaInspectionExpiry <= in14Days)
+        ).length + orgDrivers.filter((d) => d.licenceExpiry && d.licenceExpiry <= in14Days).length;
+
+      const overdueMaintenance =
+        orgVehicles.filter((v) => v.nextServiceOdometerKm > 0 && v.currentOdometerKm >= v.nextServiceOdometerKm).length +
+        openMaintRows.length;
+
+      const fuelAnomaliesAndTheft = openAlertsRows.filter(
+        (a) => a.alertType === 'FUEL_THEFT_SUSPECTED' || a.alertType === 'UNLOGGED_REFILL'
+      ).length;
+
+      const silentGateways = devicesRows.filter(
+        (d) => d.lastSeenAt && new Date(d.lastSeenAt).getTime() < staleCutoff.getTime()
+      ).length;
+
+      res.json({
+        generatedAt: now.toISOString(),
+        activeTrips: activeTripsRows.length,
+        fuelAnomaliesAndTheft,
+        expiringCompliance14d,
+        overdueMaintenance,
+        silentGateways,
+        unreadCriticalNotifications: unreadNotifs.filter((n) => n.severity === 'CRITICAL').length,
+        totalOpenTelematicsAlerts: openAlertsRows.length,
+      });
+    } catch (error) {
+      console.error('Daily fleet digest failed:', error);
+      res.status(500).json({ error: 'Unable to compute daily fleet digest' });
+    }
+  }
+);
+
+// --- GLOBAL QUICK-SEARCH PALETTE ---
+intelligenceAdminRouter.get(
+  '/search',
+  requireAuth,
+  requireOrgContext,
+  async (req: AuthRequest, res) => {
+    try {
+      const orgId = req.orgContext!.organizationId;
+      const q = String(req.query.q || '').trim();
+      if (q.length < 2) {
+        return res.json({ vehicles: [], drivers: [], trips: [], gateways: [] });
+      }
+      const pattern = `%${q}%`;
+      const perms = req.orgContext!.customPermissions;
+      const role = req.orgContext!.role;
+
+      const canVehicles = hasPermission(role, 'vehicles:read', perms);
+      const canDrivers = hasPermission(role, 'drivers:read', perms);
+      const canTrips = hasPermission(role, 'trips:read', perms);
+      const canGateways = hasPermission(role, 'tracking:read', perms);
+
+      const [vehResults, drvResults, tripResults, gwResults] = await Promise.all([
+        canVehicles
+          ? db
+              .select({
+                id: vehicles.id,
+                registrationNumber: vehicles.registrationNumber,
+                make: vehicles.make,
+                model: vehicles.model,
+                status: vehicles.status,
+              })
+              .from(vehicles)
+              .where(
+                and(
+                  eq(vehicles.organizationId, orgId),
+                  eq(vehicles.isArchived, false),
+                  or(
+                    ilike(vehicles.registrationNumber, pattern),
+                    ilike(vehicles.make, pattern),
+                    ilike(vehicles.model, pattern),
+                    ilike(vehicles.chassisNumber, pattern)
+                  )!
+                )
+              )
+              .limit(5)
+          : Promise.resolve([]),
+        canDrivers
+          ? db
+              .select({
+                id: drivers.id,
+                fullName: drivers.fullName,
+                licenceNumber: drivers.licenceNumber,
+                phone: drivers.phone,
+                availabilityStatus: drivers.availabilityStatus,
+              })
+              .from(drivers)
+              .where(
+                and(
+                  eq(drivers.organizationId, orgId),
+                  or(
+                    ilike(drivers.fullName, pattern),
+                    ilike(drivers.licenceNumber, pattern),
+                    ilike(drivers.phone, pattern)
+                  )!
+                )
+              )
+              .limit(5)
+          : Promise.resolve([]),
+        canTrips
+          ? db
+              .select({
+                id: trips.id,
+                tripCode: trips.tripCode,
+                departureLocation: trips.departureLocation,
+                destination: trips.destination,
+                status: trips.status,
+              })
+              .from(trips)
+              .where(
+                and(
+                  eq(trips.organizationId, orgId),
+                  or(
+                    ilike(trips.tripCode, pattern),
+                    ilike(trips.departureLocation, pattern),
+                    ilike(trips.destination, pattern),
+                    ilike(trips.purpose, pattern)
+                  )!
+                )
+              )
+              .limit(5)
+          : Promise.resolve([]),
+        canGateways
+          ? db
+              .select({
+                id: telematicsGateways.id,
+                name: telematicsGateways.name,
+                slug: telematicsGateways.slug,
+                providerPreset: telematicsGateways.providerPreset,
+                status: telematicsGateways.status,
+              })
+              .from(telematicsGateways)
+              .where(
+                and(
+                  eq(telematicsGateways.organizationId, orgId),
+                  or(
+                    ilike(telematicsGateways.name, pattern),
+                    ilike(telematicsGateways.slug, pattern),
+                    ilike(telematicsGateways.providerPreset, pattern)
+                  )!
+                )
+              )
+              .limit(5)
+          : Promise.resolve([]),
+      ]);
+
+      res.json({
+        vehicles: vehResults,
+        drivers: drvResults,
+        trips: tripResults,
+        gateways: gwResults,
+      });
+    } catch (error) {
+      console.error('Global search failed:', error);
+      res.status(500).json({ error: 'Search query failed' });
+    }
+  }
+);
+
+// --- SYSTEM COMPLIANCE & DATABASE INDEX HEALTH ---
+intelligenceAdminRouter.get(
+  '/system/health',
+  requireAuth,
+  requireOrgContext,
+  requirePermission('org:manage'),
+  async (_req: AuthRequest, res) => {
+    try {
+      const dbStart = Date.now();
+      await db.execute(sql`SELECT 1`);
+      const dbLatencyMs = Date.now() - dbStart;
+      const indexHealth = await inspectPerformanceIndexes();
+      const readiness = validateEnvironment();
+      const overallHealthy = indexHealth.healthy && readiness.ready;
+
+      res.json({
+        status: overallHealthy ? 'HEALTHY' : 'DEGRADED',
+        checkedAt: new Date().toISOString(),
+        uptimeSec: Math.round(process.uptime()),
+        database: {
+          connected: true,
+          latencyMs: dbLatencyMs,
+        },
+        indexes: indexHealth,
+        watchdog: getWatchdogStatus(),
+        websocketClients: getActiveWebSocketCount(),
+        readiness,
+      });
+    } catch (error) {
+      console.error('System health check failed:', error);
+      res.status(500).json({ error: 'Unable to check system health', code: 'INTERNAL_ERROR' });
+    }
+  }
+);
+
+intelligenceAdminRouter.post(
+  '/system/compliance-scan',
+  requireAuth,
+  requireOrgContext,
+  requirePermission('org:manage'),
+  async (req: AuthRequest, res) => {
+    try {
+      const orgId = req.orgContext!.organizationId;
+      const complianceAlertsCreated = await runAutomatedComplianceScan(orgId);
+      const silentGatewayAlertsCreated = await runSilentGatewayCheck(orgId);
+      res.json({
+        complianceAlertsCreated,
+        silentGatewayAlertsCreated,
+        totalCreated: complianceAlertsCreated + silentGatewayAlertsCreated,
+      });
+    } catch (error) {
+      console.error('Manual compliance scan failed:', error);
+      res.status(500).json({ error: 'Unable to run compliance scan' });
+    }
+  }
+);
+
 // --- NOTIFICATIONS ---
 intelligenceAdminRouter.get(
   '/notifications',
@@ -439,13 +823,6 @@ intelligenceAdminRouter.put(
 );
 
 // --- DOCUMENTS (MIME + SIZE VALIDATION) ---
-const ALLOWED_MIME_TYPES = new Set([
-  'application/pdf',
-  'image/jpeg',
-  'image/png',
-  'image/webp',
-  'text/csv',
-]);
 
 intelligenceAdminRouter.get(
   '/documents',
@@ -486,28 +863,47 @@ intelligenceAdminRouter.post(
   async (req: AuthRequest, res) => {
     const parsed = z
       .object({
-        entityType: z.enum(['VEHICLE', 'DRIVER', 'MAINTENANCE', 'EXPENSE', 'ORGANIZATION']),
-        entityId: z.string().min(1),
-        title: z.string().min(2).max(120),
-        fileName: z.string().min(3).max(160),
-        mimeType: z.string(),
+        entityType: z.enum(DOCUMENT_ENTITY_TYPES),
+        entityId: z.string().min(1).max(128),
+        title: z.string().trim().min(2).max(120),
+        fileName: z.string().trim().min(3).max(160),
+        mimeType: z.string().min(1).max(120),
         dataBase64: z.string().max(3_000_000),
-        expiryDate: z.string().optional().nullable(),
+        expiryDate: z.string().trim().optional().nullable(),
       })
       .safeParse(req.body);
 
     if (!parsed.success) {
-      return res.status(400).json({ error: 'Invalid document payload or file exceeds 2MB limit' });
+      return res.status(400).json({
+        error: parsed.error.issues[0]?.message || 'Invalid document payload or file exceeds 2MB limit',
+        code: 'VALIDATION_ERROR',
+      });
     }
-    if (!ALLOWED_MIME_TYPES.has(parsed.data.mimeType)) {
-      return res.status(400).json({ error: 'Unsupported file type. Allowed: PDF, JPG, PNG, WEBP, CSV.' });
+    const normalizedMime = normalizeDocumentMime(parsed.data.mimeType);
+    if (!isSafeDocumentMime(normalizedMime)) {
+      return res.status(400).json({
+        error: 'Unsupported file type. Allowed: PDF, JPG, PNG, WEBP, CSV, TXT.',
+        code: 'VALIDATION_ERROR',
+      });
     }
+
+    const rawExpiry = parsed.data.expiryDate ? parsed.data.expiryDate.trim() : '';
+    if (rawExpiry && !isIsoDateString(rawExpiry)) {
+      return res.status(400).json({
+        error: 'Expiry date must be a valid YYYY-MM-DD date.',
+        code: 'VALIDATION_ERROR',
+      });
+    }
+    const normalizedExpiry = rawExpiry || null;
 
     try {
       const cleanBase64 = parsed.data.dataBase64.replace(/^data:[^;]+;base64,/, '');
       const byteSize = Buffer.from(cleanBase64, 'base64').length;
+      if (byteSize === 0) {
+        return res.status(400).json({ error: 'Uploaded file appears to be empty.', code: 'VALIDATION_ERROR' });
+      }
       if (byteSize > 2 * 1024 * 1024) {
-        return res.status(400).json({ error: 'File exceeds maximum allowed size of 2 MB' });
+        return res.status(400).json({ error: 'File exceeds maximum allowed size of 2 MB', code: 'VALIDATION_ERROR' });
       }
 
       const [created] = await db
@@ -518,26 +914,77 @@ intelligenceAdminRouter.post(
           entityId: parsed.data.entityId,
           title: parsed.data.title,
           fileName: parsed.data.fileName,
-          mimeType: parsed.data.mimeType,
+          mimeType: normalizedMime,
           fileSizeBytes: byteSize,
           storageKey: `org/${req.orgContext!.organizationId}/${Date.now()}_${parsed.data.fileName.replace(/[^a-zA-Z0-9._-]/g, '_')}`,
           dataBase64: cleanBase64,
-          expiryDate: parsed.data.expiryDate ?? null,
+          expiryDate: normalizedExpiry,
           uploadedByUserId: req.authUser!.id,
         })
         .returning({
           id: documents.id,
+          entityType: documents.entityType,
+          entityId: documents.entityId,
           title: documents.title,
           fileName: documents.fileName,
           mimeType: documents.mimeType,
           fileSizeBytes: documents.fileSizeBytes,
+          expiryDate: documents.expiryDate,
           createdAt: documents.createdAt,
         });
+
+      await recordAuditLog({
+        organizationId: req.orgContext!.organizationId,
+        userId: req.authUser!.id,
+        actorEmail: req.authUser!.email,
+        action: 'DOCUMENT_UPLOADED',
+        entityType: 'DOCUMENT',
+        entityId: created.id,
+        newValues: {
+          title: created.title,
+          fileName: created.fileName,
+          category: created.entityType,
+          expiryDate: created.expiryDate,
+        },
+        ipAddress: req.ip,
+      });
 
       res.status(201).json({ document: created });
     } catch (error) {
       console.error('Document upload failed:', error);
-      res.status(500).json({ error: 'Unable to store document' });
+      res.status(500).json({ error: 'Unable to store document', code: 'INTERNAL_ERROR' });
+    }
+  }
+);
+
+intelligenceAdminRouter.get(
+  '/documents/:id/preview',
+  requireAuth,
+  requireOrgContext,
+  requirePermission('documents:read'),
+  async (req: AuthRequest, res) => {
+    try {
+      const [doc] = await db
+        .select()
+        .from(documents)
+        .where(and(eq(documents.id, req.params.id), eq(documents.organizationId, req.orgContext!.organizationId)))
+        .limit(1);
+      if (!doc || !doc.dataBase64) {
+        return res.status(404).json({ error: 'Document not found', code: 'NOT_FOUND' });
+      }
+      const safeMime = normalizeDocumentMime(doc.mimeType);
+      if (!isSafeDocumentMime(safeMime)) {
+        return res.status(415).json({ error: 'Inline preview is not permitted for this file type', code: 'BAD_REQUEST' });
+      }
+      const buf = Buffer.from(doc.dataBase64, 'base64');
+      res.setHeader('Content-Type', safeMime);
+      res.setHeader('Content-Disposition', `inline; filename="${doc.fileName.replace(/["\r\n]/g, '')}"`);
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Cache-Control', 'private, max-age=60');
+      res.send(buf);
+    } catch (error) {
+      console.error('Document preview failed:', error);
+      res.status(500).json({ error: 'Unable to load document preview', code: 'INTERNAL_ERROR' });
     }
   }
 );
@@ -554,15 +1001,56 @@ intelligenceAdminRouter.get(
         .from(documents)
         .where(and(eq(documents.id, req.params.id), eq(documents.organizationId, req.orgContext!.organizationId)))
         .limit(1);
-      if (!doc || !doc.dataBase64) return res.status(404).json({ error: 'Document not found' });
+      if (!doc || !doc.dataBase64) return res.status(404).json({ error: 'Document not found', code: 'NOT_FOUND' });
 
       const buf = Buffer.from(doc.dataBase64, 'base64');
-      res.setHeader('Content-Type', doc.mimeType);
-      res.setHeader('Content-Disposition', `attachment; filename="${doc.fileName.replace(/"/g, '')}"`);
+      res.setHeader('Content-Type', normalizeDocumentMime(doc.mimeType));
+      res.setHeader('Content-Disposition', `attachment; filename="${doc.fileName.replace(/["\r\n]/g, '')}"`);
+      res.setHeader('X-Content-Type-Options', 'nosniff');
       res.send(buf);
     } catch (error) {
       console.error('Document download failed:', error);
-      res.status(500).json({ error: 'Unable to download document' });
+      res.status(500).json({ error: 'Unable to download document', code: 'INTERNAL_ERROR' });
+    }
+  }
+);
+
+intelligenceAdminRouter.delete(
+  '/documents/:id',
+  requireAuth,
+  requireOrgContext,
+  requirePermission('documents:write'),
+  async (req: AuthRequest, res) => {
+    try {
+      const [deleted] = await db
+        .delete(documents)
+        .where(and(eq(documents.id, req.params.id), eq(documents.organizationId, req.orgContext!.organizationId)))
+        .returning({
+          id: documents.id,
+          title: documents.title,
+          fileName: documents.fileName,
+          entityType: documents.entityType,
+        });
+
+      if (!deleted) {
+        return res.status(404).json({ error: 'Document not found', code: 'NOT_FOUND' });
+      }
+
+      await recordAuditLog({
+        organizationId: req.orgContext!.organizationId,
+        userId: req.authUser!.id,
+        actorEmail: req.authUser!.email,
+        action: 'DOCUMENT_DELETED',
+        entityType: 'DOCUMENT',
+        entityId: deleted.id,
+        previousValues: deleted,
+        ipAddress: req.ip,
+      });
+
+      res.json({ ok: true, id: deleted.id });
+    } catch (error) {
+      console.error('Document delete failed:', error);
+      res.status(500).json({ error: 'Unable to delete document', code: 'INTERNAL_ERROR' });
     }
   }
 );
@@ -684,7 +1172,7 @@ intelligenceAdminRouter.get(
   }
 );
 
-// --- AUDIT LOGS (IMMUTABLE READ-ONLY) ---
+// --- AUDIT LOGS (IMMUTABLE READ-ONLY WITH OPT-IN PAGINATION) ---
 intelligenceAdminRouter.get(
   '/audit-logs',
   requireAuth,
@@ -692,14 +1180,37 @@ intelligenceAdminRouter.get(
   requirePermission('audit:read'),
   async (req: AuthRequest, res) => {
     try {
-      const logs = await db
+      const search = String(req.query.search || '').trim().toLowerCase();
+      const rows = await db
         .select()
         .from(auditLogs)
         .where(eq(auditLogs.organizationId, req.orgContext!.organizationId))
         .orderBy(desc(auditLogs.createdAt))
-        .limit(150);
+        .limit(500);
 
-      res.json({ logs });
+      const filtered = search
+        ? rows.filter(
+            (l) =>
+              l.action.toLowerCase().includes(search) ||
+              l.entityType.toLowerCase().includes(search) ||
+              (l.actorEmail || '').toLowerCase().includes(search) ||
+              (l.entityId || '').toLowerCase().includes(search)
+          )
+        : rows;
+
+      const hasPagination = req.query.page !== undefined || req.query.limit !== undefined;
+      if (hasPagination) {
+        const page = Math.max(1, Number.parseInt(String(req.query.page || '1'), 10) || 1);
+        const limit = Math.min(100, Math.max(1, Number.parseInt(String(req.query.limit || '25'), 10) || 25));
+        const sliced = slicePaginatedRows(filtered, page, limit);
+        return res.json({ logs: sliced.items, pagination: sliced.pagination });
+      }
+
+      const defaultLogs = filtered.slice(0, 150);
+      res.json({
+        logs: defaultLogs,
+        pagination: computePaginationMeta({ page: 1, limit: Math.max(1, defaultLogs.length), total: filtered.length }),
+      });
     } catch (error) {
       console.error('Load audit logs failed:', error);
       res.status(500).json({ error: 'Unable to load audit logs' });
@@ -755,17 +1266,14 @@ intelligenceAdminRouter.get(
         transactions: txByInvoice.get(inv.id) || [],
       }));
 
-      const [{ vehicleCount }] = await db
-        .select({ vehicleCount: sql<number>`count(*)::int` })
-        .from(vehicles)
-        .where(and(eq(vehicles.organizationId, orgId), eq(vehicles.isArchived, false)));
+      const usage = await getOrganizationUsageAndLimits(orgId);
 
       res.json({
         subscription: sub?.subscription || null,
         currentPlan: sub?.plan || null,
         plans: allPlans,
         invoices: invoicesWithTransactions,
-        usage: { vehicleCount },
+        usage,
         mpesaConfigured: isDarajaConfigured(),
         mpesaEnvironment: getMpesaEnvironment(),
       });

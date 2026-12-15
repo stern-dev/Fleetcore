@@ -15,6 +15,8 @@ import { buildTripReceipt, type ReceiptDocument } from '../shared/receipts.ts';
 import { invalidateFleetOdometerQueries } from '../lib/fleetSync.ts';
 import { ReceiptPreviewModal } from '../components/ReceiptPreviewModal.tsx';
 import { QueryErrorBanner } from '../components/ErrorBoundary.tsx';
+import { PaginationBar, type PaginationMeta } from '../components/PaginationBar.tsx';
+import { TripRouteReplay } from '../components/TripRouteReplay.tsx';
 import {
   Button,
   EmptyState,
@@ -32,6 +34,7 @@ export function TripsListPage() {
   const [searchParams] = useSearchParams();
   const qc = useQueryClient();
   const [statusFilter, setStatusFilter] = useState('ALL');
+  const [page, setPage] = useState(1);
   const [createOpen, setCreateOpen] = useState(searchParams.get('new') === '1');
   const [activeReceipt, setActiveReceipt] = useState<ReceiptDocument | null>(null);
 
@@ -43,8 +46,11 @@ export function TripsListPage() {
   const [cargoOrPassengers, setCargoOrPassengers] = useState('');
 
   const { data, isLoading, error, refetch } = useQuery({
-    queryKey: ['trips', activeOrg?.id, statusFilter],
-    queryFn: () => apiFetch<{ trips: any[] }>(`/trips?status=${statusFilter}`),
+    queryKey: ['trips', activeOrg?.id, statusFilter, page],
+    queryFn: () =>
+      apiFetch<{ trips: any[]; pagination?: PaginationMeta }>(
+        `/trips?status=${statusFilter}&page=${page}&limit=25`
+      ),
     enabled: Boolean(activeOrg?.id),
   });
 
@@ -118,7 +124,10 @@ export function TripsListPage() {
         {['ALL', 'REQUESTED', 'APPROVED', 'ASSIGNED', 'IN_PROGRESS', 'COMPLETED', 'REVIEWED'].map((st) => (
           <button
             key={st}
-            onClick={() => setStatusFilter(st)}
+            onClick={() => {
+              setStatusFilter(st);
+              setPage(1);
+            }}
             className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
               statusFilter === st
                 ? 'bg-gradient-to-r from-[#006B3F] to-[#059669] text-white'
@@ -203,6 +212,9 @@ export function TripsListPage() {
               </tbody>
             </table>
           </div>
+          {!usingOfflineTrips && (
+            <PaginationBar pagination={data?.pagination} onPageChange={setPage} itemLabel="trips" />
+          )}
         </GlassCard>
       )}
 
@@ -652,6 +664,8 @@ export function TripDetailsPage() {
           )}
         </GlassCard>
       </div>
+
+      {!usingOfflineDetail && <TripRouteReplay tripId={trip.id} />}
 
       <ReceiptPreviewModal receipt={activeReceipt} onClose={() => setActiveReceipt(null)} />
     </div>

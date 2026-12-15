@@ -14,12 +14,14 @@ import {
   Printer,
   Route,
   ShieldAlert,
+  Trash2,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext.tsx';
 import { useOfflineSync } from '../context/OfflineSyncContext.tsx';
 import {
   evaluateOfflineInspectionSummary,
   isOfflineNetworkError,
+  mergeFuelWithQueue,
   mergeInspectionsWithQueue,
 } from '../shared/offlineSync.ts';
 import { useCardNavigate } from '../lib/navigation.ts';
@@ -42,6 +44,7 @@ import { QueryErrorBanner } from '../components/ErrorBoundary.tsx';
 import { WorkspaceSwitcher } from '../components/WorkspaceSwitcher.tsx';
 import { HeaderConnectionSync, PWAInstallButton } from '../components/OfflineControls.tsx';
 import { Elm327AdapterPanel } from '../components/TelematicsComponents.tsx';
+import { FleetCoreLogo } from '../components/FleetCoreLogo.tsx';
 import {
   Button,
   EmptyState,
@@ -61,8 +64,14 @@ export function DriverPortalPage() {
     isOnline,
     snapshot,
     pendingInspections,
+    pendingFuel,
+    pendingIncidents,
     queueInspection,
     removeQueuedInspection,
+    queueFuel,
+    removeQueuedFuel,
+    queueIncident,
+    removeQueuedIncident,
     saveTripsSnapshot,
     saveVehiclesSnapshot,
     saveInspectionsSnapshot,
@@ -308,22 +317,71 @@ export function DriverPortalPage() {
   });
 
   const submitFuel = useMutation({
-    mutationFn: () =>
-      apiFetch('/fuel', {
-        method: 'POST',
-        body: JSON.stringify({
-          vehicleId: selectedVehicle,
-          driverId: dispatchPrefill.driverId || null,
-          tripId: dispatchPrefill.tripId || null,
-          station,
-          fuelType: dispatchPrefill.fuelType,
-          litres: Number(litres),
-          unitPrice: Number(unitPrice),
-          odometerKm: Number(odo),
-          receiptUrl: fuelReceiptUrl || null,
-        }),
-      }),
+    mutationFn: async () => {
+      const payload = {
+        vehicleId: selectedVehicle,
+        driverId: dispatchPrefill.driverId || null,
+        tripId: dispatchPrefill.tripId || null,
+        station,
+        fuelType: dispatchPrefill.fuelType,
+        litres: Number(litres),
+        unitPrice: Number(unitPrice),
+        odometerKm: Number(odo),
+        receiptUrl: fuelReceiptUrl || null,
+      };
+      const queueLocally = () =>
+        queueFuel({
+          ...payload,
+          vehicleReg: activeVehicleObj?.registrationNumber || 'Vehicle',
+          driverName: dispatchPrefill.driverName || user?.fullName || null,
+          tripCode: dispatchPrefill.tripCode || null,
+        });
+
+      if (!isOnline) {
+        const entry = await queueLocally();
+        return { queued: true, entry };
+      }
+      try {
+        const res = await apiFetch<any>('/fuel', {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        });
+        return { queued: false, ...res };
+      } catch (err) {
+        if (isOfflineNetworkError(err)) {
+          const entry = await queueLocally();
+          return { queued: true, entry };
+        }
+        throw err;
+      }
+    },
     onSuccess: (res: any) => {
+      if (res?.queued && res.entry) {
+        toast.success('Fuel fill saved offline · Will sync when connected');
+        setLastSubmittedReceipt(
+          buildFuelReceipt({
+            tx: {
+              id: res.entry.localId,
+              vehicleReg: res.entry.vehicleReg,
+              driverName: res.entry.driverName || user?.fullName,
+              tripCode: res.entry.tripCode || null,
+              station: res.entry.station,
+              fuelType: res.entry.fuelType,
+              litres: res.entry.litres,
+              unitPrice: res.entry.unitPrice,
+              totalAmount: res.entry.litres * res.entry.unitPrice,
+              odometerKm: res.entry.odometerKm,
+              status: 'PENDING_SYNC',
+              purchasedAt: res.entry.queuedAt,
+            },
+            organizationName: activeOrg?.name || 'FleetCore Workspace',
+            currency: activeOrg?.currency || 'KES',
+          }),
+        );
+        setLitres('');
+        setFuelReceiptUrl(null);
+        return;
+      }
       toast.success('Fuel fill logged & odometer synced');
       if (res?.transaction) {
         setLastSubmittedReceipt(
@@ -347,19 +405,44 @@ export function DriverPortalPage() {
   });
 
   const submitIncident = useMutation({
-    mutationFn: () =>
-      apiFetch('/incidents', {
-        method: 'POST',
-        body: JSON.stringify({
-          vehicleId: selectedVehicle,
-          severity: 'MEDIUM',
-          title: incidentTitle,
-          description: incidentDesc,
-          location: incidentLoc,
-        }),
-      }),
-    onSuccess: () => {
-      toast.success('Incident reported to Fleet Control');
+    mutationFn: async () => {
+      const payload = {
+        vehicleId: selectedVehicle,
+        severity: 'MEDIUM' as const,
+        title: incidentTitle,
+        description: incidentDesc,
+        location: incidentLoc,
+      };
+      const queueLocally = () =>
+        queueIncident({
+          ...payload,
+          vehicleReg: activeVehicleObj?.registrationNumber || 'Vehicle',
+        });
+
+      if (!isOnline) {
+        const entry = await queueLocally();
+        return { queued: true, entry };
+      }
+      try {
+        const res = await apiFetch<any>('/incidents', {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        });
+        return { queued: false, ...res };
+      } catch (err) {
+        if (isOfflineNetworkError(err)) {
+          const entry = await queueLocally();
+          return { queued: true, entry };
+        }
+        throw err;
+      }
+    },
+    onSuccess: (res: any) => {
+      if (res?.queued) {
+        toast.success('Incident report saved offline · Will dispatch automatically when online');
+      } else {
+        toast.success('Incident reported to Fleet Control');
+      }
       setIncidentTitle('');
       setIncidentDesc('');
       setIncidentLoc('');
@@ -370,6 +453,7 @@ export function DriverPortalPage() {
   const trips = tripsData?.trips ?? (snapshot?.activeTrips || []);
   const serverInspections = inspData?.inspections ?? (snapshot?.recentInspections || []);
   const mergedInspections = mergeInspectionsWithQueue(serverInspections, pendingInspections);
+  const mergedFuel = mergeFuelWithQueue(fuelData?.transactions || [], pendingFuel);
   const usingOfflineCache =
     (!isOnline ||
       isOfflineNetworkError(tripsQuery.error) ||
@@ -387,7 +471,7 @@ export function DriverPortalPage() {
     trips,
     vehicles,
     inspections: mergedInspections,
-    fuelTransactions: fuelData?.transactions || [],
+    fuelTransactions: mergedFuel,
   });
 
   const primaryQuickVehicleId =
@@ -401,6 +485,9 @@ export function DriverPortalPage() {
       <header className="sticky top-0 z-30 bg-[#060B14]/85 backdrop-blur-xl border-b border-white/10 text-white">
         <div className="h-14 px-3 sm:px-4 flex items-center justify-between gap-2.5">
           <div className="flex items-center gap-2 sm:gap-2.5 min-w-0">
+            <Link to="/" className="inline-flex items-center shrink-0" aria-label="FleetCore Home">
+              <FleetCoreLogo size="xs" showWordmark={false} />
+            </Link>
             <WorkspaceSwitcher />
             <span className="text-slate-600 hidden sm:inline shrink-0" aria-hidden="true">/</span>
             <div className="text-sm font-bold truncate font-display hidden sm:block">
@@ -1147,7 +1234,11 @@ export function DriverPortalPage() {
               disabled={!selectedVehicle || !litres || odo === '' || submitFuel.isPending || Boolean(odoCheck && !odoCheck.valid)}
               onClick={() => submitFuel.mutate()}
             >
-              Submit Fuel Receipt
+              {submitFuel.isPending
+                ? 'Saving...'
+                : isOnline
+                  ? 'Submit Fuel Receipt'
+                  : 'Save Fuel Receipt Offline'}
             </Button>
             {lastSubmittedReceipt?.documentType === 'FUEL_SLIP' && (
               <div className="flex items-center justify-between gap-3 rounded-lg bg-emerald-500/10 border border-emerald-400/25 px-3 py-2.5 text-xs">
@@ -1156,6 +1247,49 @@ export function DriverPortalPage() {
                   <Printer className="w-3.5 h-3.5" />
                   <span>Print / Share</span>
                 </Button>
+              </div>
+            )}
+            {pendingFuel.length > 0 && (
+              <div className="border-t border-white/10 pt-4 space-y-2.5">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="font-semibold text-white">Queued Fuel Logs ({pendingFuel.length})</span>
+                  <span className="text-slate-400">Syncs automatically online</span>
+                </div>
+                <div className="space-y-2">
+                  {pendingFuel.map((item) => (
+                    <div
+                      key={item.localId}
+                      className="rounded-xl bg-white/[0.04] border border-white/12 px-3 py-2.5 flex items-start justify-between gap-3 text-xs"
+                    >
+                      <div className="space-y-0.5 min-w-0">
+                        <div className="font-semibold text-white truncate">
+                          {item.vehicleReg} · {item.station}
+                        </div>
+                        <div className="text-slate-300 font-mono-tabular">
+                          {item.litres.toFixed(1)} L · {formatMoney(item.litres * item.unitPrice, activeOrg?.currency || 'KES')} · {item.odometerKm.toLocaleString()} km
+                        </div>
+                        <div className="pt-0.5 flex flex-wrap items-center gap-2">
+                          <StatusText status={item.syncStatus === 'FAILED' ? 'SYNC_FAILED' : 'PENDING_SYNC'} />
+                          <span className="text-[11px] text-slate-400 font-mono-tabular">
+                            {new Date(item.queuedAt).toLocaleTimeString()}
+                          </span>
+                        </div>
+                        {item.lastError && (
+                          <p className="text-[11px] text-rose-400 pt-0.5 break-words">{item.lastError}</p>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => void removeQueuedFuel(item.localId)}
+                        className="p-1.5 rounded-lg text-slate-400 hover:text-rose-400 hover:bg-rose-500/10 transition-colors cursor-pointer shrink-0"
+                        aria-label={`Discard queued fuel log for ${item.vehicleReg}`}
+                        title="Discard queued fuel log"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
               </div>
             )}
           </GlassCard>
@@ -1191,8 +1325,55 @@ export function DriverPortalPage() {
               disabled={!selectedVehicle || !incidentTitle || submitIncident.isPending}
               onClick={() => submitIncident.mutate()}
             >
-              Send Incident Alert
+              {submitIncident.isPending
+                ? 'Sending...'
+                : isOnline
+                  ? 'Send Incident Alert'
+                  : 'Queue Incident Alert Offline'}
             </Button>
+            {pendingIncidents.length > 0 && (
+              <div className="border-t border-white/10 pt-4 space-y-2.5">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="font-semibold text-white">Queued Incident Reports ({pendingIncidents.length})</span>
+                  <span className="text-slate-400">Syncs automatically online</span>
+                </div>
+                <div className="space-y-2">
+                  {pendingIncidents.map((item) => (
+                    <div
+                      key={item.localId}
+                      className="rounded-xl bg-white/[0.04] border border-white/12 px-3 py-2.5 flex items-start justify-between gap-3 text-xs"
+                    >
+                      <div className="space-y-0.5 min-w-0">
+                        <div className="font-semibold text-white truncate">
+                          {item.vehicleReg} · {item.title}
+                        </div>
+                        <div className="text-slate-300 truncate">
+                          {item.severity}{item.location ? ` · ${item.location}` : ''}
+                        </div>
+                        <div className="pt-0.5 flex flex-wrap items-center gap-2">
+                          <StatusText status={item.syncStatus === 'FAILED' ? 'SYNC_FAILED' : 'PENDING_SYNC'} />
+                          <span className="text-[11px] text-slate-400 font-mono-tabular">
+                            {new Date(item.queuedAt).toLocaleTimeString()}
+                          </span>
+                        </div>
+                        {item.lastError && (
+                          <p className="text-[11px] text-rose-400 pt-0.5 break-words">{item.lastError}</p>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => void removeQueuedIncident(item.localId)}
+                        className="p-1.5 rounded-lg text-slate-400 hover:text-rose-400 hover:bg-rose-500/10 transition-colors cursor-pointer shrink-0"
+                        aria-label={`Discard queued incident for ${item.vehicleReg}`}
+                        title="Discard queued incident report"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
           </GlassCard>
         )}
       </main>

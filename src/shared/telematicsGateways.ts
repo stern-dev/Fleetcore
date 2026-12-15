@@ -191,6 +191,12 @@ export interface AdaptedGatewayFrame extends Obd2MetricInput {
   registrationNumber?: string;
   chassisNumber?: string;
   externalDeviceId?: string;
+  firmwareVersion?: string;
+  otaStatus?: string;
+  otaError?: string;
+  lat?: number;
+  lng?: number;
+  heading?: number;
 }
 
 function asOptionalNum(v: unknown): number | undefined {
@@ -259,11 +265,46 @@ function adaptSingleRecord(rec: Record<string, unknown>, _preset?: GatewayProvid
         ? rec.mil
         : undefined;
 
-  const rawFrames = Array.isArray(rec.rawFrames)
-    ? rec.rawFrames.map((f) => String(f)).filter(Boolean)
+  const rawFrameList =
+    Array.isArray(rec.rawFrames)
+      ? rec.rawFrames
+      : Array.isArray(rec.canFrames)
+        ? rec.canFrames
+        : Array.isArray(io.canFrames)
+          ? io.canFrames
+          : Array.isArray(obd.rawFrames)
+            ? obd.rawFrames
+            : null;
+
+  const rawFrames = rawFrameList
+    ? rawFrameList.map((f) => String(f)).filter(Boolean)
     : typeof rec.rawFrameHex === 'string' && rec.rawFrameHex.trim()
       ? rec.rawFrameHex.split('|').map((s) => s.trim()).filter(Boolean)
       : undefined;
+
+  const firmwareVersion =
+    [rec.firmwareVersion, rec.fwVersion, rec.fw, rec.ver, io.fw, io.ver, obd.fw, obd.fwVersion]
+      .find((v) => typeof v === 'string' && v.trim().length > 0)
+      ?.toString()
+      .trim() || undefined;
+
+  const otaStatus =
+    [rec.otaStatus, rec.fotaStatus]
+      .find((v) => typeof v === 'string' && v.trim().length > 0)
+      ?.toString()
+      .trim()
+      .toUpperCase() || undefined;
+
+  const otaError =
+    [rec.otaError, rec.fotaError]
+      .find((v) => typeof v === 'string' && v.trim().length > 0)
+      ?.toString()
+      .trim() || undefined;
+
+  const gpsObj = (rec.gps && typeof rec.gps === 'object' ? rec.gps : {}) as Record<string, unknown>;
+  const lat = asOptionalNum(rec.lat ?? rec.latitude ?? gpsObj.lat ?? gpsObj.latitude ?? io.lat);
+  const lng = asOptionalNum(rec.lng ?? rec.lon ?? rec.longitude ?? gpsObj.lng ?? gpsObj.lon ?? gpsObj.longitude ?? io.lng);
+  const heading = asOptionalNum(rec.heading ?? rec.angle ?? gpsObj.heading ?? io.angle);
 
   return {
     vehicleId: typeof rec.vehicleId === 'string' ? rec.vehicleId : undefined,
@@ -271,6 +312,12 @@ function adaptSingleRecord(rec: Record<string, unknown>, _preset?: GatewayProvid
     registrationNumber,
     chassisNumber,
     externalDeviceId,
+    firmwareVersion,
+    otaStatus,
+    otaError,
+    lat: lat !== undefined && lat >= -90 && lat <= 90 ? lat : undefined,
+    lng: lng !== undefined && lng >= -180 && lng <= 180 ? lng : undefined,
+    heading: heading !== undefined && heading >= 0 && heading <= 360 ? Math.round(heading) : undefined,
     source:
       rec.source === 'ELM327_BLE' || rec.source === 'ELM327_SERIAL' || rec.source === 'SIMULATED'
         ? rec.source

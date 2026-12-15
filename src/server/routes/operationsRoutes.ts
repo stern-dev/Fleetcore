@@ -8,8 +8,6 @@ import {
   fuelTransactions,
   inspections,
   maintenanceRecords,
-  organizationSubscriptions,
-  subscriptionPlans,
   tripLocations,
   trips,
   vehicleAssignments,
@@ -25,9 +23,12 @@ import {
   pickPriorityActiveTrip,
   validateMonotonicOdometer,
 } from '../../shared/fleetIntegrity.ts';
+import { computePaginationMeta, slicePaginatedRows } from '../../shared/fleetIntelligence.ts';
 import { verifyTenantEntityRefs } from '../tenantGuards.ts';
 import { buildCatalogScopeKey } from '../../shared/vehicleCatalog.ts';
 import { ensureVehicleCatalogSeeded } from '../seed.ts';
+import { AppError } from '../errors.ts';
+import { assertVehicleQuota, getOrganizationUsageAndLimits } from '../quotas.ts';
 import { broadcastToOrganization } from '../ws.ts';
 
 export const operationsRouter = Router();
@@ -161,9 +162,12 @@ operationsRouter.get(
         });
       }
 
+      const usage = await getOrganizationUsageAndLimits(orgId);
+
       res.json({
         vehicles: enrichedVehicles,
         pagination: { page, limit, total, totalPages: Math.max(1, Math.ceil(total / limit)) },
+        usage,
       });
     } catch (error) {
       console.error('List vehicles failed:', error);
@@ -247,25 +251,7 @@ operationsRouter.post(
       const orgId = req.orgContext!.organizationId;
       const regNormalized = parsed.data.registrationNumber.trim().toUpperCase();
 
-      // Check subscription vehicle limit
-      const [sub] = await db
-        .select({ plan: subscriptionPlans })
-        .from(organizationSubscriptions)
-        .innerJoin(subscriptionPlans, eq(organizationSubscriptions.planId, subscriptionPlans.id))
-        .where(eq(organizationSubscriptions.organizationId, orgId))
-        .limit(1);
-
-      if (sub) {
-        const [{ count }] = await db
-          .select({ count: sql<number>`count(*)::int` })
-          .from(vehicles)
-          .where(and(eq(vehicles.organizationId, orgId), eq(vehicles.isArchived, false)));
-        if (count >= sub.plan.vehicleLimit) {
-          return res.status(403).json({
-            error: `Vehicle limit (${sub.plan.vehicleLimit}) reached for your ${sub.plan.name} plan. Upgrade in Billing.`,
-          });
-        }
-      }
+      await assertVehicleQuota(orgId);
 
       const duplicate = await db
         .select({ id: vehicles.id })
@@ -357,8 +343,16 @@ operationsRouter.post(
 
       res.status(201).json({ vehicle: created, catalogSaved });
     } catch (error) {
+      if (error instanceof AppError) {
+        return res.status(error.status).json({
+          error: error.message,
+          code: error.code,
+          requestId: req.requestId || 'unknown',
+          ...(error.details ? { details: error.details } : {}),
+        });
+      }
       console.error('Create vehicle failed:', error);
-      res.status(500).json({ error: 'Unable to register vehicle' });
+      res.status(500).json({ error: 'Unable to register vehicle', code: 'INTERNAL_ERROR' });
     }
   }
 );
@@ -867,13 +861,24 @@ operationsRouter.get(
         .where(and(...conditions))
         .orderBy(desc(trips.createdAt));
 
+      const mapped = rows.map((r) => ({
+        ...r.trip,
+        vehicleReg: r.vehicleReg,
+        vehicleName: r.vehicleName,
+        driverName: r.driverName,
+      }));
+
+      const hasPagination = req.query.page !== undefined || req.query.limit !== undefined;
+      if (hasPagination) {
+        const page = Math.max(1, Number.parseInt(String(req.query.page || '1'), 10) || 1);
+        const limit = Math.min(100, Math.max(1, Number.parseInt(String(req.query.limit || '25'), 10) || 25));
+        const sliced = slicePaginatedRows(mapped, page, limit);
+        return res.json({ trips: sliced.items, pagination: sliced.pagination });
+      }
+
       res.json({
-        trips: rows.map((r) => ({
-          ...r.trip,
-          vehicleReg: r.vehicleReg,
-          vehicleName: r.vehicleName,
-          driverName: r.driverName,
-        })),
+        trips: mapped,
+        pagination: computePaginationMeta({ page: 1, limit: Math.max(1, mapped.length), total: mapped.length }),
       });
     } catch (error) {
       console.error('List trips failed:', error);

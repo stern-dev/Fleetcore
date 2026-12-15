@@ -16,6 +16,7 @@ import {
   MapPin,
   Menu,
   Route,
+  Search,
   Settings,
   Shield,
   Smartphone,
@@ -29,6 +30,8 @@ import { ROLE_LABELS, type RoleKey } from '../shared/rbac.ts';
 import { Button, MaasaiDivider } from './ui/primitives.tsx';
 import { WorkspaceSwitcher } from './WorkspaceSwitcher.tsx';
 import { HeaderConnectionSync, PWAInstallButton } from './OfflineControls.tsx';
+import { CommandPalette } from './CommandPalette.tsx';
+import { FleetCoreLogo } from './FleetCoreLogo.tsx';
 import { cn } from '../lib/utils.ts';
 
 interface NavItem {
@@ -41,6 +44,7 @@ interface NavItem {
 export function AppShell() {
   const { user, activeOrg, signOut, startDemoSession, can, apiFetch } = useAuth();
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const [searchOpen, setSearchOpen] = useState(false);
   const location = useLocation();
   const navigate = useNavigate();
 
@@ -97,8 +101,8 @@ export function AppShell() {
   const SidebarContent = (
     <div className="flex flex-col h-full text-slate-100">
       <div className="px-5 pt-5 pb-4 border-b border-white/10">
-        <Link to="/" className="text-lg font-extrabold tracking-tight text-white font-display block whitespace-nowrap">
-          FleetCore
+        <Link to="/" className="inline-flex items-center whitespace-nowrap" aria-label="FleetCore Home">
+          <FleetCoreLogo size="sm" />
         </Link>
         <MaasaiDivider className="mt-3 opacity-90" />
       </div>
@@ -169,19 +173,24 @@ export function AppShell() {
         <PWAInstallButton variant="sidebar" />
 
         <div className="flex items-center justify-between gap-2">
-          <div className="min-w-0">
+          <Link
+            to="/app/settings?tab=security"
+            onClick={() => setMobileNavOpen(false)}
+            title="Account Security & Active Sessions"
+            className="min-w-0 flex-1 rounded-lg px-1.5 py-1 -mx-1.5 hover:bg-white/[0.06] transition-colors"
+          >
             <div className="text-xs font-medium text-white truncate">{user?.fullName}</div>
             <div className="text-[11px] text-slate-400 truncate">
               {activeOrg ? ROLE_LABELS[activeOrg.role] : user?.email}
             </div>
-          </div>
+          </Link>
           <button
             onClick={async () => {
               await signOut();
               navigate('/');
             }}
             title="Sign Out"
-            className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg text-slate-300 hover:text-white hover:bg-white/10 cursor-pointer"
+            className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg text-slate-300 hover:text-white hover:bg-white/10 cursor-pointer shrink-0"
           >
             <LogOut className="w-4 h-4" />
           </button>
@@ -225,12 +234,29 @@ export function AppShell() {
             >
               <Menu className="w-5 h-5" />
             </button>
+            <Link
+              to="/"
+              className="lg:hidden inline-flex items-center shrink-0"
+              aria-label="FleetCore Home"
+            >
+              <FleetCoreLogo size="xs" showWordmark={false} />
+            </Link>
             <WorkspaceSwitcher />
             <span className="text-slate-600 hidden sm:inline shrink-0" aria-hidden="true">/</span>
             <span className="font-semibold text-sm text-white truncate hidden sm:inline">{segmentLabel}</span>
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => setSearchOpen(true)}
+              className="h-8 px-2.5 rounded-lg bg-white/[0.05] border border-white/15 hover:bg-white/[0.1] text-xs text-slate-300 hover:text-white flex items-center gap-2 cursor-pointer whitespace-nowrap shrink-0"
+              title="Quick fleet search (Cmd+K / Ctrl+K)"
+            >
+              <Search className="w-3.5 h-3.5 text-slate-400" />
+              <span className="hidden md:inline">Quick Search</span>
+              <span className="hidden xl:inline text-[11px] font-mono-tabular text-slate-400">⌘K</span>
+            </button>
             <HeaderConnectionSync />
             {can('billing:manage') && (
               <Button variant="outline" size="sm" className="hidden sm:inline-flex" onClick={() => navigate('/app/billing')}>
@@ -250,6 +276,7 @@ export function AppShell() {
           <Outlet />
         </main>
       </div>
+      <CommandPalette open={searchOpen} onOpenChange={setSearchOpen} />
     </div>
   );
 }

@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import type { NextFunction, Request, Response } from 'express';
-import { and, eq, or } from 'drizzle-orm';
+import { and, eq, or, sql } from 'drizzle-orm';
 import { adminAuth } from '../lib/firebase-admin.ts';
 import { db } from '../db/index.ts';
 import { memberships, organizations, users } from '../db/schema.ts';
@@ -13,6 +13,8 @@ export interface AuthenticatedUser {
   uid: string;
   email: string;
   fullName: string;
+  authProvider: string;
+  tokenVersion: number;
   isSuperAdmin: boolean;
   isDemoSession: boolean;
   demoRole?: RoleKey;
@@ -61,13 +63,26 @@ export function hashResetCode(code: string): string {
   return crypto.createHash('sha256').update(code.trim().toUpperCase()).digest('hex');
 }
 
-export function signAuthToken(payload: { uid: string; email: string; exp: number }): string {
-  const encoded = Buffer.from(JSON.stringify(payload)).toString('base64url');
+export interface LocalAuthTokenPayload {
+  uid: string;
+  email: string;
+  exp: number;
+  tv?: number;
+}
+
+export function signAuthToken(payload: LocalAuthTokenPayload): string {
+  const normalized: LocalAuthTokenPayload = {
+    uid: payload.uid,
+    email: payload.email,
+    exp: payload.exp,
+    tv: typeof payload.tv === 'number' && Number.isInteger(payload.tv) && payload.tv >= 1 ? payload.tv : 1,
+  };
+  const encoded = Buffer.from(JSON.stringify(normalized)).toString('base64url');
   const sig = crypto.createHmac('sha256', DEMO_SIGNING_KEY).update(encoded).digest('base64url');
   return `fc_auth.${encoded}.${sig}`;
 }
 
-export function verifyAuthToken(token: string): { uid: string; email: string; exp: number } | null {
+export function verifyAuthToken(token: string): LocalAuthTokenPayload | null {
   if (!token.startsWith('fc_auth.')) return null;
   const parts = token.split('.');
   if (parts.length !== 3) return null;
@@ -77,12 +92,56 @@ export function verifyAuthToken(token: string): { uid: string; email: string; ex
   const b = Buffer.from(expectedSig);
   if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
   try {
-    const parsed = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8'));
+    const parsed = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')) as LocalAuthTokenPayload;
     if (!parsed.exp || Date.now() > parsed.exp) return null;
     return parsed;
   } catch {
     return null;
   }
+}
+
+export function isTokenVersionCurrent(tokenTv: number | undefined, currentDbVersion: number): boolean {
+  const claimed = typeof tokenTv === 'number' && Number.isInteger(tokenTv) ? tokenTv : 1;
+  return claimed === currentDbVersion;
+}
+
+async function verifyFirebaseTokenSafe(token: string) {
+  try {
+    return await adminAuth.verifyIdToken(token, true);
+  } catch (err: unknown) {
+    const code = err && typeof err === 'object' && 'code' in err ? String((err as { code?: unknown }).code) : '';
+    if (code === 'auth/id-token-revoked' || code === 'auth/user-disabled' || code === 'auth/id-token-expired') {
+      throw err;
+    }
+    // Fallback to stateless JWT verification when Admin SDK lacks service-account credentials for checkRevoked
+    if (
+      code.includes('credential') ||
+      code.includes('insufficient-permission') ||
+      code.includes('app/') ||
+      code.includes('internal-error')
+    ) {
+      return await adminAuth.verifyIdToken(token, false);
+    }
+    throw err;
+  }
+}
+
+export async function revokeUserSessions(userId: number, uid?: string): Promise<number> {
+  const [updated] = await db
+    .update(users)
+    .set({
+      tokenVersion: sql`${users.tokenVersion} + 1`,
+      updatedAt: new Date(),
+    })
+    .where(eq(users.id, userId))
+    .returning({ tokenVersion: users.tokenVersion, uid: users.uid });
+
+  const targetUid = uid || updated?.uid;
+  if (targetUid && !targetUid.startsWith('local_') && !targetUid.startsWith('demo_')) {
+    await adminAuth.revokeRefreshTokens(targetUid).catch(() => undefined);
+  }
+
+  return updated?.tokenVersion ?? 1;
 }
 
 export function signDemoToken(payload: { uid: string; email: string; role: RoleKey; orgId: string; exp: number }): string {
@@ -171,6 +230,8 @@ export const requireAuth = async (req: AuthRequest, res: Response, next: NextFun
         uid: dbUser.uid,
         email: dbUser.email,
         fullName: dbUser.fullName,
+        authProvider: 'DEMO',
+        tokenVersion: dbUser.tokenVersion,
         isSuperAdmin: demoPayload.role === 'SUPER_ADMIN',
         isDemoSession: true,
         demoRole: demoPayload.role,
@@ -179,7 +240,7 @@ export const requireAuth = async (req: AuthRequest, res: Response, next: NextFun
       return next();
     } catch (error) {
       console.error('Demo auth lookup failed:', error);
-      return res.status(500).json({ error: 'Authentication verification failed' });
+      return res.status(500).json({ error: 'Authentication verification failed', code: 'INTERNAL_ERROR' });
     }
   }
 
@@ -187,51 +248,68 @@ export const requireAuth = async (req: AuthRequest, res: Response, next: NextFun
   if (token.startsWith('fc_auth.')) {
     const authPayload = verifyAuthToken(token);
     if (!authPayload) {
-      return res.status(401).json({ error: 'Unauthorized: Invalid or expired session token' });
+      return res.status(401).json({ error: 'Unauthorized: Invalid or expired session token', code: 'UNAUTHORIZED' });
     }
     try {
       const [dbUser] = await db.select().from(users).where(eq(users.uid, authPayload.uid)).limit(1);
       if (!dbUser) {
-        return res.status(401).json({ error: 'Unauthorized: Account not found' });
+        return res.status(401).json({ error: 'Unauthorized: Account not found', code: 'UNAUTHORIZED' });
       }
       if (dbUser.status === 'SUSPENDED') {
-        return res.status(403).json({ error: 'Account suspended. Contact your organization administrator.' });
+        return res.status(403).json({ error: 'Account suspended. Contact your organization administrator.', code: 'FORBIDDEN' });
+      }
+      if (!isTokenVersionCurrent(authPayload.tv, dbUser.tokenVersion)) {
+        return res.status(401).json({
+          error: 'Unauthorized: Session has been revoked. Please sign in again.',
+          code: 'SESSION_REVOKED',
+        });
       }
       req.authUser = {
         id: dbUser.id,
         uid: dbUser.uid,
         email: dbUser.email,
         fullName: dbUser.fullName,
+        authProvider: dbUser.authProvider,
+        tokenVersion: dbUser.tokenVersion,
         isSuperAdmin: dbUser.isSuperAdmin,
         isDemoSession: false,
       };
       return next();
     } catch (error) {
       console.error('Local auth lookup failed:', error);
-      return res.status(500).json({ error: 'Authentication verification failed' });
+      return res.status(500).json({ error: 'Authentication verification failed', code: 'INTERNAL_ERROR' });
     }
   }
 
   // Real Firebase ID Token verification
   try {
-    const decoded = await adminAuth.verifyIdToken(token);
+    const decoded = await verifyFirebaseTokenSafe(token);
     const email = decoded.email || `${decoded.uid}@fleetcore.local`;
     const dbUser = await getOrCreateUser(decoded.uid, email, decoded.name, decoded.picture);
     if (dbUser.status === 'SUSPENDED') {
-      return res.status(403).json({ error: 'Account suspended. Contact your organization administrator.' });
+      return res.status(403).json({ error: 'Account suspended. Contact your organization administrator.', code: 'FORBIDDEN' });
     }
     req.authUser = {
       id: dbUser.id,
       uid: dbUser.uid,
       email: dbUser.email,
       fullName: dbUser.fullName,
+      authProvider: dbUser.authProvider,
+      tokenVersion: dbUser.tokenVersion,
       isSuperAdmin: dbUser.isSuperAdmin,
       isDemoSession: false,
     };
     return next();
-  } catch (error) {
+  } catch (error: unknown) {
+    const code = error && typeof error === 'object' && 'code' in error ? String((error as { code?: unknown }).code) : '';
+    if (code === 'auth/id-token-revoked') {
+      return res.status(401).json({
+        error: 'Unauthorized: Session has been revoked. Please sign in again.',
+        code: 'SESSION_REVOKED',
+      });
+    }
     console.error('Firebase token verification error:', error);
-    return res.status(401).json({ error: 'Unauthorized: Invalid authentication token' });
+    return res.status(401).json({ error: 'Unauthorized: Invalid authentication token', code: 'UNAUTHORIZED' });
   }
 };
 
@@ -330,3 +408,103 @@ export const requireSuperAdmin = (req: AuthRequest, res: Response, next: NextFun
   }
   return next();
 };
+
+const WS_UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export interface WsSessionResult {
+  authorized: boolean;
+  organizationId: string;
+  userId?: number;
+  email?: string;
+  error?: string;
+}
+
+/**
+ * Verifies a bearer token and checks that the authenticated user is authorized
+ * to subscribe to the requested organization's real-time WebSocket stream.
+ */
+export async function resolveWsSessionContext(token: string, requestedOrgId: string): Promise<WsSessionResult> {
+  const cleanToken = (token || '').trim();
+  const cleanOrgId = (requestedOrgId || '').trim();
+
+  if (!cleanToken) {
+    return { authorized: false, organizationId: cleanOrgId, error: 'Missing authentication token' };
+  }
+  if (!cleanOrgId || !WS_UUID_REGEX.test(cleanOrgId)) {
+    return { authorized: false, organizationId: cleanOrgId, error: 'Invalid or missing organizationId' };
+  }
+
+  try {
+    if (cleanToken.startsWith('fc_demo.')) {
+      const demoPayload = verifyDemoToken(cleanToken);
+      if (!demoPayload) {
+        return { authorized: false, organizationId: cleanOrgId, error: 'Invalid or expired demo token' };
+      }
+      if (demoPayload.orgId !== cleanOrgId) {
+        return { authorized: false, organizationId: cleanOrgId, error: 'Demo session cannot access external organization' };
+      }
+      const [dbUser] = await db.select().from(users).where(eq(users.uid, demoPayload.uid)).limit(1);
+      if (!dbUser || dbUser.status === 'SUSPENDED') {
+        return { authorized: false, organizationId: cleanOrgId, error: 'Demo account unavailable' };
+      }
+      const [org] = await db.select().from(organizations).where(eq(organizations.id, cleanOrgId)).limit(1);
+      if (!org || !org.isDemo) {
+        return { authorized: false, organizationId: cleanOrgId, error: 'Demo organization unavailable' };
+      }
+      return { authorized: true, organizationId: cleanOrgId, userId: dbUser.id, email: dbUser.email };
+    }
+
+    let dbUserId: number | null = null;
+    let dbUserEmail = '';
+    let dbUserStatus = 'ACTIVE';
+
+    if (cleanToken.startsWith('fc_auth.')) {
+      const authPayload = verifyAuthToken(cleanToken);
+      if (!authPayload) {
+        return { authorized: false, organizationId: cleanOrgId, error: 'Invalid or expired session token' };
+      }
+      const [dbUser] = await db.select().from(users).where(eq(users.uid, authPayload.uid)).limit(1);
+      if (!dbUser) {
+        return { authorized: false, organizationId: cleanOrgId, error: 'Account not found' };
+      }
+      if (!isTokenVersionCurrent(authPayload.tv, dbUser.tokenVersion)) {
+        return { authorized: false, organizationId: cleanOrgId, error: 'Session revoked' };
+      }
+      dbUserId = dbUser.id;
+      dbUserEmail = dbUser.email;
+      dbUserStatus = dbUser.status;
+    } else {
+      const decoded = await verifyFirebaseTokenSafe(cleanToken);
+      const email = decoded.email || `${decoded.uid}@fleetcore.local`;
+      const dbUser = await getOrCreateUser(decoded.uid, email, decoded.name, decoded.picture);
+      dbUserId = dbUser.id;
+      dbUserEmail = dbUser.email;
+      dbUserStatus = dbUser.status;
+    }
+
+    if (!dbUserId || dbUserStatus === 'SUSPENDED') {
+      return { authorized: false, organizationId: cleanOrgId, error: 'Account suspended' };
+    }
+
+    const [membership] = await db
+      .select({ id: memberships.id })
+      .from(memberships)
+      .where(
+        and(
+          eq(memberships.userId, dbUserId),
+          eq(memberships.organizationId, cleanOrgId),
+          eq(memberships.status, 'ACTIVE')
+        )
+      )
+      .limit(1);
+
+    if (!membership) {
+      return { authorized: false, organizationId: cleanOrgId, error: 'Forbidden: Organization access denied' };
+    }
+
+    return { authorized: true, organizationId: cleanOrgId, userId: dbUserId, email: dbUserEmail };
+  } catch {
+    return { authorized: false, organizationId: cleanOrgId, error: 'WebSocket token verification failed' };
+  }
+}
+

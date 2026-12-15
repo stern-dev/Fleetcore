@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
 import {
@@ -15,12 +15,15 @@ import {
   Globe,
   KeyRound,
   Layers,
+  Link2,
+  LogOut,
   Plus,
   Printer,
   RefreshCw,
   ShieldAlert,
   ShieldCheck,
   Smartphone,
+  Trash2,
   UserPlus,
   Users,
   X,
@@ -28,12 +31,19 @@ import {
 import { useAuth } from '../context/AuthContext.tsx';
 import { resolveEntityRoute, useCardNavigate } from '../lib/navigation.ts';
 import { formatMoney, ROLE_LABELS, type RoleKey } from '../shared/rbac.ts';
+import {
+  buildInviteJoinUrl,
+  buildRecoveryUrl,
+  type OrganizationUsageSummary,
+  type QuotaStatus,
+} from '../shared/planQuotas.ts';
 import { buildInvoiceReceipt, type ReceiptDocument } from '../shared/receipts.ts';
 import {
   MpesaPaymentModal,
   type BillingInvoiceRecord,
 } from '../components/MpesaPaymentModal.tsx';
 import { ReceiptPreviewModal } from '../components/ReceiptPreviewModal.tsx';
+import { PaginationBar, type PaginationMeta } from '../components/PaginationBar.tsx';
 import {
   Button,
   EmptyState,
@@ -263,12 +273,88 @@ export function NotificationsPage() {
 // ---------------------------------------------------------------------------
 // 2. ORGANIZATION SETTINGS, DEPARTMENTS, TEAM & RBAC MATRIX PAGE
 // ---------------------------------------------------------------------------
+type SettingsTab = 'general' | 'team' | 'roles' | 'security';
+
+function isSettingsTab(value: string | null): value is SettingsTab {
+  return value === 'general' || value === 'team' || value === 'roles' || value === 'security';
+}
+
+function quotaBarFillClass(status: QuotaStatus): string {
+  if (status === 'EXCEEDED') return 'bg-rose-500';
+  if (status === 'WARNING') return 'bg-amber-400';
+  return 'bg-emerald-500';
+}
+
+function quotaStatusText(status: QuotaStatus): string {
+  if (status === 'EXCEEDED') return 'LIMIT REACHED';
+  if (status === 'WARNING') return 'NEAR_LIMIT';
+  return 'NOMINAL';
+}
+
+function formatAuditAction(action: string): string {
+  return action
+    .toLowerCase()
+    .split('_')
+    .map((part) => (part ? part[0].toUpperCase() + part.slice(1) : ''))
+    .join(' ');
+}
+
+function summarizeAuditValues(values: Record<string, unknown> | null | undefined): string {
+  if (!values || typeof values !== 'object') return '—';
+  const parts: string[] = [];
+  if (typeof values.provider === 'string') parts.push(`Provider: ${values.provider}`);
+  if (typeof values.targetEmail === 'string') parts.push(`Target: ${values.targetEmail}`);
+  if (typeof values.tokenVersion === 'number') parts.push(`Epoch v${values.tokenVersion}`);
+  if (typeof values.disconnectedSockets === 'number' && values.disconnectedSockets > 0) {
+    parts.push(`${values.disconnectedSockets} socket${values.disconnectedSockets === 1 ? '' : 's'} closed`);
+  }
+  if (typeof values.reason === 'string') parts.push(values.reason);
+  return parts.length > 0 ? parts.join(' · ') : '—';
+}
+
+function formatUptime(seconds?: number): string {
+  if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds < 0) return '';
+  const hrs = Math.floor(seconds / 3600);
+  const mins = Math.floor((seconds % 3600) / 60);
+  if (hrs >= 24) {
+    const days = Math.floor(hrs / 24);
+    return `${days}d ${hrs % 24}h`;
+  }
+  return hrs > 0 ? `${hrs}h ${mins}m` : `${mins}m`;
+}
+
 export function OrganizationSettingsPage() {
-  const { activeOrg, can, apiFetch, refreshSession } = useAuth();
+  const { user, activeOrg, can, apiFetch, refreshSession, revokeAllSessions } = useAuth();
+  const navigate = useNavigate();
+  const [searchParams, setSearchParams] = useSearchParams();
   const qc = useQueryClient();
 
-  const [tab, setTab] = useState<'general' | 'team' | 'roles'>('general');
+  const canManageUsers = can('users:manage');
+  const canManageOrg = can('org:manage');
+  const defaultTab: SettingsTab = canManageOrg || canManageUsers ? 'general' : 'security';
+
+  const [tab, setTab] = useState<SettingsTab>(() => {
+    const param = searchParams.get('tab');
+    return isSettingsTab(param) ? param : defaultTab;
+  });
+
+  useEffect(() => {
+    const param = searchParams.get('tab');
+    if (isSettingsTab(param)) {
+      setTab(param);
+    } else if (!param) {
+      setTab(defaultTab);
+    }
+  }, [searchParams, defaultTab]);
+
+  const handleSelectTab = (next: SettingsTab) => {
+    setTab(next);
+    setSearchParams({ tab: next }, { replace: true });
+  };
+
   const [inviteOpen, setInviteOpen] = useState(false);
+  const [revokeAllModalOpen, setRevokeAllModalOpen] = useState(false);
+  const [revokingAll, setRevokingAll] = useState(false);
   const [deptName, setDeptName] = useState('');
   const [deptCode, setDeptCode] = useState('');
 
@@ -282,9 +368,15 @@ export function OrganizationSettingsPage() {
   const [thresholdPct, setThresholdPct] = useState('25');
   const [kraPin, setKraPin] = useState('');
 
-  // Invite form state
+  // Invite & recovery form state
   const [inviteEmail, setInviteEmail] = useState('');
   const [inviteRole, setInviteRole] = useState<RoleKey>('FLEET_MANAGER');
+  const [latestInviteInfo, setLatestInviteInfo] = useState<{
+    email: string;
+    role: string;
+    token: string;
+    expiresAt: string;
+  } | null>(null);
   const [recoveryCodeInfo, setRecoveryCodeInfo] = useState<{
     code: string;
     email: string;
@@ -297,12 +389,98 @@ export function OrganizationSettingsPage() {
     enabled: Boolean(activeOrg?.id),
   });
 
-  const canManageUsers = can('users:manage');
   const { data: teamData } = useQuery({
     queryKey: ['org-team', activeOrg?.id],
     queryFn: () =>
-      apiFetch<{ members: any[]; invitations: any[]; rolesCatalog: any[] }>('/team'),
+      apiFetch<{
+        members: any[];
+        invitations: any[];
+        rolesCatalog: any[];
+        usage?: OrganizationUsageSummary;
+      }>('/team'),
     enabled: Boolean(activeOrg?.id) && canManageUsers,
+  });
+
+  const sessionAuditQuery = useQuery({
+    queryKey: ['auth-session-audit', user?.id, activeOrg?.id],
+    queryFn: () =>
+      apiFetch<{
+        email: string;
+        authProvider: string;
+        isDemoSession: boolean;
+        tokenVersion: number;
+        activeWebSocketClients: number;
+        lastUpdatedAt: string | null;
+        createdAt: string | null;
+        events: Array<{
+          id: string;
+          action: string;
+          entityType: string | null;
+          actorEmail: string | null;
+          ipAddress: string | null;
+          newValues: Record<string, unknown> | null;
+          createdAt: string;
+        }>;
+      }>('/auth/sessions/audit'),
+    enabled: Boolean(user) && tab === 'security',
+  });
+
+  const systemHealthQuery = useQuery({
+    queryKey: ['system-health', activeOrg?.id],
+    queryFn: () =>
+      apiFetch<{
+        status: 'HEALTHY' | 'DEGRADED';
+        checkedAt: string;
+        uptimeSec?: number;
+        database: { connected: boolean; latencyMs: number };
+        indexes: {
+          healthy: boolean;
+          totalPresent: number;
+          totalRequired: number;
+        };
+        watchdog: {
+          started: boolean;
+          running: boolean;
+          lastRunAt: string | null;
+          lastRunSummary: {
+            orgsChecked: number;
+            complianceAlertsCreated: number;
+            silentGatewayAlertsCreated: number;
+          } | null;
+        };
+        websocketClients: number;
+        readiness?: {
+          ready: boolean;
+          nodeEnv: string;
+          warnings: string[];
+          checks: Array<{
+            key: string;
+            label: string;
+            configured: boolean;
+            required: boolean;
+            status: 'READY' | 'WARNING' | 'MISSING';
+            detail: string;
+          }>;
+        };
+      }>('/system/health'),
+    enabled: Boolean(activeOrg?.id) && canManageOrg,
+  });
+
+  const runSystemScanMutation = useMutation({
+    mutationFn: () =>
+      apiFetch<{
+        complianceAlertsCreated: number;
+        silentGatewayAlertsCreated: number;
+        totalCreated: number;
+      }>('/system/compliance-scan', { method: 'POST' }),
+    onSuccess: (res) => {
+      toast.success(
+        `Scan complete: ${res.complianceAlertsCreated} compliance, ${res.silentGatewayAlertsCreated} offline gateway alerts`
+      );
+      qc.invalidateQueries({ queryKey: ['system-health'] });
+      qc.invalidateQueries({ queryKey: ['notifications-badge'] });
+    },
+    onError: (err: Error) => toast.error(err.message),
   });
 
   useEffect(() => {
@@ -359,15 +537,47 @@ export function OrganizationSettingsPage() {
 
   const inviteMutation = useMutation({
     mutationFn: () =>
-      apiFetch('/team/invite', {
+      apiFetch<{
+        invitation: { email: string; role: string; token: string; expiresAt: string };
+        usage?: OrganizationUsageSummary;
+      }>('/team/invite', {
         method: 'POST',
         body: JSON.stringify({ email: inviteEmail, role: inviteRole }),
       }),
-    onSuccess: () => {
-      toast.success(`Invitation issued for ${inviteEmail}`);
+    onSuccess: (res) => {
+      const inv = res?.invitation;
+      if (inv?.token) {
+        setLatestInviteInfo({
+          email: inv.email,
+          role: inv.role,
+          token: inv.token,
+          expiresAt: inv.expiresAt,
+        });
+      }
+      toast.success(`Invitation issued for ${inv?.email || inviteEmail}`);
       setInviteEmail('');
       setInviteOpen(false);
       qc.invalidateQueries({ queryKey: ['org-team'] });
+      qc.invalidateQueries({ queryKey: ['billing-overview'] });
+    },
+    onError: (err: Error) => toast.error(err.message),
+  });
+
+  const revokeInviteMutation = useMutation({
+    mutationFn: (id: string) =>
+      apiFetch<{ ok: boolean; invitation?: { email: string; token: string } }>(
+        `/team/invitations/${id}`,
+        { method: 'DELETE' }
+      ),
+    onSuccess: (res) => {
+      if (res?.invitation?.token && latestInviteInfo?.token === res.invitation.token) {
+        setLatestInviteInfo(null);
+      }
+      toast.success(
+        res?.invitation?.email ? `Invitation revoked for ${res.invitation.email}` : 'Invitation revoked'
+      );
+      qc.invalidateQueries({ queryKey: ['org-team'] });
+      qc.invalidateQueries({ queryKey: ['billing-overview'] });
     },
     onError: (err: Error) => toast.error(err.message),
   });
@@ -381,6 +591,25 @@ export function OrganizationSettingsPage() {
     onSuccess: () => {
       toast.success('Member permissions updated');
       qc.invalidateQueries({ queryKey: ['org-team'] });
+      qc.invalidateQueries({ queryKey: ['billing-overview'] });
+    },
+    onError: (err: Error) => toast.error(err.message),
+  });
+
+  const revokeMemberSessionsMutation = useMutation({
+    mutationFn: (id: string) =>
+      apiFetch<{ ok: boolean; email: string; tokenVersion: number; disconnectedSockets: number }>(
+        `/team/members/${id}/revoke-sessions`,
+        { method: 'POST' }
+      ),
+    onSuccess: (res) => {
+      const suffix =
+        res.disconnectedSockets > 0
+          ? ` (${res.disconnectedSockets} live connection${res.disconnectedSockets === 1 ? '' : 's'} closed)`
+          : '';
+      toast.success(`All sessions revoked for ${res.email}${suffix}`);
+      qc.invalidateQueries({ queryKey: ['auth-session-audit'] });
+      qc.invalidateQueries({ queryKey: ['system-health'] });
     },
     onError: (err: Error) => toast.error(err.message),
   });
@@ -398,14 +627,31 @@ export function OrganizationSettingsPage() {
     onError: (err: Error) => toast.error(err.message),
   });
 
+  const handleRevokeAllSessions = async () => {
+    setRevokingAll(true);
+    try {
+      await revokeAllSessions();
+      setRevokeAllModalOpen(false);
+      toast.success('Signed out of all devices. Please sign in again.');
+      navigate('/login');
+    } catch (err: any) {
+      toast.error(err?.message || 'Unable to revoke active sessions');
+    } finally {
+      setRevokingAll(false);
+    }
+  };
+
   const copyToClipboard = async (value: string, successLabel: string) => {
     try {
       await navigator.clipboard.writeText(value);
       toast.success(successLabel);
     } catch {
-      toast.info(`Copy code manually: ${value}`);
+      toast.info(`Copy manually: ${value}`);
     }
   };
+
+  const seatUsage = teamData?.usage && !teamData.usage.users.unlimited ? teamData.usage : null;
+  const seatLimitReached = Boolean(seatUsage && seatUsage.users.status === 'EXCEEDED');
 
   return (
     <div className="space-y-6">
@@ -426,24 +672,27 @@ export function OrganizationSettingsPage() {
               </Button>
             </Link>
           )}
-          <div className="flex items-center gap-2 bg-white/[0.05] border border-white/12 rounded-xl p-1">
-            {[
-              { id: 'general', label: 'Organization & Units', icon: Building2 },
-              { id: 'team', label: 'Team & Invitations', icon: Users },
-              { id: 'roles', label: 'RBAC Matrix', icon: ShieldCheck },
-            ].map((item) => {
+          <div className="flex items-center gap-1.5 bg-white/[0.05] border border-white/12 rounded-xl p-1 overflow-x-auto max-w-full">
+            {(
+              [
+                { id: 'general', label: 'Organization & Units', icon: Building2 },
+                { id: 'team', label: 'Team & Invitations', icon: Users },
+                { id: 'roles', label: 'RBAC Matrix', icon: ShieldCheck },
+                { id: 'security', label: 'Security & Sessions', icon: KeyRound },
+              ] as const
+            ).map((item) => {
               const Icon = item.icon;
               return (
                 <button
                   key={item.id}
-                  onClick={() => setTab(item.id as any)}
-                  className={`px-3.5 py-2 rounded-lg text-xs font-semibold flex items-center gap-1.5 cursor-pointer transition-colors ${
+                  onClick={() => handleSelectTab(item.id)}
+                  className={`px-3.5 py-2 rounded-lg text-xs font-semibold flex items-center gap-1.5 cursor-pointer transition-colors whitespace-nowrap shrink-0 ${
                     tab === item.id
                       ? 'bg-gradient-to-r from-[#006B3F] to-[#059669] text-white'
                       : 'text-slate-300 hover:bg-white/[0.06] hover:text-white'
                   }`}
                 >
-                  <Icon className="w-3.5 h-3.5" />
+                  <Icon className="w-3.5 h-3.5 shrink-0" />
                   <span>{item.label}</span>
                 </button>
               );
@@ -573,6 +822,117 @@ export function OrganizationSettingsPage() {
               </div>
             )}
           </GlassCard>
+
+          {canManageOrg && (
+            <GlassCard className="lg:col-span-3 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h2 className="text-base font-bold text-white">
+                    Database Indexing, Compliance Watchdog &amp; Platform Health
+                  </h2>
+                  <p className="text-xs text-slate-400 mt-0.5">
+                    Live PostgreSQL composite index verification, automated compliance sweep status, and active telemetry sockets.
+                  </p>
+                </div>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={runSystemScanMutation.isPending}
+                  onClick={() => runSystemScanMutation.mutate()}
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${runSystemScanMutation.isPending ? 'animate-spin' : ''}`} />
+                  <span>Run Compliance &amp; Gateway Scan</span>
+                </Button>
+              </div>
+
+              {systemHealthQuery.data ? (
+                <div className="space-y-4">
+                  <div className="grid grid-cols-2 md:grid-cols-4 gap-4 text-xs">
+                    <div className="p-3 rounded-xl bg-white/[0.03] border border-white/10">
+                      <div className="text-slate-400">PostgreSQL Health</div>
+                      <div className="text-base font-bold font-mono-tabular mt-1 flex items-center gap-2">
+                        <StatusText status={systemHealthQuery.data.status} />
+                        <span className="text-slate-300">· {systemHealthQuery.data.database.latencyMs} ms</span>
+                      </div>
+                      {typeof systemHealthQuery.data.uptimeSec === 'number' && (
+                        <div className="text-[11px] text-slate-400 font-mono-tabular mt-0.5">
+                          Uptime {formatUptime(systemHealthQuery.data.uptimeSec)}
+                        </div>
+                      )}
+                    </div>
+                    <div className="p-3 rounded-xl bg-white/[0.03] border border-white/10">
+                      <div className="text-slate-400">Composite Indexes</div>
+                      <div className="text-base font-bold font-mono-tabular text-white mt-1">
+                        {systemHealthQuery.data.indexes.totalPresent} / {systemHealthQuery.data.indexes.totalRequired} active
+                      </div>
+                      <div className="text-[11px] text-slate-400 mt-0.5">
+                        {systemHealthQuery.data.indexes.healthy ? 'All required indexes online' : 'Index verification needed'}
+                      </div>
+                    </div>
+                    <div className="p-3 rounded-xl bg-white/[0.03] border border-white/10">
+                      <div className="text-slate-400">Background Watchdog</div>
+                      <div className="text-base font-bold font-mono-tabular text-sky-300 mt-1">
+                        {systemHealthQuery.data.watchdog.running
+                          ? 'Scanning...'
+                          : systemHealthQuery.data.watchdog.started
+                            ? 'Active'
+                            : 'Standby'}
+                      </div>
+                      <div className="text-[11px] text-slate-400 font-mono-tabular mt-0.5">
+                        {systemHealthQuery.data.watchdog.lastRunAt
+                          ? `Last sweep ${new Date(systemHealthQuery.data.watchdog.lastRunAt).toLocaleTimeString()}`
+                          : 'Awaiting first sweep'}
+                      </div>
+                      {systemHealthQuery.data.watchdog.lastRunSummary && (
+                        <div className="text-[11px] text-slate-400 font-mono-tabular mt-0.5">
+                          {systemHealthQuery.data.watchdog.lastRunSummary.orgsChecked} orgs ·{' '}
+                          {systemHealthQuery.data.watchdog.lastRunSummary.complianceAlertsCreated} compliance ·{' '}
+                          {systemHealthQuery.data.watchdog.lastRunSummary.silentGatewayAlertsCreated} gateways
+                        </div>
+                      )}
+                    </div>
+                    <div className="p-3 rounded-xl bg-white/[0.03] border border-white/10">
+                      <div className="text-slate-400">Authenticated WS Clients</div>
+                      <div className="text-base font-bold font-mono-tabular text-white mt-1">
+                        {systemHealthQuery.data.websocketClients}
+                      </div>
+                      <div className="text-[11px] text-slate-400 mt-0.5">
+                        Live telemetry subscribers
+                      </div>
+                    </div>
+                  </div>
+
+                  {systemHealthQuery.data.readiness?.checks && systemHealthQuery.data.readiness.checks.length > 0 && (
+                    <div className="border-t border-white/10 pt-4 space-y-2.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <span className="font-semibold text-white">Environment &amp; Readiness</span>
+                        <span className="text-slate-400 font-mono-tabular">
+                          Runtime: {systemHealthQuery.data.readiness.nodeEnv} ·{' '}
+                          <StatusText status={systemHealthQuery.data.readiness.ready ? 'READY' : 'DEGRADED'} />
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3 text-xs">
+                        {systemHealthQuery.data.readiness.checks.map((check) => (
+                          <div
+                            key={check.key}
+                            className="p-3 rounded-xl bg-white/[0.025] border border-white/10 space-y-1"
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="font-semibold text-white truncate">{check.label}</span>
+                              <StatusText status={check.status === 'WARNING' ? 'NOTICE' : check.status} />
+                            </div>
+                            <p className="text-[11px] text-slate-400 leading-relaxed">{check.detail}</p>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <div className="text-xs text-slate-400">Checking database index and watchdog status...</div>
+              )}
+            </GlassCard>
+          )}
         </div>
       )}
 
@@ -586,13 +946,120 @@ export function OrganizationSettingsPage() {
             />
           ) : (
             <>
-              <div className="flex items-center justify-between">
+              <div className="flex flex-wrap items-center justify-between gap-3">
                 <h2 className="text-base font-bold text-white">Active Workspace Members</h2>
-                <Button variant="emerald" size="sm" onClick={() => setInviteOpen(true)}>
+                <Button
+                  variant="emerald"
+                  size="sm"
+                  disabled={seatLimitReached}
+                  onClick={() => setInviteOpen(true)}
+                >
                   <UserPlus className="w-4 h-4" />
-                  <span>Invite Member</span>
+                  <span>{seatLimitReached ? 'Seat Limit Reached' : 'Invite Member'}</span>
                 </Button>
               </div>
+
+              {seatUsage && (
+                <GlassCard className="space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-semibold text-white">Team Seat Quota</span>
+                      <span className="text-slate-500">·</span>
+                      <span className="font-mono-tabular text-slate-200 font-semibold">
+                        {seatUsage.userSeatsUsed} / {seatUsage.userLimit} seats
+                      </span>
+                      <span className="text-slate-500">·</span>
+                      <span className="text-slate-400 font-mono-tabular">
+                        {seatUsage.activeUserCount} active · {seatUsage.pendingInviteCount} pending
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-3">
+                      <StatusText status={quotaStatusText(seatUsage.users.status)} />
+                      {seatUsage.users.status !== 'NOMINAL' && (
+                        <Link
+                          to="/app/billing"
+                          className="font-semibold text-emerald-400 hover:text-emerald-300 inline-flex items-center gap-1 whitespace-nowrap"
+                        >
+                          <span>Upgrade Plan</span>
+                          <ArrowUpRight className="w-3.5 h-3.5" />
+                        </Link>
+                      )}
+                    </div>
+                  </div>
+                  <div className="h-2 w-full rounded-sm bg-white/10 overflow-hidden">
+                    <div
+                      className={`h-full transition-all ${quotaBarFillClass(seatUsage.users.status)}`}
+                      style={{ width: `${seatUsage.users.percentUsed}%` }}
+                    />
+                  </div>
+                  {seatLimitReached && (
+                    <p className="text-[11px] text-rose-300">
+                      Your {seatUsage.planName} plan allows up to {seatUsage.userLimit} team seats (including pending invitations). Revoke an unused invitation or upgrade your plan to add more members.
+                    </p>
+                  )}
+                </GlassCard>
+              )}
+
+              {latestInviteInfo && (
+                <GlassCard className="border border-sky-400/35 bg-sky-500/10 flex flex-wrap items-center justify-between gap-4">
+                  <div className="space-y-1">
+                    <div className="text-xs font-bold uppercase tracking-wider text-sky-300">
+                      Invitation Ready to Share
+                    </div>
+                    <p className="text-xs text-slate-200">
+                      Share the direct join link or invite code with{' '}
+                      <span className="font-semibold text-white">{latestInviteInfo.email}</span> (
+                      {ROLE_LABELS[latestInviteInfo.role as RoleKey] || latestInviteInfo.role}). Expires{' '}
+                      <span className="font-mono-tabular">
+                        {new Date(latestInviteInfo.expiresAt).toLocaleDateString()}
+                      </span>
+                      .
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Button
+                      variant="emerald"
+                      size="sm"
+                      className="whitespace-nowrap shrink-0"
+                      onClick={() =>
+                        copyToClipboard(
+                          buildInviteJoinUrl(
+                            window.location.origin,
+                            latestInviteInfo.token,
+                            latestInviteInfo.email
+                          ),
+                          `Join link copied for ${latestInviteInfo.email}`
+                        )
+                      }
+                    >
+                      <Link2 className="w-3.5 h-3.5" />
+                      <span>Copy Join Link</span>
+                    </Button>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      className="whitespace-nowrap shrink-0"
+                      onClick={() =>
+                        copyToClipboard(
+                          latestInviteInfo.token,
+                          `Invite code copied for ${latestInviteInfo.email}`
+                        )
+                      }
+                    >
+                      <Copy className="w-3.5 h-3.5" />
+                      <span>Copy Code</span>
+                    </Button>
+                    <button
+                      type="button"
+                      onClick={() => setLatestInviteInfo(null)}
+                      className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-white/10 transition-colors cursor-pointer"
+                      aria-label="Dismiss invitation banner"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+                </GlassCard>
+              )}
 
               {recoveryCodeInfo && (
                 <GlassCard className="border border-emerald-400/35 bg-emerald-500/10 flex flex-wrap items-center justify-between gap-4">
@@ -609,13 +1076,32 @@ export function OrganizationSettingsPage() {
                       .
                     </p>
                   </div>
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     <code className="px-3 py-1.5 rounded-lg bg-slate-950/70 border border-white/15 text-sm font-mono-tabular font-bold tracking-widest text-emerald-300">
                       {recoveryCodeInfo.code}
                     </code>
                     <Button
+                      variant="emerald"
+                      size="sm"
+                      className="whitespace-nowrap shrink-0"
+                      onClick={() =>
+                        copyToClipboard(
+                          buildRecoveryUrl(
+                            window.location.origin,
+                            recoveryCodeInfo.email,
+                            recoveryCodeInfo.code
+                          ),
+                          `Recovery link copied for ${recoveryCodeInfo.email}`
+                        )
+                      }
+                    >
+                      <Link2 className="w-3.5 h-3.5" />
+                      <span>Copy Recovery Link</span>
+                    </Button>
+                    <Button
                       variant="outline"
                       size="sm"
+                      className="whitespace-nowrap shrink-0"
                       onClick={() =>
                         copyToClipboard(
                           recoveryCodeInfo.code,
@@ -646,7 +1132,7 @@ export function OrganizationSettingsPage() {
                       <th className="py-3 px-4">Email</th>
                       <th className="py-3 px-4">Assigned Role</th>
                       <th className="py-3 px-4">Status</th>
-                      <th className="py-3 px-4 text-right">Recovery</th>
+                      <th className="py-3 px-4 text-right">Actions</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-white/10">
@@ -677,15 +1163,28 @@ export function OrganizationSettingsPage() {
                           <StatusText status={m.status} />
                         </td>
                         <td className="py-3 px-4 text-right">
-                          <Button
-                            variant="outline"
-                            size="sm"
-                            disabled={issueRecoveryMutation.isPending}
-                            onClick={() => issueRecoveryMutation.mutate(m.id)}
-                          >
-                            <KeyRound className="w-3.5 h-3.5" />
-                            <span>Recovery Code</span>
-                          </Button>
+                          <div className="inline-flex items-center justify-end gap-2">
+                            <Button
+                              variant="outline"
+                              size="sm"
+                              className="whitespace-nowrap shrink-0"
+                              disabled={revokeMemberSessionsMutation.isPending}
+                              onClick={() => revokeMemberSessionsMutation.mutate(m.id)}
+                            >
+                              <LogOut className="w-3.5 h-3.5" />
+                              <span>Revoke Sessions</span>
+                            </Button>
+                            <Button
+                              variant="outline"
+                              size="sm"
+                              className="whitespace-nowrap shrink-0"
+                              disabled={issueRecoveryMutation.isPending}
+                              onClick={() => issueRecoveryMutation.mutate(m.id)}
+                            >
+                              <KeyRound className="w-3.5 h-3.5" />
+                              <span>Recovery Code</span>
+                            </Button>
+                          </div>
                         </td>
                       </tr>
                     ))}
@@ -701,7 +1200,7 @@ export function OrganizationSettingsPage() {
                   <div className="divide-y divide-white/10 text-xs">
                     {(teamData?.invitations || []).map((inv) => (
                       <div key={inv.id} className="py-2.5 flex flex-wrap items-center justify-between gap-4">
-                        <div className="space-y-1">
+                        <div className="space-y-1 min-w-0">
                           <div className="font-semibold text-white">{inv.email}</div>
                           <div className="text-slate-400">
                             Role: {ROLE_LABELS[inv.role as RoleKey] || inv.role} · Expires{' '}
@@ -716,18 +1215,45 @@ export function OrganizationSettingsPage() {
                             </div>
                           )}
                         </div>
-                        <div className="flex items-center gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
                           {inv.status === 'PENDING' && inv.token && (
-                            <Button
-                              variant="outline"
-                              size="sm"
-                              onClick={() =>
-                                copyToClipboard(inv.token, `Invite code copied for ${inv.email}`)
-                              }
-                            >
-                              <Copy className="w-3.5 h-3.5" />
-                              <span>Copy Invite Code</span>
-                            </Button>
+                            <>
+                              <Button
+                                variant="emerald"
+                                size="sm"
+                                className="whitespace-nowrap shrink-0"
+                                onClick={() =>
+                                  copyToClipboard(
+                                    buildInviteJoinUrl(window.location.origin, inv.token, inv.email),
+                                    `Join link copied for ${inv.email}`
+                                  )
+                                }
+                              >
+                                <Link2 className="w-3.5 h-3.5" />
+                                <span>Copy Join Link</span>
+                              </Button>
+                              <Button
+                                variant="outline"
+                                size="sm"
+                                className="whitespace-nowrap shrink-0"
+                                onClick={() =>
+                                  copyToClipboard(inv.token, `Invite code copied for ${inv.email}`)
+                                }
+                              >
+                                <Copy className="w-3.5 h-3.5" />
+                                <span>Copy Code</span>
+                              </Button>
+                              <Button
+                                variant="outline"
+                                size="sm"
+                                className="whitespace-nowrap shrink-0 text-rose-300 border-rose-400/30 hover:bg-rose-500/10"
+                                disabled={revokeInviteMutation.isPending}
+                                onClick={() => revokeInviteMutation.mutate(inv.id)}
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                                <span>Revoke</span>
+                              </Button>
+                            </>
                           )}
                           <StatusText status={inv.status} />
                         </div>
@@ -764,6 +1290,114 @@ export function OrganizationSettingsPage() {
               )}
             </GlassCard>
           ))}
+        </div>
+      )}
+
+      {tab === 'security' && (
+        <div className="space-y-5">
+          <GlassCard className="space-y-4">
+            <div className="flex flex-wrap items-start justify-between gap-4">
+              <div className="space-y-1">
+                <h2 className="text-base font-bold text-white">Active Sessions &amp; Global Sign-Out</h2>
+                <p className="text-xs text-slate-300 max-w-2xl">
+                  Revoking sessions immediately invalidates active sign-in tokens and disconnects live telemetry sockets across every browser and device.
+                </p>
+              </div>
+              <Button
+                variant="danger"
+                size="sm"
+                className="whitespace-nowrap shrink-0"
+                disabled={Boolean(user?.isDemoSession) || revokingAll}
+                onClick={() => setRevokeAllModalOpen(true)}
+              >
+                <LogOut className="w-4 h-4" />
+                <span>Sign Out All Devices</span>
+              </Button>
+            </div>
+
+            {user?.isDemoSession && (
+              <p className="text-xs text-amber-300">
+                Demo sandbox sessions are isolated to this browser and expire automatically. Sign in with a workspace account to manage cross-device sessions.
+              </p>
+            )}
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+              <div className="p-3 rounded-xl bg-white/[0.03] border border-white/10">
+                <div className="text-slate-400">Signed-In Account</div>
+                <div className="text-sm font-semibold text-white mt-1 truncate">
+                  {sessionAuditQuery.data?.email || user?.email || '—'}
+                </div>
+              </div>
+              <div className="p-3 rounded-xl bg-white/[0.03] border border-white/10">
+                <div className="text-slate-400">Authentication Method</div>
+                <div className="text-sm font-semibold text-white mt-1 uppercase">
+                  {sessionAuditQuery.data?.authProvider ||
+                    (user?.isDemoSession ? 'DEMO' : user?.authProvider || 'LOCAL')}
+                </div>
+              </div>
+              <div className="p-3 rounded-xl bg-white/[0.03] border border-white/10">
+                <div className="text-slate-400">Session Epoch</div>
+                <div className="text-sm font-bold font-mono-tabular text-emerald-400 mt-1">
+                  v{sessionAuditQuery.data?.tokenVersion ?? user?.tokenVersion ?? 1}
+                </div>
+              </div>
+              <div className="p-3 rounded-xl bg-white/[0.03] border border-white/10">
+                <div className="text-slate-400">Active Live Sockets</div>
+                <div className="text-sm font-bold font-mono-tabular text-white mt-1">
+                  {sessionAuditQuery.data?.activeWebSocketClients ?? 0}
+                </div>
+              </div>
+            </div>
+          </GlassCard>
+
+          <GlassCard className="p-0 overflow-hidden">
+            <div className="px-4 py-3 border-b border-white/10 flex items-center justify-between gap-2">
+              <h3 className="text-sm font-bold text-white">Recent Session &amp; Access Audit</h3>
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => void sessionAuditQuery.refetch()}
+                disabled={sessionAuditQuery.isFetching}
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${sessionAuditQuery.isFetching ? 'animate-spin' : ''}`} />
+                <span>Refresh</span>
+              </Button>
+            </div>
+            {sessionAuditQuery.isLoading ? (
+              <div className="p-4 text-xs text-slate-400">Loading session audit trail...</div>
+            ) : (sessionAuditQuery.data?.events || []).length === 0 ? (
+              <div className="p-4 text-xs text-slate-400">No session events recorded yet for this account.</div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead className="border-b border-white/10 bg-white/[0.04] text-slate-400 uppercase">
+                    <tr>
+                      <th className="py-3 px-4">Event</th>
+                      <th className="py-3 px-4">Actor</th>
+                      <th className="py-3 px-4">IP Address</th>
+                      <th className="py-3 px-4">Details</th>
+                      <th className="py-3 px-4 text-right">Timestamp</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-white/10">
+                    {(sessionAuditQuery.data?.events || []).map((ev) => (
+                      <tr key={ev.id} className="hover:bg-white/[0.03]">
+                        <td className="py-2.5 px-4 font-semibold text-white whitespace-nowrap">
+                          {formatAuditAction(ev.action)}
+                        </td>
+                        <td className="py-2.5 px-4 text-slate-300">{ev.actorEmail || '—'}</td>
+                        <td className="py-2.5 px-4 text-slate-400 font-mono-tabular">{ev.ipAddress || '—'}</td>
+                        <td className="py-2.5 px-4 text-slate-300">{summarizeAuditValues(ev.newValues)}</td>
+                        <td className="py-2.5 px-4 text-right text-slate-400 font-mono-tabular whitespace-nowrap">
+                          {new Date(ev.createdAt).toLocaleString()}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </GlassCard>
         </div>
       )}
 
@@ -809,6 +1443,30 @@ export function OrganizationSettingsPage() {
           </div>
         </div>
       </Modal>
+
+      <Modal
+        open={revokeAllModalOpen}
+        onOpenChange={(open) => {
+          if (!revokingAll) setRevokeAllModalOpen(open);
+        }}
+        title="Sign Out of All Devices?"
+        description="Every active session and live telemetry connection for your account will be ended immediately, including this browser."
+      >
+        <div className="space-y-4">
+          <p className="text-xs text-slate-300 leading-relaxed">
+            You will be redirected to the sign-in screen to authenticate again. Use this if you signed in on a shared dispatch terminal or suspect unauthorized access.
+          </p>
+          <div className="flex justify-end gap-2 pt-1">
+            <Button variant="outline" disabled={revokingAll} onClick={() => setRevokeAllModalOpen(false)}>
+              Cancel
+            </Button>
+            <Button variant="danger" disabled={revokingAll} onClick={() => void handleRevokeAllSessions()}>
+              <LogOut className="w-4 h-4" />
+              <span>{revokingAll ? 'Signing Out...' : 'Confirm Sign Out All'}</span>
+            </Button>
+          </div>
+        </div>
+      </Modal>
     </div>
   );
 }
@@ -834,7 +1492,7 @@ export function BillingPage() {
         currentPlan: any;
         plans: any[];
         invoices: BillingInvoiceRecord[];
-        usage: { vehicleCount: number };
+        usage: OrganizationUsageSummary;
         mpesaConfigured: boolean;
         mpesaEnvironment?: 'sandbox' | 'production';
       }>('/billing/overview'),
@@ -890,11 +1548,11 @@ export function BillingPage() {
         <GlassCard className="text-sm text-slate-300">Loading subscription details...</GlassCard>
       ) : (
         <>
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-4">
             <InteractiveGlassCard
               ariaLabel="Jump to Subscription Plans"
               onClick={() => cardNavigate('#billing-plans')}
-              className="space-y-1"
+              className="space-y-1.5"
             >
               <div className="text-xs text-slate-400 flex items-center justify-between">
                 <span>Current Plan</span>
@@ -904,32 +1562,74 @@ export function BillingPage() {
               <div className="text-xs text-emerald-400 font-mono-tabular font-semibold">
                 {currentPlan ? formatMoney(Number(currentPlan.monthlyPriceKes), 'KES') + '/mo' : '—'}
               </div>
-              {sub?.currentPeriodEnd && (
-                <div className="text-[11px] text-slate-400 font-mono-tabular">
-                  Period ends {new Date(sub.currentPeriodEnd).toLocaleDateString()}
-                </div>
-              )}
+              <div className="text-xs text-slate-300 flex flex-wrap items-center gap-1.5">
+                <StatusText status={sub?.status || 'TRIAL'} />
+                {sub?.currentPeriodEnd && (
+                  <span className="text-[11px] text-slate-400 font-mono-tabular">
+                    · Ends {new Date(sub.currentPeriodEnd).toLocaleDateString()}
+                  </span>
+                )}
+              </div>
             </InteractiveGlassCard>
             <InteractiveGlassCard
               ariaLabel="Open Fleet Vehicles"
               onClick={() => cardNavigate('/app/vehicles', 'vehicles:read', 'Fleet Vehicles')}
-              className="space-y-1"
+              className="space-y-1.5"
             >
               <div className="text-xs text-slate-400 flex items-center justify-between">
                 <span>Active Vehicles / Limit</span>
                 <ArrowUpRight className="w-3.5 h-3.5 text-slate-400 group-hover:text-white transition-colors" />
               </div>
               <div className="text-lg font-bold font-mono-tabular text-white">
-                {data?.usage.vehicleCount ?? 0} / {currentPlan?.vehicleLimit ?? '—'}
+                {data?.usage.vehicleCount ?? 0} /{' '}
+                {data?.usage.vehicles.unlimited ? 'Unlimited' : (data?.usage.vehicleLimit ?? currentPlan?.vehicleLimit ?? '—')}
               </div>
+              {data?.usage && !data.usage.vehicles.unlimited && (
+                <div className="h-1.5 w-full rounded-sm bg-white/10 overflow-hidden">
+                  <div
+                    className={`h-full transition-all ${quotaBarFillClass(data.usage.vehicles.status)}`}
+                    style={{ width: `${data.usage.vehicles.percentUsed}%` }}
+                  />
+                </div>
+              )}
               <div className="text-xs text-slate-300">
-                Status: <StatusText status={sub?.status || 'TRIAL'} />
+                <StatusText status={data?.usage ? quotaStatusText(data.usage.vehicles.status) : 'NOMINAL'} />
+              </div>
+            </InteractiveGlassCard>
+            <InteractiveGlassCard
+              ariaLabel="Open Team & Invitations"
+              onClick={() => cardNavigate('/app/settings?tab=team', 'users:manage', 'Team & Invitations')}
+              className="space-y-1.5"
+            >
+              <div className="text-xs text-slate-400 flex items-center justify-between">
+                <span>Team Seats / Limit</span>
+                <ArrowUpRight className="w-3.5 h-3.5 text-slate-400 group-hover:text-white transition-colors" />
+              </div>
+              <div className="text-lg font-bold font-mono-tabular text-white">
+                {data?.usage.userSeatsUsed ?? 0} /{' '}
+                {data?.usage.users.unlimited ? 'Unlimited' : (data?.usage.userLimit ?? currentPlan?.userLimit ?? '—')}
+              </div>
+              {data?.usage && !data.usage.users.unlimited && (
+                <div className="h-1.5 w-full rounded-sm bg-white/10 overflow-hidden">
+                  <div
+                    className={`h-full transition-all ${quotaBarFillClass(data.usage.users.status)}`}
+                    style={{ width: `${data.usage.users.percentUsed}%` }}
+                  />
+                </div>
+              )}
+              <div className="text-xs text-slate-300 flex flex-wrap items-center gap-1.5">
+                <StatusText status={data?.usage ? quotaStatusText(data.usage.users.status) : 'NOMINAL'} />
+                {data?.usage && (
+                  <span className="text-[11px] text-slate-400 font-mono-tabular">
+                    · {data.usage.activeUserCount} active + {data.usage.pendingInviteCount} pending
+                  </span>
+                )}
               </div>
             </InteractiveGlassCard>
             <InteractiveGlassCard
               ariaLabel="Jump to M-Pesa Invoices"
               onClick={() => cardNavigate('#billing-invoices')}
-              className="space-y-1"
+              className="space-y-1.5"
             >
               <div className="text-xs text-slate-400 flex items-center justify-between gap-1.5">
                 <span className="flex items-center gap-1.5">
@@ -948,6 +1648,28 @@ export function BillingPage() {
               </div>
             </InteractiveGlassCard>
           </div>
+
+          {data?.usage &&
+            ((!data.usage.vehicles.unlimited && data.usage.vehicles.status === 'EXCEEDED') ||
+              (!data.usage.users.unlimited && data.usage.users.status === 'EXCEEDED')) && (
+              <GlassCard className="border border-rose-400/35 bg-rose-500/10 flex flex-wrap items-center justify-between gap-4">
+                <div className="space-y-0.5 text-xs">
+                  <div className="font-bold text-rose-300">Plan Quota Reached</div>
+                  <p className="text-slate-200">
+                    {!data.usage.vehicles.unlimited && data.usage.vehicles.status === 'EXCEEDED'
+                      ? `Vehicle limit reached (${data.usage.vehicleCount}/${data.usage.vehicleLimit}). `
+                      : ''}
+                    {!data.usage.users.unlimited && data.usage.users.status === 'EXCEEDED'
+                      ? `Team seat limit reached (${data.usage.userSeatsUsed}/${data.usage.userLimit}). `
+                      : ''}
+                    Upgrade to a higher tier below to keep onboarding units and staff.
+                  </p>
+                </div>
+                <Button variant="emerald" size="sm" onClick={() => cardNavigate('#billing-plans')}>
+                  Review Plans
+                </Button>
+              </GlassCard>
+            )}
 
           <div id="billing-plans">
             <GlassCard className="space-y-3">
@@ -1184,22 +1906,18 @@ export function BillingPage() {
 export function AuditLogsPage() {
   const { activeOrg, apiFetch } = useAuth();
   const [search, setSearch] = useState('');
+  const [page, setPage] = useState(1);
 
   const { data, isLoading } = useQuery({
-    queryKey: ['audit-logs', activeOrg?.id],
-    queryFn: () => apiFetch<{ logs: any[] }>('/audit-logs'),
+    queryKey: ['audit-logs', activeOrg?.id, search, page],
+    queryFn: () =>
+      apiFetch<{ logs: any[]; pagination?: PaginationMeta }>(
+        `/audit-logs?search=${encodeURIComponent(search)}&page=${page}&limit=25`
+      ),
     enabled: Boolean(activeOrg?.id),
   });
 
-  const logs = (data?.logs || []).filter((l) => {
-    if (!search.trim()) return true;
-    const q = search.toLowerCase();
-    return (
-      String(l.action || '').toLowerCase().includes(q) ||
-      String(l.actorEmail || '').toLowerCase().includes(q) ||
-      String(l.entityType || '').toLowerCase().includes(q)
-    );
-  });
+  const logs = data?.logs || [];
 
   return (
     <div className="space-y-6">
@@ -1214,7 +1932,10 @@ export function AuditLogsPage() {
           <Input
             placeholder="Filter by action, actor, or entity..."
             value={search}
-            onChange={(e) => setSearch(e.target.value)}
+            onChange={(e) => {
+              setSearch(e.target.value);
+              setPage(1);
+            }}
           />
         </div>
       </div>
@@ -1225,30 +1946,33 @@ export function AuditLogsPage() {
         ) : logs.length === 0 ? (
           <div className="p-8 text-center text-sm text-slate-400">No matching audit entries found.</div>
         ) : (
-          <table className="w-full text-left text-xs">
-            <thead className="border-b border-white/10 bg-white/[0.04] text-slate-400 uppercase">
-              <tr>
-                <th className="py-3 px-4">Timestamp</th>
-                <th className="py-3 px-4">Actor</th>
-                <th className="py-3 px-4">Action</th>
-                <th className="py-3 px-4">Entity</th>
-                <th className="py-3 px-4">Reference ID</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-white/10">
-              {logs.map((log) => (
-                <tr key={log.id} className="hover:bg-white/[0.04]">
-                  <td className="py-3 px-4 font-mono-tabular text-slate-400 whitespace-nowrap">
-                    {new Date(log.createdAt).toLocaleString()}
-                  </td>
-                  <td className="py-3 px-4 font-medium text-white">{log.actorEmail || 'system'}</td>
-                  <td className="py-3 px-4 font-mono-tabular font-semibold text-emerald-400">{log.action}</td>
-                  <td className="py-3 px-4 text-slate-300">{log.entityType}</td>
-                  <td className="py-3 px-4 font-mono-tabular text-slate-400">{log.entityId || '—'}</td>
+          <>
+            <table className="w-full text-left text-xs">
+              <thead className="border-b border-white/10 bg-white/[0.04] text-slate-400 uppercase">
+                <tr>
+                  <th className="py-3 px-4">Timestamp</th>
+                  <th className="py-3 px-4">Actor</th>
+                  <th className="py-3 px-4">Action</th>
+                  <th className="py-3 px-4">Entity</th>
+                  <th className="py-3 px-4">Reference ID</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody className="divide-y divide-white/10">
+                {logs.map((log) => (
+                  <tr key={log.id} className="hover:bg-white/[0.04]">
+                    <td className="py-3 px-4 font-mono-tabular text-slate-400 whitespace-nowrap">
+                      {new Date(log.createdAt).toLocaleString()}
+                    </td>
+                    <td className="py-3 px-4 font-medium text-white">{log.actorEmail || 'system'}</td>
+                    <td className="py-3 px-4 font-mono-tabular font-semibold text-emerald-400">{log.action}</td>
+                    <td className="py-3 px-4 text-slate-300">{log.entityType}</td>
+                    <td className="py-3 px-4 font-mono-tabular text-slate-400">{log.entityId || '—'}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+            <PaginationBar pagination={data?.pagination} onPageChange={setPage} itemLabel="audit entries" />
+          </>
         )}
       </GlassCard>
     </div>

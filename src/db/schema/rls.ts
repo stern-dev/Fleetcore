@@ -36,6 +36,10 @@ export const TENANT_SCOPED_TABLES = [
   'telematics_gateways',
   'telematics_gateway_devices',
   'telematics_gateway_deliveries',
+  'telematics_firmware_releases',
+  'telematics_ota_rollouts',
+  'telematics_ota_jobs',
+  'telematics_can_pid_mappings',
 ] as const;
 
 export type TenantScopedTable = (typeof TENANT_SCOPED_TABLES)[number];

@@ -9,6 +9,7 @@ import {
   type ReceiptDocument,
 } from '../shared/receipts.ts';
 import { downloadReceiptPdf, shareReceiptDocument } from '../lib/receiptPdf.ts';
+import { FleetCoreLogo } from './FleetCoreLogo.tsx';
 import { Button } from './ui/primitives.tsx';
 
 function ReceiptPaperSheet({ doc, forPrint = false }: { doc: ReceiptDocument; forPrint?: boolean }) {
@@ -24,15 +25,27 @@ function ReceiptPaperSheet({ doc, forPrint = false }: { doc: ReceiptDocument; fo
       <div className={forPrint ? 'p-5 space-y-5' : 'p-6 sm:p-8 space-y-6'}>
         {/* Header */}
         <header className="flex flex-col sm:flex-row sm:items-start justify-between gap-4 pb-4 border-b border-slate-200">
-          <div className="space-y-1">
-            <h2 className="text-xl font-bold text-slate-900 font-display tracking-tight">
-              {doc.organizationName}
-            </h2>
-            <p className="text-sm font-semibold text-slate-700">{doc.documentTitle}</p>
-            <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
-              <span>Issued {doc.issuedAt}</span>
-              <span aria-hidden="true">·</span>
-              <span className="font-semibold text-slate-700">{doc.status}</span>
+          <div className="flex items-start gap-3.5 min-w-0">
+            <FleetCoreLogo
+              surface="light"
+              size="lg"
+              showWordmark={false}
+              className="mt-0.5"
+              alt="FleetCore Verified Receipt Emblem"
+            />
+            <div className="space-y-1 min-w-0">
+              <div className="text-[10px] font-bold uppercase tracking-widest text-[#006B3F]">
+                FleetCore Official Record
+              </div>
+              <h2 className="text-xl font-bold text-slate-900 font-display tracking-tight">
+                {doc.organizationName}
+              </h2>
+              <p className="text-sm font-semibold text-slate-700">{doc.documentTitle}</p>
+              <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
+                <span>Issued {doc.issuedAt}</span>
+                <span aria-hidden="true">·</span>
+                <span className="font-semibold text-slate-700">{doc.status}</span>
+              </div>
             </div>
           </div>
           <div className="sm:text-right space-y-1 shrink-0">
@@ -167,10 +180,10 @@ export function ReceiptPreviewModal({
     }
   };
 
-  const handleDownloadPdf = () => {
+  const handleDownloadPdf = async () => {
     if (!receipt) return;
     try {
-      downloadReceiptPdf(receipt);
+      await downloadReceiptPdf(receipt);
       toast.success(`Saved ${receipt.fileName}`);
     } catch (err) {
       console.error('PDF export failed:', err);

@@ -1,15 +1,29 @@
 import {
   buildOfflineSnapshotKey,
   type OfflineOperationalSnapshot,
+  type QueuedFuelEntry,
+  type QueuedIncidentEntry,
   type QueuedInspectionEntry,
 } from '../shared/offlineSync.ts';
 
 const DB_NAME = 'fleetcore_offline_v1';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 const SNAPSHOT_STORE = 'snapshots';
-const OUTBOX_STORE = 'inspection_outbox';
+const INSPECTION_OUTBOX_STORE = 'inspection_outbox';
+const FUEL_OUTBOX_STORE = 'fuel_outbox';
+const INCIDENT_OUTBOX_STORE = 'incident_outbox';
+
 const FALLBACK_SNAPSHOT_PREFIX = 'fleetcore:offline-snapshot:';
-const FALLBACK_OUTBOX_KEY = 'fleetcore:offline-outbox';
+const FALLBACK_INSPECTION_OUTBOX_KEY = 'fleetcore:offline-outbox';
+const FALLBACK_FUEL_OUTBOX_KEY = 'fleetcore:offline-fuel-outbox';
+const FALLBACK_INCIDENT_OUTBOX_KEY = 'fleetcore:offline-incident-outbox';
+
+interface BaseOutboxRecord {
+  localId: string;
+  userUid: string;
+  organizationId: string;
+  queuedAt: string;
+}
 
 let dbPromise: Promise<IDBDatabase | null> | null = null;
 
@@ -26,8 +40,14 @@ function openOfflineDb(): Promise<IDBDatabase | null> {
           if (!db.objectStoreNames.contains(SNAPSHOT_STORE)) {
             db.createObjectStore(SNAPSHOT_STORE, { keyPath: 'snapshotKey' });
           }
-          if (!db.objectStoreNames.contains(OUTBOX_STORE)) {
-            db.createObjectStore(OUTBOX_STORE, { keyPath: 'localId' });
+          if (!db.objectStoreNames.contains(INSPECTION_OUTBOX_STORE)) {
+            db.createObjectStore(INSPECTION_OUTBOX_STORE, { keyPath: 'localId' });
+          }
+          if (!db.objectStoreNames.contains(FUEL_OUTBOX_STORE)) {
+            db.createObjectStore(FUEL_OUTBOX_STORE, { keyPath: 'localId' });
+          }
+          if (!db.objectStoreNames.contains(INCIDENT_OUTBOX_STORE)) {
+            db.createObjectStore(INCIDENT_OUTBOX_STORE, { keyPath: 'localId' });
           }
         };
         req.onsuccess = () => resolve(req.result);
@@ -40,29 +60,105 @@ function openOfflineDb(): Promise<IDBDatabase | null> {
   return dbPromise;
 }
 
-function readFallbackOutbox(): QueuedInspectionEntry[] {
+function readFallbackList<T>(key: string): T[] {
   if (typeof window === 'undefined' || !window.localStorage) return [];
   try {
-    const raw = window.localStorage.getItem(FALLBACK_OUTBOX_KEY);
+    const raw = window.localStorage.getItem(key);
     const parsed = raw ? JSON.parse(raw) : [];
-    return Array.isArray(parsed) ? parsed : [];
+    return Array.isArray(parsed) ? (parsed as T[]) : [];
   } catch {
     return [];
   }
 }
 
-function writeFallbackOutbox(entries: QueuedInspectionEntry[]): void {
+function writeFallbackList<T>(key: string, entries: T[]): void {
   if (typeof window === 'undefined' || !window.localStorage) return;
   try {
-    window.localStorage.setItem(FALLBACK_OUTBOX_KEY, JSON.stringify(entries));
+    window.localStorage.setItem(key, JSON.stringify(entries));
   } catch {
     // Ignore quota errors
   }
 }
 
+async function listOutboxEntries<T extends BaseOutboxRecord>(
+  storeName: string,
+  fallbackKey: string,
+  userUid: string,
+  organizationId: string,
+): Promise<T[]> {
+  const db = await openOfflineDb();
+  let all: T[] = [];
+  if (db) {
+    all = await new Promise((resolve) => {
+      try {
+        const tx = db.transaction(storeName, 'readonly');
+        const req = tx.objectStore(storeName).getAll();
+        req.onsuccess = () => resolve((req.result as T[]) || []);
+        req.onerror = () => resolve([]);
+      } catch {
+        resolve([]);
+      }
+    });
+  } else {
+    all = readFallbackList<T>(fallbackKey);
+  }
+  return all
+    .filter((entry) => entry.userUid === userUid && entry.organizationId === organizationId)
+    .sort((a, b) => new Date(a.queuedAt).getTime() - new Date(b.queuedAt).getTime());
+}
+
+async function putOutboxEntry<T extends BaseOutboxRecord>(
+  storeName: string,
+  fallbackKey: string,
+  entry: T,
+): Promise<void> {
+  const db = await openOfflineDb();
+  if (db) {
+    await new Promise<void>((resolve) => {
+      try {
+        const tx = db.transaction(storeName, 'readwrite');
+        tx.objectStore(storeName).put(entry);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+      } catch {
+        resolve();
+      }
+    });
+    return;
+  }
+  const existing = readFallbackList<T>(fallbackKey).filter((item) => item.localId !== entry.localId);
+  existing.push(entry);
+  writeFallbackList(fallbackKey, existing);
+}
+
+async function deleteOutboxEntry<T extends BaseOutboxRecord>(
+  storeName: string,
+  fallbackKey: string,
+  localId: string,
+): Promise<void> {
+  const db = await openOfflineDb();
+  if (db) {
+    await new Promise<void>((resolve) => {
+      try {
+        const tx = db.transaction(storeName, 'readwrite');
+        tx.objectStore(storeName).delete(localId);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+      } catch {
+        resolve();
+      }
+    });
+    return;
+  }
+  writeFallbackList(
+    fallbackKey,
+    readFallbackList<T>(fallbackKey).filter((item) => item.localId !== localId),
+  );
+}
+
 export async function readOfflineSnapshot(
   userUid: string,
-  organizationId: string
+  organizationId: string,
 ): Promise<OfflineOperationalSnapshot | null> {
   const key = buildOfflineSnapshotKey(userUid, organizationId);
   const db = await openOfflineDb();
@@ -107,82 +203,63 @@ export async function writeOfflineSnapshot(snapshot: OfflineOperationalSnapshot)
   try {
     window.localStorage.setItem(
       `${FALLBACK_SNAPSHOT_PREFIX}${snapshot.snapshotKey}`,
-      JSON.stringify(snapshot)
+      JSON.stringify(snapshot),
     );
   } catch {
     // Ignore quota errors
   }
 }
 
-export async function listQueuedInspections(
-  userUid: string,
-  organizationId: string
-): Promise<QueuedInspectionEntry[]> {
-  const db = await openOfflineDb();
-  let all: QueuedInspectionEntry[] = [];
-  if (db) {
-    all = await new Promise((resolve) => {
-      try {
-        const tx = db.transaction(OUTBOX_STORE, 'readonly');
-        const req = tx.objectStore(OUTBOX_STORE).getAll();
-        req.onsuccess = () => resolve((req.result as QueuedInspectionEntry[]) || []);
-        req.onerror = () => resolve([]);
-      } catch {
-        resolve([]);
-      }
-    });
-  } else {
-    all = readFallbackOutbox();
-  }
-  return all
-    .filter((entry) => entry.userUid === userUid && entry.organizationId === organizationId)
-    .sort((a, b) => new Date(a.queuedAt).getTime() - new Date(b.queuedAt).getTime());
-}
+export const listQueuedInspections = (userUid: string, organizationId: string) =>
+  listOutboxEntries<QueuedInspectionEntry>(
+    INSPECTION_OUTBOX_STORE,
+    FALLBACK_INSPECTION_OUTBOX_KEY,
+    userUid,
+    organizationId,
+  );
 
-export async function putQueuedInspection(entry: QueuedInspectionEntry): Promise<void> {
-  const db = await openOfflineDb();
-  if (db) {
-    await new Promise<void>((resolve) => {
-      try {
-        const tx = db.transaction(OUTBOX_STORE, 'readwrite');
-        tx.objectStore(OUTBOX_STORE).put(entry);
-        tx.oncomplete = () => resolve();
-        tx.onerror = () => resolve();
-      } catch {
-        resolve();
-      }
-    });
-    return;
-  }
-  const existing = readFallbackOutbox().filter((item) => item.localId !== entry.localId);
-  existing.push(entry);
-  writeFallbackOutbox(existing);
-}
+export const putQueuedInspection = (entry: QueuedInspectionEntry) =>
+  putOutboxEntry<QueuedInspectionEntry>(INSPECTION_OUTBOX_STORE, FALLBACK_INSPECTION_OUTBOX_KEY, entry);
 
-export async function deleteQueuedInspection(localId: string): Promise<void> {
-  const db = await openOfflineDb();
-  if (db) {
-    await new Promise<void>((resolve) => {
-      try {
-        const tx = db.transaction(OUTBOX_STORE, 'readwrite');
-        tx.objectStore(OUTBOX_STORE).delete(localId);
-        tx.oncomplete = () => resolve();
-        tx.onerror = () => resolve();
-      } catch {
-        resolve();
-      }
-    });
-    return;
-  }
-  writeFallbackOutbox(readFallbackOutbox().filter((item) => item.localId !== localId));
-}
+export const deleteQueuedInspection = (localId: string) =>
+  deleteOutboxEntry<QueuedInspectionEntry>(INSPECTION_OUTBOX_STORE, FALLBACK_INSPECTION_OUTBOX_KEY, localId);
+
+export const listQueuedFuel = (userUid: string, organizationId: string) =>
+  listOutboxEntries<QueuedFuelEntry>(FUEL_OUTBOX_STORE, FALLBACK_FUEL_OUTBOX_KEY, userUid, organizationId);
+
+export const putQueuedFuel = (entry: QueuedFuelEntry) =>
+  putOutboxEntry<QueuedFuelEntry>(FUEL_OUTBOX_STORE, FALLBACK_FUEL_OUTBOX_KEY, entry);
+
+export const deleteQueuedFuel = (localId: string) =>
+  deleteOutboxEntry<QueuedFuelEntry>(FUEL_OUTBOX_STORE, FALLBACK_FUEL_OUTBOX_KEY, localId);
+
+export const listQueuedIncidents = (userUid: string, organizationId: string) =>
+  listOutboxEntries<QueuedIncidentEntry>(
+    INCIDENT_OUTBOX_STORE,
+    FALLBACK_INCIDENT_OUTBOX_KEY,
+    userUid,
+    organizationId,
+  );
+
+export const putQueuedIncident = (entry: QueuedIncidentEntry) =>
+  putOutboxEntry<QueuedIncidentEntry>(INCIDENT_OUTBOX_STORE, FALLBACK_INCIDENT_OUTBOX_KEY, entry);
+
+export const deleteQueuedIncident = (localId: string) =>
+  deleteOutboxEntry<QueuedIncidentEntry>(INCIDENT_OUTBOX_STORE, FALLBACK_INCIDENT_OUTBOX_KEY, localId);
 
 export async function clearOfflineDataForUser(userUid: string): Promise<void> {
   const db = await openOfflineDb();
   if (db) {
     await new Promise<void>((resolve) => {
       try {
-        const tx = db.transaction([SNAPSHOT_STORE, OUTBOX_STORE], 'readwrite');
+        const storeNames = [
+          SNAPSHOT_STORE,
+          INSPECTION_OUTBOX_STORE,
+          FUEL_OUTBOX_STORE,
+          INCIDENT_OUTBOX_STORE,
+        ];
+        const tx = db.transaction(storeNames, 'readwrite');
+
         const snapStore = tx.objectStore(SNAPSHOT_STORE);
         const snapReq = snapStore.getAll();
         snapReq.onsuccess = () => {
@@ -191,14 +268,18 @@ export async function clearOfflineDataForUser(userUid: string): Promise<void> {
             if (row.userUid === userUid) snapStore.delete(row.snapshotKey);
           }
         };
-        const outStore = tx.objectStore(OUTBOX_STORE);
-        const outReq = outStore.getAll();
-        outReq.onsuccess = () => {
-          const items = (outReq.result as QueuedInspectionEntry[]) || [];
-          for (const item of items) {
-            if (item.userUid === userUid) outStore.delete(item.localId);
-          }
-        };
+
+        for (const outName of [INSPECTION_OUTBOX_STORE, FUEL_OUTBOX_STORE, INCIDENT_OUTBOX_STORE]) {
+          const store = tx.objectStore(outName);
+          const req = store.getAll();
+          req.onsuccess = () => {
+            const items = (req.result as BaseOutboxRecord[]) || [];
+            for (const item of items) {
+              if (item.userUid === userUid) store.delete(item.localId);
+            }
+          };
+        }
+
         tx.oncomplete = () => resolve();
         tx.onerror = () => resolve();
       } catch {
@@ -215,7 +296,16 @@ export async function clearOfflineDataForUser(userUid: string): Promise<void> {
           window.localStorage.removeItem(k);
         }
       }
-      writeFallbackOutbox(readFallbackOutbox().filter((item) => item.userUid !== userUid));
+      for (const key of [
+        FALLBACK_INSPECTION_OUTBOX_KEY,
+        FALLBACK_FUEL_OUTBOX_KEY,
+        FALLBACK_INCIDENT_OUTBOX_KEY,
+      ]) {
+        writeFallbackList(
+          key,
+          readFallbackList<BaseOutboxRecord>(key).filter((item) => item.userUid !== userUid),
+        );
+      }
     } catch {
       // Ignore storage errors
     }

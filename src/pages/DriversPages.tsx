@@ -42,6 +42,34 @@ export function DriversListPage() {
     enabled: Boolean(activeOrg?.id),
   });
 
+  const { data: scorecardData } = useQuery({
+    queryKey: ['driver-scorecards', activeOrg?.id],
+    queryFn: () =>
+      apiFetch<{
+        scorecards: Array<{
+          driverId: string;
+          overallScore: number;
+          ecoScore: number;
+          safetyScore: number;
+          dvirPassRatePct: number;
+          tier: 'ELITE' | 'SOLID' | 'COACHING';
+        }>;
+      }>('/analytics/driver-scorecards'),
+    enabled: Boolean(activeOrg?.id),
+  });
+  const scorecardByDriver = new Map((scorecardData?.scorecards || []).map((s) => [s.driverId, s]));
+
+  const syncScoresMutation = useMutation({
+    mutationFn: () =>
+      apiFetch<{ updatedCount: number }>('/analytics/driver-scorecards/sync', { method: 'POST' }),
+    onSuccess: (res) => {
+      toast.success(`Synced eco & safety scores for ${res.updatedCount} drivers`);
+      qc.invalidateQueries({ queryKey: ['drivers'] });
+      qc.invalidateQueries({ queryKey: ['driver-scorecards'] });
+    },
+    onError: (err: Error) => toast.error(err.message),
+  });
+
   const form = useForm<z.infer<typeof driverFormSchema>>({
     resolver: zodResolver(driverFormSchema),
     defaultValues: {
@@ -81,10 +109,20 @@ export function DriversListPage() {
           </p>
         </div>
         {can('drivers:write') && (
-          <Button variant="emerald" size="sm" onClick={() => setCreateOpen(true)}>
-            <Plus className="w-3.5 h-3.5" />
-            <span>Register Driver</span>
-          </Button>
+          <div className="flex items-center gap-2">
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={syncScoresMutation.isPending}
+              onClick={() => syncScoresMutation.mutate()}
+            >
+              Sync Eco Scores
+            </Button>
+            <Button variant="emerald" size="sm" onClick={() => setCreateOpen(true)}>
+              <Plus className="w-3.5 h-3.5" />
+              <span>Register Driver</span>
+            </Button>
+          </div>
         )}
       </div>
 
@@ -123,31 +161,39 @@ export function DriversListPage() {
                 </tr>
               </thead>
               <tbody>
-                {drivers.map((d) => (
-                  <tr key={d.id} className="border-b border-white/10 hover:bg-white/[0.04]">
-                    <td className="py-3 px-4">
-                      <Link to={`/app/drivers/${d.id}`} className="font-semibold text-white hover:text-emerald-400 hover:underline">
-                        {d.fullName}
-                      </Link>
-                      <div className="text-slate-400">{d.email || 'No email'}</div>
-                    </td>
-                    <td className="py-3 px-4 font-mono-tabular text-slate-200">{d.phone}</td>
-                    <td className="py-3 px-4 font-mono-tabular text-slate-300">
-                      {d.licenceNumber} ({d.licenceClass}) · Exp {d.licenceExpiry}
-                    </td>
-                    <td className="py-3 px-4 text-right font-mono-tabular font-semibold text-emerald-400">
-                      {Number(d.safetyScore).toFixed(1)}%
-                    </td>
-                    <td className="py-3 px-4">
-                      <StatusText status={d.availabilityStatus} />
-                    </td>
-                    <td className="py-3 px-4 text-right">
-                      <Link to={`/app/drivers/${d.id}`} className="text-emerald-400 font-semibold hover:text-emerald-300 hover:underline">
-                        View Details
-                      </Link>
-                    </td>
-                  </tr>
-                ))}
+                {drivers.map((d) => {
+                  const sc = scorecardByDriver.get(d.id);
+                  return (
+                    <tr key={d.id} className="border-b border-white/10 hover:bg-white/[0.04]">
+                      <td className="py-3 px-4">
+                        <Link to={`/app/drivers/${d.id}`} className="font-semibold text-white hover:text-emerald-400 hover:underline">
+                          {d.fullName}
+                        </Link>
+                        <div className="text-slate-400">{d.email || 'No email'}</div>
+                      </td>
+                      <td className="py-3 px-4 font-mono-tabular text-slate-200">{d.phone}</td>
+                      <td className="py-3 px-4 font-mono-tabular text-slate-300">
+                        {d.licenceNumber} ({d.licenceClass}) · Exp {d.licenceExpiry}
+                      </td>
+                      <td className="py-3 px-4 text-right font-mono-tabular">
+                        <div className="font-semibold text-emerald-400">{Number(d.safetyScore).toFixed(1)}%</div>
+                        {sc && (
+                          <div className="text-[11px] text-slate-400">
+                            {sc.tier} · Eco {sc.ecoScore}
+                          </div>
+                        )}
+                      </td>
+                      <td className="py-3 px-4">
+                        <StatusText status={d.availabilityStatus} />
+                      </td>
+                      <td className="py-3 px-4 text-right">
+                        <Link to={`/app/drivers/${d.id}`} className="text-emerald-400 font-semibold hover:text-emerald-300 hover:underline">
+                          View Details
+                        </Link>
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>

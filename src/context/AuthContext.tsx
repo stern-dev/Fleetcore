@@ -25,8 +25,17 @@ export interface SessionUser {
   uid: string;
   email: string;
   fullName: string;
+  authProvider?: string;
+  tokenVersion?: number;
   isSuperAdmin: boolean;
   isDemoSession: boolean;
+}
+
+export interface ApiRequestError extends Error {
+  status?: number;
+  code?: string;
+  requestId?: string;
+  details?: Record<string, unknown>;
 }
 
 interface AuthContextValue {
@@ -54,6 +63,7 @@ interface AuthContextValue {
   acceptInvitation: (inviteCode: string) => Promise<OrgMembershipSummary[]>;
   startDemoSession: (role: RoleKey) => Promise<{ role: RoleKey; org: OrgMembershipSummary }>;
   signOut: () => Promise<void>;
+  revokeAllSessions: () => Promise<{ tokenVersion: number; disconnectedSockets: number; revokedAt: string }>;
   refreshSession: (preferredOrgId?: string) => Promise<OrgMembershipSummary[]>;
   can: (permission: Permission) => boolean;
   apiFetch: <T = unknown>(path: string, init?: RequestInit) => Promise<T>;
@@ -260,7 +270,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     if (uidToClear) {
       void clearOfflineDataForUser(uidToClear);
     }
-  }, [firebaseUser, user?.uid]);
+    queryClient.clear();
+  }, [firebaseUser, queryClient, user?.uid]);
 
   const refreshSession = useCallback(
     async (preferredOrgId?: string) => {
@@ -337,7 +348,15 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       const res = await fetch(`/api/v1${path}`, { ...init, headers });
       if (!res.ok) {
         const body = await res.json().catch(() => ({}));
-        throw new Error(body.error || `Request failed (${res.status})`);
+        const err = new Error(body.error || `Request failed (${res.status})`) as ApiRequestError;
+        err.status = res.status;
+        err.code = typeof body.code === 'string' ? body.code : undefined;
+        err.requestId = typeof body.requestId === 'string' ? body.requestId : res.headers.get('x-request-id') || undefined;
+        err.details = body.details && typeof body.details === 'object' ? body.details : undefined;
+        if (res.status === 401 && err.code === 'SESSION_REVOKED') {
+          void signOut();
+        }
+        throw err;
       }
       const contentType = res.headers.get('content-type') || '';
       if (contentType.includes('application/json')) {
@@ -348,8 +367,21 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       }
       return (await res.text()) as unknown as T;
     },
-    [activeOrg?.id, firebaseUser, token]
+    [activeOrg?.id, firebaseUser, signOut, token]
   );
+
+  const revokeAllSessions = useCallback(async () => {
+    const result = await apiFetch<{ ok: boolean; tokenVersion: number; disconnectedSockets: number; revokedAt: string }>(
+      '/auth/sessions/revoke-all',
+      { method: 'POST' },
+    );
+    await signOut();
+    return {
+      tokenVersion: result.tokenVersion,
+      disconnectedSockets: result.disconnectedSockets,
+      revokedAt: result.revokedAt,
+    };
+  }, [apiFetch, signOut]);
 
   const contextValue = useMemo<AuthContextValue>(
     () => ({
@@ -368,6 +400,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       acceptInvitation,
       startDemoSession,
       signOut,
+      revokeAllSessions,
       refreshSession,
       can,
       apiFetch,
@@ -383,6 +416,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       refreshSession,
       registerWithEmail,
       requestPasswordReset,
+      revokeAllSessions,
       setActiveOrgId,
       signInWithEmail,
       signInWithGoogle,

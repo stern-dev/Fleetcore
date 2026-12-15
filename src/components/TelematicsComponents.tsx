@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { useMutation, useQueryClient } from '@tanstack/react-query';
+import { Link } from 'react-router-dom';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   Area,
   AreaChart,
@@ -37,6 +38,7 @@ import {
 } from '../lib/elm327.ts';
 import { invalidateFleetOdometerQueries } from '../lib/fleetSync.ts';
 import { isOfflineNetworkError } from '../shared/offlineSync.ts';
+import type { CanPidMappingRule } from '../shared/canPidMappings.ts';
 import type { NormalizedTelemetry } from '../shared/obd2.ts';
 import { Button, FieldLabel, GlassCard, Input, SelectInput, StatusText } from './ui/primitives.tsx';
 
@@ -513,10 +515,24 @@ export function Elm327AdapterPanel({
   const [flushing, setFlushing] = useState(false);
   const [connecting, setConnecting] = useState(false);
 
+  const { data: pidMappingsData } = useQuery({
+    queryKey: ['telematics-pid-mappings', activeOrg?.id],
+    queryFn: () => apiFetch<{ mappings: CanPidMappingRule[] }>('/telematics/pid-mappings'),
+    enabled: Boolean(activeOrg?.id),
+  });
+  const activePidRules = useMemo(
+    () => (pidMappingsData?.mappings ?? []).filter((r) => r.isActive),
+    [pidMappingsData]
+  );
+
   const adapterRef = useRef<Elm327AdapterSession | null>(null);
   if (!adapterRef.current) {
     adapterRef.current = new Elm327AdapterSession();
   }
+
+  useEffect(() => {
+    adapterRef.current?.setCustomPidMappings(activePidRules);
+  }, [activePidRules]);
 
   const effectiveVehicleId = fixedVehicleId || selectedVehicleId || vehicles[0]?.id || '';
   const selectedVehicle = useMemo(
@@ -784,13 +800,31 @@ export function Elm327AdapterPanel({
 
       {showRawInput && (
         <div className="pt-2 border-t border-white/10 space-y-2">
-          <FieldLabel>Raw OBD-II CAN Hex Frames (pipe-separated)</FieldLabel>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <FieldLabel>Raw OBD-II / J1939 CAN Hex Frames (pipe-separated)</FieldLabel>
+            <div className="flex items-center gap-3 text-[11px]">
+              <button
+                type="button"
+                className="font-mono-tabular text-emerald-300 hover:underline cursor-pointer"
+                onClick={() =>
+                  setRawHexInput(
+                    '18FEF200#4001FFFFFFFFFFFF | 18FEC100#80D02B02FFFFFFFF | 41 0C 1C 20 | 41 0D 42'
+                  )
+                }
+              >
+                Load J1939 Fuel + Odometer
+              </button>
+              <Link to="/app/gateways?tab=pids" className="text-sky-300 hover:underline">
+                {activePidRules.length} active CAN PID rules
+              </Link>
+            </div>
+          </div>
           <div className="flex flex-col sm:flex-row gap-2">
             <Input
               className="font-mono-tabular text-xs"
               value={rawHexInput}
               onChange={(e) => setRawHexInput(e.target.value)}
-              placeholder="41 0C 1C 20 | 41 0D 42 | 41 05 7A | 43 01 02 17"
+              placeholder="41 0C 1C 20 | 18FEF200#4001FFFFFFFFFFFF | 18FEC100#80D02B02FFFFFFFF"
             />
             <Button
               size="sm"
@@ -802,7 +836,7 @@ export function Elm327AdapterPanel({
             </Button>
           </div>
           <p className="text-[11px] text-slate-400">
-            Sample fault frame: <code className="text-amber-300">41 0C 1F 40 | 41 0D 48 | 41 05 97 | 43 01 02 17</code> (simulates 2000 RPM, 72 km/h, 111 °C coolant, and DTC P0217).
+            Sample fault frame: <code className="text-amber-300">41 0C 1F 40 | 41 0D 48 | 41 05 97 | 43 01 02 17</code> (2000 RPM, 72 km/h, 111 °C, DTC P0217). Custom CAN rules decode J1939 &amp; Mode 22 frames automatically.
           </p>
         </div>
       )}

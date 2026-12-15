@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
 import {
@@ -24,6 +24,8 @@ import {
   parseIpAllowlistText,
   type GatewayProviderPreset,
 } from '../shared/telematicsGateways.ts';
+import { FirmwareOtaConsole } from '../components/FirmwareOtaConsole.tsx';
+import { CanPidMappingConsole } from '../components/CanPidMappingConsole.tsx';
 import { QueryErrorBanner } from '../components/ErrorBoundary.tsx';
 import {
   Button,
@@ -97,11 +99,18 @@ interface RevealedCredentials {
 }
 
 export function TelematicsGatewaysPage() {
-  const { activeOrg, apiFetch, can } = useAuth();
+  const { activeOrg, apiFetch, can, token } = useAuth();
   const qc = useQueryClient();
+  const [searchParams, setSearchParams] = useSearchParams();
   const canManage = can('org:manage');
   const canTest = can('tracking:write');
 
+  const [consoleMode, setConsoleMode] = useState<'gateways' | 'ota' | 'pids'>(() => {
+    const tab = searchParams.get('tab');
+    if (tab === 'ota') return 'ota';
+    if (tab === 'pids') return 'pids';
+    return 'gateways';
+  });
   const [wsConnected, setWsConnected] = useState(false);
   const [selectedGatewayId, setSelectedGatewayId] = useState<string>('');
   const [gatewaySearch, setGatewaySearch] = useState('');
@@ -110,6 +119,17 @@ export function TelematicsGatewaysPage() {
   const [deliveryFilter, setDeliveryFilter] = useState<'ALL' | 'ACCEPTED' | 'REJECTED'>('ALL');
   const [deviceSearch, setDeviceSearch] = useState('');
   const [revealed, setRevealed] = useState<RevealedCredentials | null>(null);
+
+  useEffect(() => {
+    const tabParam = searchParams.get('tab');
+    if (tabParam === 'ota') {
+      setConsoleMode('ota');
+    } else if (tabParam === 'pids') {
+      setConsoleMode('pids');
+    } else if (tabParam === 'gateways') {
+      setConsoleMode('gateways');
+    }
+  }, [searchParams]);
 
   // Create modal state
   const [createOpen, setCreateOpen] = useState(false);
@@ -205,11 +225,13 @@ export function TelematicsGatewaysPage() {
     }
   }, [fleetVehicles, mapVehicleId]);
 
-  // Real-time WebSocket refresh for incoming hardware webhook deliveries
+  // Real-time WebSocket refresh for incoming hardware webhook deliveries (authenticated)
   useEffect(() => {
-    if (!activeOrg?.id) return;
+    if (!activeOrg?.id || !token) return;
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const ws = new WebSocket(`${protocol}//${window.location.host}/ws?organizationId=${activeOrg.id}`);
+    const ws = new WebSocket(
+      `${protocol}//${window.location.host}/ws?organizationId=${encodeURIComponent(activeOrg.id)}&token=${encodeURIComponent(token)}`
+    );
     ws.onopen = () => setWsConnected(true);
     ws.onclose = () => setWsConnected(false);
     ws.onmessage = (event) => {
@@ -217,13 +239,24 @@ export function TelematicsGatewaysPage() {
         const msg = JSON.parse(event.data);
         if (msg.type === 'telematics:delivery' || msg.type === 'telematics:frame') {
           qc.invalidateQueries({ queryKey: ['telematics-gateways', activeOrg.id] });
+          qc.invalidateQueries({ queryKey: ['telematics-fleet', activeOrg.id] });
+          if (msg.payload?.vehicleId) {
+            qc.invalidateQueries({ queryKey: ['telematics-vehicle', msg.payload.vehicleId, activeOrg.id] });
+          } else {
+            qc.invalidateQueries({ queryKey: ['telematics-vehicle'] });
+          }
+        } else if (msg.type === 'telematics:ota') {
+          qc.invalidateQueries({ queryKey: ['telematics-ota', activeOrg.id] });
+          qc.invalidateQueries({ queryKey: ['telematics-gateways', activeOrg.id] });
+        } else if (msg.type === 'telematics:pid_mappings') {
+          qc.invalidateQueries({ queryKey: ['telematics-pid-mappings', activeOrg.id] });
         }
       } catch {
         // ignore
       }
     };
     return () => ws.close();
-  }, [activeOrg?.id, qc]);
+  }, [activeOrg?.id, token, qc]);
 
   const copyText = async (value: string, label: string) => {
     try {
@@ -519,7 +552,7 @@ export function TelematicsGatewaysPage() {
               <span>Live Tracking</span>
             </Button>
           </Link>
-          {canManage && (
+          {canManage && consoleMode === 'gateways' && (
             <Button variant="emerald" size="sm" onClick={() => setCreateOpen(true)}>
               <Plus className="w-3.5 h-3.5" />
               <span>New Gateway Profile</span>
@@ -527,6 +560,45 @@ export function TelematicsGatewaysPage() {
           )}
         </div>
       </div>
+
+      {/* Top Workspace Switcher */}
+      <div className="flex flex-wrap items-center gap-1 p-1 bg-white/[0.05] border border-white/12 rounded-xl w-fit">
+        {[
+          { id: 'gateways', label: 'Gateway Profiles & Webhooks' },
+          { id: 'ota', label: 'Firmware OTA & Verification' },
+          { id: 'pids', label: 'CAN PID Mapping' },
+        ].map((mode) => (
+          <button
+            key={mode.id}
+            type="button"
+            onClick={() => {
+              const nextMode = mode.id as 'gateways' | 'ota' | 'pids';
+              setConsoleMode(nextMode);
+              setSearchParams(nextMode === 'gateways' ? {} : { tab: nextMode });
+            }}
+            className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold cursor-pointer transition-colors whitespace-nowrap ${
+              consoleMode === mode.id
+                ? 'bg-gradient-to-r from-[#006B3F] to-[#059669] text-white'
+                : 'text-slate-300 hover:text-white'
+            }`}
+          >
+            {mode.label}
+          </button>
+        ))}
+      </div>
+
+      {consoleMode === 'ota' ? (
+        <FirmwareOtaConsole
+          gateways={gateways.map((g) => ({
+            id: g.id,
+            name: g.name,
+            providerPreset: g.providerPreset,
+          }))}
+        />
+      ) : consoleMode === 'pids' ? (
+        <CanPidMappingConsole />
+      ) : (
+        <>
 
       {revealed && (
         <GlassCard className="border-emerald-400/40 bg-emerald-500/10 space-y-3">
@@ -1213,6 +1285,8 @@ export function TelematicsGatewaysPage() {
             )}
           </GlassCard>
         </div>
+      )}
+        </>
       )}
 
       {/* Create Gateway Profile Modal */}

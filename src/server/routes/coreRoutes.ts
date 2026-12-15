@@ -1,9 +1,10 @@
 import crypto from 'node:crypto';
 import { Router } from 'express';
-import { and, desc, eq } from 'drizzle-orm';
+import { and, desc, eq, inArray, or, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { db } from '../../db/index.ts';
 import {
+  auditLogs,
   departments,
   invitations,
   memberships,
@@ -19,12 +20,17 @@ import {
   requireAuth,
   requireOrgContext,
   requirePermission,
+  revokeUserSessions,
   signAuthToken,
   signDemoToken,
   verifyPassword,
 } from '../auth.ts';
 import { recordAuditLog } from '../audit.ts';
+import { validateEnvironment } from '../env.ts';
+import { AppError } from '../errors.ts';
+import { assertUserQuota, getOrganizationUsageAndLimits } from '../quotas.ts';
 import { DEMO_ROLE_USERS, ensureDemoWorkspaceSeeded, ensurePlansSeeded } from '../seed.ts';
+import { disconnectUserWebSockets, getUserWebSocketCount } from '../ws.ts';
 import { ROLE_DESCRIPTIONS, ROLE_LABELS, ROLE_PERMISSIONS, type RoleKey } from '../../shared/rbac.ts';
 
 async function loadUserOrganizations(userId: number) {
@@ -57,10 +63,55 @@ async function loadUserOrganizations(userId: number) {
 
 export const coreRouter = Router();
 
-coreRouter.get('/health', (_req, res) => {
-  res.json({
-    status: 'ok',
-    service: 'FleetCore API v1',
+coreRouter.get('/health', async (_req, res) => {
+  const startedAt = Date.now();
+  try {
+    await db.execute(sql`SELECT 1`);
+    const latencyMs = Date.now() - startedAt;
+    res.json({
+      status: 'ok',
+      service: 'FleetCore API v1',
+      uptimeSec: Math.round(process.uptime()),
+      database: { connected: true, latencyMs },
+      timestamp: new Date().toISOString(),
+    });
+  } catch (error) {
+    console.error('[health] Database probe failed:', error instanceof Error ? error.message : String(error));
+    res.status(503).json({
+      status: 'degraded',
+      service: 'FleetCore API v1',
+      uptimeSec: Math.round(process.uptime()),
+      database: { connected: false, latencyMs: Date.now() - startedAt },
+      error: 'Database connectivity check failed',
+      code: 'SERVICE_UNAVAILABLE',
+      timestamp: new Date().toISOString(),
+    });
+  }
+});
+
+coreRouter.get('/ready', async (_req, res) => {
+  const envReport = validateEnvironment();
+  const startedAt = Date.now();
+  let dbConnected = false;
+  let latencyMs = 0;
+  try {
+    await db.execute(sql`SELECT 1`);
+    dbConnected = true;
+    latencyMs = Date.now() - startedAt;
+  } catch {
+    latencyMs = Date.now() - startedAt;
+  }
+  const ready = dbConnected && envReport.ready;
+  res.status(ready ? 200 : 503).json({
+    ready,
+    status: ready ? 'ready' : 'not_ready',
+    uptimeSec: Math.round(process.uptime()),
+    database: { connected: dbConnected, latencyMs },
+    environment: {
+      nodeEnv: envReport.nodeEnv,
+      configured: envReport.ready,
+      warningsCount: envReport.warnings.length,
+    },
     timestamp: new Date().toISOString(),
   });
 });
@@ -193,6 +244,108 @@ coreRouter.get('/auth/me', requireAuth, async (req: AuthRequest, res) => {
   }
 });
 
+const SESSION_AUDIT_ACTIONS = [
+  'USER_REGISTERED',
+  'USER_LOGIN',
+  'PASSWORD_RESET_COMPLETED',
+  'SESSIONS_REVOKED_ALL',
+  'MEMBER_SESSIONS_REVOKED',
+  'MEMBER_RECOVERY_CODE_ISSUED',
+  'INVITATION_ACCEPTED',
+  'INVITATION_ACCEPTED_AT_SIGNUP',
+] as const;
+
+coreRouter.post('/auth/sessions/revoke-all', requireAuth, async (req: AuthRequest, res) => {
+  const authUser = req.authUser!;
+  if (authUser.isDemoSession) {
+    return res.status(400).json({
+      error: 'Global session revocation is unavailable in the shared demo sandbox.',
+      code: 'BAD_REQUEST',
+    });
+  }
+
+  try {
+    const nextVersion = await revokeUserSessions(authUser.id, authUser.uid);
+    const disconnectedSockets = disconnectUserWebSockets(authUser.id, 'Signed out of all devices');
+    const orgList = await loadUserOrganizations(authUser.id);
+    const revokedAt = new Date().toISOString();
+
+    await recordAuditLog({
+      organizationId: orgList[0]?.id ?? null,
+      userId: authUser.id,
+      actorEmail: authUser.email,
+      action: 'SESSIONS_REVOKED_ALL',
+      entityType: 'USER',
+      entityId: String(authUser.id),
+      newValues: { tokenVersion: nextVersion, disconnectedSockets, revokedAt },
+      ipAddress: req.ip,
+    });
+
+    res.json({
+      ok: true,
+      tokenVersion: nextVersion,
+      disconnectedSockets,
+      revokedAt,
+    });
+  } catch (error) {
+    console.error('Failed to revoke all sessions:', error);
+    res.status(500).json({ error: 'Unable to revoke active sessions', code: 'INTERNAL_ERROR' });
+  }
+});
+
+coreRouter.get('/auth/sessions/audit', requireAuth, async (req: AuthRequest, res) => {
+  const authUser = req.authUser!;
+  try {
+    const [dbUser] = await db
+      .select({
+        tokenVersion: users.tokenVersion,
+        authProvider: users.authProvider,
+        updatedAt: users.updatedAt,
+        createdAt: users.createdAt,
+      })
+      .from(users)
+      .where(eq(users.id, authUser.id))
+      .limit(1);
+
+    const events = await db
+      .select({
+        id: auditLogs.id,
+        action: auditLogs.action,
+        entityType: auditLogs.entityType,
+        actorEmail: auditLogs.actorEmail,
+        ipAddress: auditLogs.ipAddress,
+        newValues: auditLogs.newValues,
+        createdAt: auditLogs.createdAt,
+      })
+      .from(auditLogs)
+      .where(
+        and(
+          inArray(auditLogs.action, [...SESSION_AUDIT_ACTIONS]),
+          or(
+            eq(auditLogs.userId, authUser.id),
+            and(eq(auditLogs.entityType, 'USER'), eq(auditLogs.entityId, String(authUser.id))),
+          ),
+        ),
+      )
+      .orderBy(desc(auditLogs.createdAt))
+      .limit(30);
+
+    res.json({
+      email: authUser.email,
+      authProvider: authUser.isDemoSession ? 'DEMO' : dbUser?.authProvider || authUser.authProvider,
+      isDemoSession: authUser.isDemoSession,
+      tokenVersion: dbUser?.tokenVersion ?? authUser.tokenVersion,
+      activeWebSocketClients: getUserWebSocketCount(authUser.id),
+      lastUpdatedAt: dbUser?.updatedAt?.toISOString() ?? null,
+      createdAt: dbUser?.createdAt?.toISOString() ?? null,
+      events,
+    });
+  } catch (error) {
+    console.error('Failed to load session audit:', error);
+    res.status(500).json({ error: 'Unable to load session audit history', code: 'INTERNAL_ERROR' });
+  }
+});
+
 const registerSchema = z.object({
   fullName: z.string().trim().min(2, 'Full name is required').max(120),
   email: z.string().trim().email('Valid work email is required').max(180),
@@ -239,6 +392,7 @@ coreRouter.post('/auth/register', async (req, res) => {
         });
       }
       validInvite = foundInvite;
+      await assertUserQuota(validInvite.organizationId, { excludePendingInviteId: validInvite.id });
     }
 
     const createdUser = await db.transaction(async (tx) => {
@@ -285,10 +439,22 @@ coreRouter.post('/auth/register', async (req, res) => {
       });
     }
 
+    await recordAuditLog({
+      organizationId: validInvite?.organizationId ?? null,
+      userId: createdUser.id,
+      actorEmail: createdUser.email,
+      action: 'USER_REGISTERED',
+      entityType: 'USER',
+      entityId: String(createdUser.id),
+      newValues: { email: createdUser.email, authProvider: 'EMAIL', viaInvite: Boolean(validInvite) },
+      ipAddress: req.ip,
+    });
+
     const token = signAuthToken({
       uid: createdUser.uid,
       email: createdUser.email,
       exp: Date.now() + 24 * 60 * 60 * 1000,
+      tv: createdUser.tokenVersion,
     });
     const orgList = await loadUserOrganizations(createdUser.id);
 
@@ -299,14 +465,24 @@ coreRouter.post('/auth/register', async (req, res) => {
         uid: createdUser.uid,
         email: createdUser.email,
         fullName: createdUser.fullName,
+        authProvider: createdUser.authProvider,
+        tokenVersion: createdUser.tokenVersion,
         isSuperAdmin: createdUser.isSuperAdmin,
         isDemoSession: false,
       },
       organizations: orgList,
     });
   } catch (error) {
+    if (error instanceof AppError) {
+      return res.status(error.status).json({
+        error: error.message,
+        code: error.code,
+        requestId: req.requestId || 'unknown',
+        ...(error.details ? { details: error.details } : {}),
+      });
+    }
     console.error('Registration failed:', error);
-    res.status(500).json({ error: 'Unable to create account' });
+    res.status(500).json({ error: 'Unable to create account', code: 'INTERNAL_ERROR' });
   }
 });
 
@@ -336,8 +512,20 @@ coreRouter.post('/auth/login', async (req, res) => {
       uid: dbUser.uid,
       email: dbUser.email,
       exp: Date.now() + 24 * 60 * 60 * 1000,
+      tv: dbUser.tokenVersion,
     });
     const orgList = await loadUserOrganizations(dbUser.id);
+
+    await recordAuditLog({
+      organizationId: orgList[0]?.id ?? null,
+      userId: dbUser.id,
+      actorEmail: dbUser.email,
+      action: 'USER_LOGIN',
+      entityType: 'USER',
+      entityId: String(dbUser.id),
+      newValues: { authProvider: 'EMAIL' },
+      ipAddress: req.ip,
+    });
 
     res.json({
       token,
@@ -346,6 +534,8 @@ coreRouter.post('/auth/login', async (req, res) => {
         uid: dbUser.uid,
         email: dbUser.email,
         fullName: dbUser.fullName,
+        authProvider: dbUser.authProvider,
+        tokenVersion: dbUser.tokenVersion,
         isSuperAdmin: dbUser.isSuperAdmin,
         isDemoSession: false,
       },
@@ -438,23 +628,40 @@ coreRouter.post('/auth/password-reset/confirm', async (req, res) => {
       return res.status(400).json({ error: 'Invalid or expired recovery code' });
     }
 
-    await db
+    const [updatedUser] = await db
       .update(users)
       .set({
         passwordHash: hashPassword(parsed.data.newPassword),
         authProvider: dbUser.authProvider === 'GOOGLE' ? 'BOTH' : dbUser.authProvider,
         resetTokenHash: null,
         resetTokenExpiresAt: null,
+        tokenVersion: sql`${users.tokenVersion} + 1`,
         updatedAt: new Date(),
       })
-      .where(eq(users.id, dbUser.id));
+      .where(eq(users.id, dbUser.id))
+      .returning();
+
+    const nextVersion = updatedUser?.tokenVersion ?? dbUser.tokenVersion + 1;
+    disconnectUserWebSockets(dbUser.id, 'Password changed — session refreshed');
 
     const token = signAuthToken({
       uid: dbUser.uid,
       email: dbUser.email,
       exp: Date.now() + 24 * 60 * 60 * 1000,
+      tv: nextVersion,
     });
     const orgList = await loadUserOrganizations(dbUser.id);
+
+    await recordAuditLog({
+      organizationId: orgList[0]?.id ?? null,
+      userId: dbUser.id,
+      actorEmail: dbUser.email,
+      action: 'PASSWORD_RESET_COMPLETED',
+      entityType: 'USER',
+      entityId: String(dbUser.id),
+      newValues: { tokenVersion: nextVersion },
+      ipAddress: req.ip,
+    });
 
     res.json({
       ok: true,
@@ -464,6 +671,8 @@ coreRouter.post('/auth/password-reset/confirm', async (req, res) => {
         uid: dbUser.uid,
         email: dbUser.email,
         fullName: dbUser.fullName,
+        authProvider: updatedUser?.authProvider || dbUser.authProvider,
+        tokenVersion: nextVersion,
         isSuperAdmin: dbUser.isSuperAdmin,
         isDemoSession: false,
       },
@@ -505,6 +714,22 @@ coreRouter.post('/invitations/accept', requireAuth, async (req: AuthRequest, res
       return res.status(403).json({
         error: `This invitation belongs to ${invite.email}. Sign in with that email to accept it.`,
       });
+    }
+
+    const [activeExisting] = await db
+      .select({ id: memberships.id })
+      .from(memberships)
+      .where(
+        and(
+          eq(memberships.organizationId, invite.organizationId),
+          eq(memberships.userId, req.authUser!.id),
+          eq(memberships.status, 'ACTIVE'),
+        ),
+      )
+      .limit(1);
+
+    if (!activeExisting) {
+      await assertUserQuota(invite.organizationId, { excludePendingInviteId: invite.id });
     }
 
     await db.transaction(async (tx) => {
@@ -558,8 +783,16 @@ coreRouter.post('/invitations/accept', requireAuth, async (req: AuthRequest, res
 
     res.json({ ok: true, organizationId: invite.organizationId, role: invite.role });
   } catch (error) {
+    if (error instanceof AppError) {
+      return res.status(error.status).json({
+        error: error.message,
+        code: error.code,
+        requestId: req.requestId || 'unknown',
+        ...(error.details ? { details: error.details } : {}),
+      });
+    }
     console.error('Invitation acceptance failed:', error);
-    res.status(500).json({ error: 'Unable to accept invitation' });
+    res.status(500).json({ error: 'Unable to accept invitation', code: 'INTERNAL_ERROR' });
   }
 });
 
@@ -809,6 +1042,8 @@ coreRouter.get(
         .where(eq(invitations.organizationId, orgId))
         .orderBy(desc(invitations.createdAt));
 
+      const usage = await getOrganizationUsageAndLimits(orgId);
+
       res.json({
         members: memberRows.map((r) => ({
           id: r.membership.id,
@@ -822,6 +1057,7 @@ coreRouter.get(
           createdAt: r.membership.createdAt,
         })),
         invitations: pendingInvites,
+        usage,
         rolesCatalog: (Object.keys(ROLE_LABELS) as RoleKey[]).map((key) => ({
           key,
           label: ROLE_LABELS[key],
@@ -864,12 +1100,30 @@ coreRouter.post(
 
     try {
       const orgId = req.orgContext!.organizationId;
+      const normalizedEmail = parsed.data.email.trim().toLowerCase();
+
+      const [alreadyMember] = await db
+        .select({ id: memberships.id, status: memberships.status })
+        .from(memberships)
+        .innerJoin(users, eq(memberships.userId, users.id))
+        .where(and(eq(memberships.organizationId, orgId), eq(users.email, normalizedEmail)))
+        .limit(1);
+
+      if (alreadyMember && alreadyMember.status === 'ACTIVE') {
+        return res.status(409).json({
+          error: `${normalizedEmail} is already an active member of this organization.`,
+          code: 'CONFLICT',
+        });
+      }
+
+      await assertUserQuota(orgId);
+
       const token = crypto.randomBytes(20).toString('hex');
       const [invite] = await db
         .insert(invitations)
         .values({
           organizationId: orgId,
-          email: parsed.data.email.toLowerCase(),
+          email: normalizedEmail,
           role: parsed.data.role,
           departmentId: parsed.data.departmentId ?? null,
           token,
@@ -890,10 +1144,63 @@ coreRouter.post(
         ipAddress: req.ip,
       });
 
-      res.status(201).json({ invitation: invite });
+      const usage = await getOrganizationUsageAndLimits(orgId);
+      res.status(201).json({ invitation: invite, usage });
     } catch (error) {
+      if (error instanceof AppError) {
+        return res.status(error.status).json({
+          error: error.message,
+          code: error.code,
+          requestId: req.requestId || 'unknown',
+          ...(error.details ? { details: error.details } : {}),
+        });
+      }
       console.error('Invitation failed:', error);
-      res.status(500).json({ error: 'Unable to send invitation' });
+      res.status(500).json({ error: 'Unable to send invitation', code: 'INTERNAL_ERROR' });
+    }
+  }
+);
+
+coreRouter.delete(
+  '/team/invitations/:id',
+  requireAuth,
+  requireOrgContext,
+  requirePermission('users:manage'),
+  async (req: AuthRequest, res) => {
+    try {
+      const orgId = req.orgContext!.organizationId;
+      const [revoked] = await db
+        .update(invitations)
+        .set({ status: 'REVOKED' })
+        .where(
+          and(
+            eq(invitations.id, req.params.id),
+            eq(invitations.organizationId, orgId),
+            eq(invitations.status, 'PENDING'),
+          ),
+        )
+        .returning();
+
+      if (!revoked) {
+        return res.status(404).json({ error: 'Pending invitation not found', code: 'NOT_FOUND' });
+      }
+
+      await recordAuditLog({
+        organizationId: orgId,
+        userId: req.authUser!.id,
+        actorEmail: req.authUser!.email,
+        action: 'INVITATION_REVOKED',
+        entityType: 'INVITATION',
+        entityId: revoked.id,
+        newValues: { email: revoked.email, role: revoked.role },
+        ipAddress: req.ip,
+      });
+
+      const usage = await getOrganizationUsageAndLimits(orgId);
+      res.json({ ok: true, invitation: revoked, usage });
+    } catch (error) {
+      console.error('Revoke invitation failed:', error);
+      res.status(500).json({ error: 'Unable to revoke invitation', code: 'INTERNAL_ERROR' });
     }
   }
 );
@@ -974,6 +1281,10 @@ coreRouter.patch(
         ipAddress: req.ip,
       });
 
+      if (parsed.data.status === 'SUSPENDED') {
+        disconnectUserWebSockets(existing.userId, 'Membership suspended');
+      }
+
       res.json({ membership: updated });
     } catch (error) {
       console.error('Update member failed:', error);
@@ -1035,6 +1346,55 @@ coreRouter.post(
     } catch (error) {
       console.error('Recovery code generation failed:', error);
       res.status(500).json({ error: 'Unable to generate recovery code' });
+    }
+  }
+);
+
+coreRouter.post(
+  '/team/members/:id/revoke-sessions',
+  requireAuth,
+  requireOrgContext,
+  requirePermission('users:manage'),
+  async (req: AuthRequest, res) => {
+    try {
+      const orgId = req.orgContext!.organizationId;
+      const [row] = await db
+        .select({
+          membership: memberships,
+          user: users,
+        })
+        .from(memberships)
+        .innerJoin(users, eq(memberships.userId, users.id))
+        .where(and(eq(memberships.id, req.params.id), eq(memberships.organizationId, orgId)))
+        .limit(1);
+
+      if (!row) {
+        return res.status(404).json({ error: 'Team member not found', code: 'NOT_FOUND' });
+      }
+
+      const nextVersion = await revokeUserSessions(row.user.id, row.user.uid);
+      const disconnectedSockets = disconnectUserWebSockets(row.user.id, 'Sessions revoked by administrator');
+
+      await recordAuditLog({
+        organizationId: orgId,
+        userId: req.authUser!.id,
+        actorEmail: req.authUser!.email,
+        action: 'MEMBER_SESSIONS_REVOKED',
+        entityType: 'USER',
+        entityId: String(row.user.id),
+        newValues: { targetEmail: row.user.email, tokenVersion: nextVersion, disconnectedSockets },
+        ipAddress: req.ip,
+      });
+
+      res.json({
+        ok: true,
+        email: row.user.email,
+        tokenVersion: nextVersion,
+        disconnectedSockets,
+      });
+    } catch (error) {
+      console.error('Revoke member sessions failed:', error);
+      res.status(500).json({ error: 'Unable to revoke member sessions', code: 'INTERNAL_ERROR' });
     }
   }
 );

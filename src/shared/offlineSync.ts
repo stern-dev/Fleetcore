@@ -25,6 +25,44 @@ export interface QueuedInspectionEntry {
   lastError?: string | null;
 }
 
+export type OfflineOutboxKind = 'INSPECTION' | 'FUEL' | 'INCIDENT';
+
+export interface QueuedFuelEntry {
+  localId: string;
+  userUid: string;
+  organizationId: string;
+  vehicleId: string;
+  vehicleReg: string;
+  driverId: string | null;
+  driverName?: string | null;
+  tripId: string | null;
+  tripCode?: string | null;
+  station: string;
+  fuelType: string;
+  litres: number;
+  unitPrice: number;
+  odometerKm: number;
+  receiptUrl?: string | null;
+  queuedAt: string;
+  syncStatus: 'PENDING' | 'FAILED';
+  lastError?: string | null;
+}
+
+export interface QueuedIncidentEntry {
+  localId: string;
+  userUid: string;
+  organizationId: string;
+  vehicleId: string;
+  vehicleReg: string;
+  severity: 'LOW' | 'MEDIUM' | 'HIGH' | 'CRITICAL';
+  title: string;
+  description: string;
+  location: string;
+  queuedAt: string;
+  syncStatus: 'PENDING' | 'FAILED';
+  lastError?: string | null;
+}
+
 export interface OfflineOperationalSnapshot {
   snapshotKey: string;
   userUid: string;
@@ -137,6 +175,76 @@ export function mergeInspectionsWithQueue(
     });
 
   return [...queuedRows, ...(Array.isArray(serverInspections) ? serverInspections : [])];
+}
+
+export function mergeFuelWithQueue(
+  serverTransactions: any[],
+  queuedEntries: QueuedFuelEntry[],
+): any[] {
+  const queuedRows = [...queuedEntries]
+    .sort((a, b) => new Date(b.queuedAt).getTime() - new Date(a.queuedAt).getTime())
+    .map((entry) => ({
+      id: entry.localId,
+      vehicleId: entry.vehicleId,
+      vehicleReg: entry.vehicleReg,
+      driverId: entry.driverId,
+      driverName: entry.driverName || 'Driver',
+      tripId: entry.tripId,
+      tripCode: entry.tripCode || null,
+      station: entry.station,
+      fuelType: entry.fuelType,
+      litres: entry.litres.toFixed(2),
+      unitPrice: entry.unitPrice.toFixed(2),
+      totalAmount: (entry.litres * entry.unitPrice).toFixed(2),
+      odometerKm: entry.odometerKm,
+      receiptUrl: entry.receiptUrl || null,
+      status: entry.syncStatus === 'FAILED' ? 'SYNC_FAILED' : 'PENDING_SYNC',
+      purchasedAt: entry.queuedAt,
+      isOfflineQueued: true,
+      syncStatus: entry.syncStatus,
+      lastError: entry.lastError || null,
+    }));
+
+  return [...queuedRows, ...(Array.isArray(serverTransactions) ? serverTransactions : [])];
+}
+
+export function mergeIncidentsWithQueue(
+  serverIncidents: any[],
+  queuedEntries: QueuedIncidentEntry[],
+): any[] {
+  const queuedRows = [...queuedEntries]
+    .sort((a, b) => new Date(b.queuedAt).getTime() - new Date(a.queuedAt).getTime())
+    .map((entry) => ({
+      id: entry.localId,
+      vehicleId: entry.vehicleId,
+      vehicleReg: entry.vehicleReg,
+      severity: entry.severity,
+      title: entry.title,
+      description: entry.description,
+      location: entry.location,
+      status: entry.syncStatus === 'FAILED' ? 'SYNC_FAILED' : 'PENDING_SYNC',
+      reportedAt: entry.queuedAt,
+      createdAt: entry.queuedAt,
+      isOfflineQueued: true,
+      syncStatus: entry.syncStatus,
+      lastError: entry.lastError || null,
+    }));
+
+  return [...queuedRows, ...(Array.isArray(serverIncidents) ? serverIncidents : [])];
+}
+
+export function countOutboxStatus(
+  ...queues: Array<ReadonlyArray<{ syncStatus: 'PENDING' | 'FAILED' }>>
+): { pendingCount: number; failedCount: number; totalCount: number } {
+  let pendingCount = 0;
+  let failedCount = 0;
+  for (const queue of queues) {
+    for (const item of queue) {
+      if (item.syncStatus === 'FAILED') failedCount += 1;
+      else pendingCount += 1;
+    }
+  }
+  return { pendingCount, failedCount, totalCount: pendingCount + failedCount };
 }
 
 export function resolveHeaderSyncIndicator(input: HeaderSyncStateInput): HeaderSyncStateResult {

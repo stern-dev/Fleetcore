@@ -162,7 +162,21 @@ export function StatusText({ status }: { status?: string | null }) {
   const norm = safeStatus.toUpperCase();
   let tone = 'text-slate-300';
   if (
-    ['AVAILABLE', 'ACTIVE', 'APPROVED', 'COMPLETED', 'REVIEWED', 'PASS', 'PAID', 'CLEARED'].includes(norm)
+    [
+      'AVAILABLE',
+      'ACTIVE',
+      'APPROVED',
+      'COMPLETED',
+      'REVIEWED',
+      'PASS',
+      'PAID',
+      'CLEARED',
+      'VALID',
+      'NOMINAL',
+      'READY',
+      'HEALTHY',
+      'ACCEPTED',
+    ].includes(norm)
   ) {
     tone = 'text-emerald-400 font-semibold';
   } else if (
@@ -170,7 +184,20 @@ export function StatusText({ status }: { status?: string | null }) {
   ) {
     tone = 'text-sky-400 font-semibold';
   } else if (
-    ['UNDER MAINTENANCE', 'PENDING', 'PENDING_SYNC', 'REQUESTED', 'WARNING', 'INVESTIGATING'].includes(norm)
+    [
+      'UNDER MAINTENANCE',
+      'PENDING',
+      'PENDING_SYNC',
+      'REQUESTED',
+      'WARNING',
+      'INVESTIGATING',
+      'EXPIRING_SOON',
+      'EXPIRING SOON',
+      'NEAR_LIMIT',
+      'NEAR LIMIT',
+      'DEGRADED',
+      'NOTICE',
+    ].includes(norm)
   ) {
     tone = 'text-amber-400 font-semibold';
   } else if (
@@ -186,6 +213,11 @@ export function StatusText({ status }: { status?: string | null }) {
       'FLAGGED',
       'SUSPENDED',
       'HIGH',
+      'EXPIRED',
+      'REVOKED',
+      'EXCEEDED',
+      'LIMIT REACHED',
+      'MISSING',
     ].includes(norm)
   ) {
     tone = 'text-rose-400 font-semibold';

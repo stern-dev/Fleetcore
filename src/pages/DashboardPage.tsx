@@ -134,6 +134,22 @@ export function DashboardPage() {
     enabled: Boolean(activeOrg?.id) && can('audit:read') && requiredFeeds.has('audit'),
   });
 
+  const digestQuery = useQuery({
+    queryKey: ['dashboard-daily-digest', activeOrg?.id],
+    queryFn: () =>
+      apiFetch<{
+        activeTrips: number;
+        fuelAnomaliesAndTheft: number;
+        expiringCompliance14d: number;
+        overdueMaintenance: number;
+        silentGateways: number;
+        unreadCriticalNotifications: number;
+        totalOpenTelematicsAlerts: number;
+      }>('/analytics/daily-digest'),
+    enabled: Boolean(activeOrg?.id),
+    refetchInterval: 45_000,
+  });
+
   const persistPref = (next: DashboardLayoutPref) => {
     setLayoutPref(next);
     writeDashboardLayoutPref(storageKey, next);
@@ -308,6 +324,65 @@ export function DashboardPage() {
           >
             Return to {ROLE_LABELS[actualRole]}
           </button>
+        </div>
+      )}
+
+      {digestQuery.data && (
+        <div className="rounded-xl bg-white/[0.04] border border-white/12 px-4 py-3 flex flex-wrap items-center justify-between gap-x-6 gap-y-2 text-xs">
+          <span className="font-semibold text-white">Daily Fleet Digest</span>
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-slate-300">
+            <button
+              type="button"
+              onClick={() => navigate('/app/trips')}
+              className="hover:text-white transition-colors cursor-pointer whitespace-nowrap"
+            >
+              <span className="font-mono-tabular font-semibold text-emerald-300">{digestQuery.data.activeTrips}</span> Active Trips
+            </button>
+            <span className="text-slate-600" aria-hidden="true">·</span>
+            <button
+              type="button"
+              onClick={() => navigate('/app/fuel')}
+              className="hover:text-white transition-colors cursor-pointer whitespace-nowrap"
+            >
+              <span className={`font-mono-tabular font-semibold ${digestQuery.data.fuelAnomaliesAndTheft > 0 ? 'text-rose-400' : 'text-slate-200'}`}>
+                {digestQuery.data.fuelAnomaliesAndTheft}
+              </span>{' '}
+              CAN Fuel Alerts
+            </button>
+            <span className="text-slate-600" aria-hidden="true">·</span>
+            <button
+              type="button"
+              onClick={() => navigate('/app/maintenance')}
+              className="hover:text-white transition-colors cursor-pointer whitespace-nowrap"
+            >
+              <span className={`font-mono-tabular font-semibold ${digestQuery.data.overdueMaintenance > 0 ? 'text-amber-300' : 'text-slate-200'}`}>
+                {digestQuery.data.overdueMaintenance}
+              </span>{' '}
+              Service & Open Work Orders
+            </button>
+            <span className="text-slate-600" aria-hidden="true">·</span>
+            <button
+              type="button"
+              onClick={() => navigate('/app/notifications')}
+              className="hover:text-white transition-colors cursor-pointer whitespace-nowrap"
+            >
+              <span className={`font-mono-tabular font-semibold ${digestQuery.data.expiringCompliance14d > 0 ? 'text-amber-300' : 'text-slate-200'}`}>
+                {digestQuery.data.expiringCompliance14d}
+              </span>{' '}
+              Expiring Docs (14d)
+            </button>
+            <span className="text-slate-600" aria-hidden="true">·</span>
+            <button
+              type="button"
+              onClick={() => navigate('/app/telematics-gateways')}
+              className="hover:text-white transition-colors cursor-pointer whitespace-nowrap"
+            >
+              <span className={`font-mono-tabular font-semibold ${digestQuery.data.silentGateways > 0 ? 'text-rose-400' : 'text-slate-200'}`}>
+                {digestQuery.data.silentGateways}
+              </span>{' '}
+              Offline Gateways
+            </button>
+          </div>
         </div>
       )}
 

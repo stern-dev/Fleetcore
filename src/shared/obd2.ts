@@ -1,3 +1,8 @@
+import {
+  decodeCustomCanFrames,
+  type CanPidMappingRule,
+} from './canPidMappings.ts';
+
 export type TelematicsSource = 'HARDWARE_CAN' | 'ELM327_BLE' | 'ELM327_SERIAL' | 'SIMULATED';
 
 export interface DtcCatalogEntry {
@@ -168,15 +173,25 @@ function decodeDtcBytes(b1: number, b2: number): string | null {
  * Supports standard responses (`41 0C 1A F8`), 11-bit CAN ID prefixes (`7E8 04 41 0C 1A F8`),
  * and Mode 03 DTC frames (`43 03 00 02 17`).
  */
-export function decodeRawCanFrames(rawLines: string[]): Partial<Obd2MetricInput> {
-  const out: Partial<Obd2MetricInput> = {};
+export function decodeRawCanFrames(
+  rawLines: string[],
+  customRules: CanPidMappingRule[] = []
+): Partial<Obd2MetricInput> & { matchedCustomRuleIds?: string[] } {
+  const out: Partial<Obd2MetricInput> & { matchedCustomRuleIds?: string[] } = {};
   const dtcSet = new Set<string>();
   const cleanedLines: string[] = [];
+
+  const customDecoded =
+    customRules.length > 0
+      ? decodeCustomCanFrames(rawLines, customRules)
+      : { metrics: {}, steps: [], matchedRuleIds: [] };
+  const customMatchedLines = new Set(customDecoded.steps.map((s) => s.matchedFrame));
 
   for (const rawLine of rawLines) {
     const clean = rawLine.replace(/>/g, ' ').trim();
     if (!clean || /NO DATA|SEARCHING|STOPPED|OK|ELM327|AT/i.test(clean)) continue;
     cleanedLines.push(clean);
+    if (customMatchedLines.has(clean)) continue;
 
     // Tokenize hex bytes (strip optional 3-char CAN header + PCI length byte like "7E8 04 41 ...")
     let tokens = clean
@@ -277,6 +292,19 @@ export function decodeRawCanFrames(rawLines: string[]): Partial<Obd2MetricInput>
     }
   }
 
+  // Apply decoded custom CAN / J1939 / Mode 22 PID metrics with priority over fallback Mode 01 bytes
+  if (customDecoded.metrics.rpm !== undefined) out.rpm = customDecoded.metrics.rpm;
+  if (customDecoded.metrics.speedKmh !== undefined) out.speedKmh = customDecoded.metrics.speedKmh;
+  if (customDecoded.metrics.coolantTempC !== undefined) out.coolantTempC = customDecoded.metrics.coolantTempC;
+  if (customDecoded.metrics.engineLoadPct !== undefined) out.engineLoadPct = customDecoded.metrics.engineLoadPct;
+  if (customDecoded.metrics.fuelRateLph !== undefined) out.fuelRateLph = customDecoded.metrics.fuelRateLph;
+  if (customDecoded.metrics.fuelLevelPct !== undefined) out.fuelLevelPct = customDecoded.metrics.fuelLevelPct;
+  if (customDecoded.metrics.batteryVoltage !== undefined) out.batteryVoltage = customDecoded.metrics.batteryVoltage;
+  if (customDecoded.metrics.odometerKm !== undefined) out.odometerKm = customDecoded.metrics.odometerKm;
+  if (customDecoded.matchedRuleIds.length > 0) {
+    out.matchedCustomRuleIds = customDecoded.matchedRuleIds;
+  }
+
   if (dtcSet.size > 0) {
     out.activeDtcs = Array.from(dtcSet);
   }
@@ -286,10 +314,21 @@ export function decodeRawCanFrames(rawLines: string[]): Partial<Obd2MetricInput>
   return out;
 }
 
-export function normalizeTelemetryFrame(input: Obd2MetricInput): NormalizedTelemetry {
-  const decoded = Array.isArray(input.rawFrames) && input.rawFrames.length > 0
-    ? decodeRawCanFrames(input.rawFrames)
-    : {};
+export function normalizeTelemetryFrame(
+  input: Obd2MetricInput,
+  customRules: CanPidMappingRule[] = []
+): NormalizedTelemetry {
+  const rawFrameList =
+    Array.isArray(input.rawFrames) && input.rawFrames.length > 0
+      ? input.rawFrames
+      : customRules.length > 0 && typeof input.rawFrameHex === 'string' && input.rawFrameHex.trim()
+        ? input.rawFrameHex
+            .split('|')
+            .map((s) => s.trim())
+            .filter(Boolean)
+        : [];
+  const decoded =
+    rawFrameList.length > 0 ? decodeRawCanFrames(rawFrameList, customRules) : {};
 
   const mergedDtcSet = new Set<string>();
   for (const code of [...(decoded.activeDtcs || []), ...(input.activeDtcs || [])]) {

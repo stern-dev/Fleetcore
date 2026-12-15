@@ -29,6 +29,7 @@ export const users = pgTable(
     authProvider: text('auth_provider').notNull().default('GOOGLE'),
     resetTokenHash: text('reset_token_hash'),
     resetTokenExpiresAt: timestamp('reset_token_expires_at'),
+    tokenVersion: integer('token_version').notNull().default(1),
     status: text('status').notNull().default('ACTIVE'),
     createdAt: timestamp('created_at').notNull().defaultNow(),
     updatedAt: timestamp('updated_at').notNull().defaultNow(),

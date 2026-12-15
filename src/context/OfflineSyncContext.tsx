@@ -5,8 +5,14 @@ import { toast } from 'sonner';
 import { useAuth } from './AuthContext.tsx';
 import { invalidateFleetOdometerQueries } from '../lib/fleetSync.ts';
 import {
+  deleteQueuedFuel,
+  deleteQueuedIncident,
   deleteQueuedInspection,
+  listQueuedFuel,
+  listQueuedIncidents,
   listQueuedInspections,
+  putQueuedFuel,
+  putQueuedIncident,
   putQueuedInspection,
   readOfflineSnapshot,
   writeOfflineSnapshot,
@@ -14,12 +20,15 @@ import {
 import {
   areOfflineSnapshotPayloadsEqual,
   buildOfflineSnapshotKey,
+  countOutboxStatus,
   evaluateOfflineInspectionSummary,
   filterActiveTripsForOfflineCache,
   filterAssignedVehiclesForOfflineCache,
   isOfflineNetworkError,
   type OfflineInspectionItem,
   type OfflineOperationalSnapshot,
+  type QueuedFuelEntry,
+  type QueuedIncidentEntry,
   type QueuedInspectionEntry,
 } from '../shared/offlineSync.ts';
 
@@ -36,6 +45,30 @@ export interface QueueInspectionInput {
   items: OfflineInspectionItem[];
 }
 
+export interface QueueFuelInput {
+  vehicleId: string;
+  vehicleReg: string;
+  driverId: string | null;
+  driverName?: string | null;
+  tripId: string | null;
+  tripCode?: string | null;
+  station: string;
+  fuelType: string;
+  litres: number;
+  unitPrice: number;
+  odometerKm: number;
+  receiptUrl?: string | null;
+}
+
+export interface QueueIncidentInput {
+  vehicleId: string;
+  vehicleReg: string;
+  severity?: 'LOW' | 'MEDIUM' | 'HIGH' | 'CRITICAL';
+  title: string;
+  description: string;
+  location: string;
+}
+
 interface OfflineSyncContextValue {
   isOnline: boolean;
   swReady: boolean;
@@ -44,10 +77,16 @@ interface OfflineSyncContextValue {
   lastSyncedAt: string | null;
   snapshot: OfflineOperationalSnapshot | null;
   pendingInspections: QueuedInspectionEntry[];
+  pendingFuel: QueuedFuelEntry[];
+  pendingIncidents: QueuedIncidentEntry[];
   pendingCount: number;
   failedCount: number;
   queueInspection: (input: QueueInspectionInput) => Promise<QueuedInspectionEntry>;
   removeQueuedInspection: (localId: string) => Promise<void>;
+  queueFuel: (input: QueueFuelInput) => Promise<QueuedFuelEntry>;
+  removeQueuedFuel: (localId: string) => Promise<void>;
+  queueIncident: (input: QueueIncidentInput) => Promise<QueuedIncidentEntry>;
+  removeQueuedIncident: (localId: string) => Promise<void>;
   syncNow: (options?: { source?: 'auto' | 'manual' }) => Promise<void>;
   saveTripsSnapshot: (trips: any[]) => Promise<void>;
   saveTripDetailSnapshot: (tripId: string, detail: any) => Promise<void>;
@@ -58,11 +97,11 @@ interface OfflineSyncContextValue {
 
 const OfflineSyncContext = createContext<OfflineSyncContextValue | null>(null);
 
-function makeLocalId(): string {
+function makeLocalId(prefix: 'insp' | 'fuel' | 'inc' = 'insp'): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
-    return `offline-insp-${crypto.randomUUID()}`;
+    return `offline-${prefix}-${crypto.randomUUID()}`;
   }
-  return `offline-insp-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  return `offline-${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 }
 
 export function OfflineSyncProvider({ children }: { children: React.ReactNode }) {
@@ -80,6 +119,8 @@ export function OfflineSyncProvider({ children }: { children: React.ReactNode })
   const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
   const [snapshot, setSnapshot] = useState<OfflineOperationalSnapshot | null>(null);
   const [pendingInspections, setPendingInspections] = useState<QueuedInspectionEntry[]>([]);
+  const [pendingFuel, setPendingFuel] = useState<QueuedFuelEntry[]>([]);
+  const [pendingIncidents, setPendingIncidents] = useState<QueuedIncidentEntry[]>([]);
 
   const snapshotRef = useRef<OfflineOperationalSnapshot | null>(null);
   const snapshotQueueRef = useRef<Promise<void>>(Promise.resolve());
@@ -157,18 +198,24 @@ export function OfflineSyncProvider({ children }: { children: React.ReactNode })
       snapshotRef.current = null;
       setSnapshot(null);
       setPendingInspections([]);
+      setPendingFuel([]);
+      setPendingIncidents([]);
       return;
     }
 
     (async () => {
-      const [loadedSnap, loadedQueue] = await Promise.all([
+      const [loadedSnap, loadedInsp, loadedFuel, loadedInc] = await Promise.all([
         readOfflineSnapshot(userUid, orgId),
         listQueuedInspections(userUid, orgId),
+        listQueuedFuel(userUid, orgId),
+        listQueuedIncidents(userUid, orgId),
       ]);
       if (!cancelled) {
         snapshotRef.current = loadedSnap;
         setSnapshot(loadedSnap);
-        setPendingInspections(loadedQueue);
+        setPendingInspections(loadedInsp);
+        setPendingFuel(loadedFuel);
+        setPendingIncidents(loadedInc);
       }
     })();
 
@@ -371,13 +418,103 @@ export function OfflineSyncProvider({ children }: { children: React.ReactNode })
     [orgId, userUid]
   );
 
+  const queueFuel = useCallback(
+    async (input: QueueFuelInput): Promise<QueuedFuelEntry> => {
+      if (!userUid || !orgId) {
+        throw new Error('Sign in and select a workspace before saving fuel logs.');
+      }
+      const entry: QueuedFuelEntry = {
+        localId: makeLocalId('fuel'),
+        userUid,
+        organizationId: orgId,
+        vehicleId: input.vehicleId,
+        vehicleReg: input.vehicleReg,
+        driverId: input.driverId,
+        driverName: input.driverName,
+        tripId: input.tripId,
+        tripCode: input.tripCode,
+        station: input.station,
+        fuelType: input.fuelType,
+        litres: input.litres,
+        unitPrice: input.unitPrice,
+        odometerKm: input.odometerKm,
+        receiptUrl: input.receiptUrl || null,
+        queuedAt: new Date().toISOString(),
+        syncStatus: 'PENDING',
+        lastError: null,
+      };
+      await putQueuedFuel(entry);
+      setPendingFuel(await listQueuedFuel(userUid, orgId));
+      await updateSnapshot((prev) => ({
+        ...prev,
+        assignedVehicles: prev.assignedVehicles.map((v) =>
+          v.id === input.vehicleId
+            ? { ...v, currentOdometerKm: Math.max(Number(v.currentOdometerKm || 0), input.odometerKm) }
+            : v,
+        ),
+      }));
+      return entry;
+    },
+    [orgId, updateSnapshot, userUid],
+  );
+
+  const removeQueuedFuel = useCallback(
+    async (localId: string) => {
+      await deleteQueuedFuel(localId);
+      if (userUid && orgId) {
+        setPendingFuel(await listQueuedFuel(userUid, orgId));
+      } else {
+        setPendingFuel((prev) => prev.filter((item) => item.localId !== localId));
+      }
+    },
+    [orgId, userUid],
+  );
+
+  const queueIncident = useCallback(
+    async (input: QueueIncidentInput): Promise<QueuedIncidentEntry> => {
+      if (!userUid || !orgId) {
+        throw new Error('Sign in and select a workspace before saving incident reports.');
+      }
+      const entry: QueuedIncidentEntry = {
+        localId: makeLocalId('inc'),
+        userUid,
+        organizationId: orgId,
+        vehicleId: input.vehicleId,
+        vehicleReg: input.vehicleReg,
+        severity: input.severity || 'MEDIUM',
+        title: input.title,
+        description: input.description,
+        location: input.location,
+        queuedAt: new Date().toISOString(),
+        syncStatus: 'PENDING',
+        lastError: null,
+      };
+      await putQueuedIncident(entry);
+      setPendingIncidents(await listQueuedIncidents(userUid, orgId));
+      return entry;
+    },
+    [orgId, userUid],
+  );
+
+  const removeQueuedIncident = useCallback(
+    async (localId: string) => {
+      await deleteQueuedIncident(localId);
+      if (userUid && orgId) {
+        setPendingIncidents(await listQueuedIncidents(userUid, orgId));
+      } else {
+        setPendingIncidents((prev) => prev.filter((item) => item.localId !== localId));
+      }
+    },
+    [orgId, userUid],
+  );
+
   const syncNow = useCallback(
     async ({ source = 'manual' }: { source?: 'auto' | 'manual' } = {}) => {
       if (!userUid || !orgId) return;
       if (typeof navigator !== 'undefined' && navigator.onLine === false) {
         setIsOnline(false);
         if (source === 'manual') {
-          toast.error('Still offline. Inspection queue will sync automatically when connectivity returns.');
+          toast.error('Still offline. Queued records will sync automatically when connectivity returns.');
         }
         return;
       }
@@ -387,17 +524,21 @@ export function OfflineSyncProvider({ children }: { children: React.ReactNode })
       setIsSyncing(true);
 
       try {
-        const currentQueue = await listQueuedInspections(userUid, orgId);
-        const candidates =
-          source === 'manual'
-            ? currentQueue
-            : currentQueue.filter((item) => item.syncStatus === 'PENDING');
+        const [inspQueue, fuelQueue, incQueue] = await Promise.all([
+          listQueuedInspections(userUid, orgId),
+          listQueuedFuel(userUid, orgId),
+          listQueuedIncidents(userUid, orgId),
+        ]);
+
+        const pickCandidates = <T extends { syncStatus: 'PENDING' | 'FAILED' }>(list: T[]) =>
+          source === 'manual' ? list : list.filter((item) => item.syncStatus === 'PENDING');
 
         let uploadedCount = 0;
         let failedCount = 0;
         let abortedOffline = false;
 
-        for (const entry of candidates) {
+        // 1. Pre-trip inspections first
+        for (const entry of pickCandidates(inspQueue)) {
           try {
             await apiFetchRef.current('/inspections', {
               method: 'POST',
@@ -420,12 +561,70 @@ export function OfflineSyncProvider({ children }: { children: React.ReactNode })
               break;
             }
             const errMsg = err instanceof Error ? err.message : 'Unable to sync queued inspection';
-            await putQueuedInspection({
-              ...entry,
-              syncStatus: 'FAILED',
-              lastError: errMsg,
-            });
+            await putQueuedInspection({ ...entry, syncStatus: 'FAILED', lastError: errMsg });
             failedCount += 1;
+          }
+        }
+
+        // 2. Fuel logs second (preserves monotonic odometer progression)
+        if (!abortedOffline) {
+          for (const entry of pickCandidates(fuelQueue)) {
+            try {
+              await apiFetchRef.current('/fuel', {
+                method: 'POST',
+                body: JSON.stringify({
+                  vehicleId: entry.vehicleId,
+                  driverId: entry.driverId || null,
+                  tripId: entry.tripId || null,
+                  station: entry.station,
+                  fuelType: entry.fuelType,
+                  litres: entry.litres,
+                  unitPrice: entry.unitPrice,
+                  odometerKm: entry.odometerKm,
+                  receiptUrl: entry.receiptUrl || null,
+                }),
+              });
+              await deleteQueuedFuel(entry.localId);
+              uploadedCount += 1;
+            } catch (err) {
+              if (isOfflineNetworkError(err)) {
+                setIsOnline(false);
+                abortedOffline = true;
+                break;
+              }
+              const errMsg = err instanceof Error ? err.message : 'Unable to sync queued fuel log';
+              await putQueuedFuel({ ...entry, syncStatus: 'FAILED', lastError: errMsg });
+              failedCount += 1;
+            }
+          }
+        }
+
+        // 3. Roadside incident reports third
+        if (!abortedOffline) {
+          for (const entry of pickCandidates(incQueue)) {
+            try {
+              await apiFetchRef.current('/incidents', {
+                method: 'POST',
+                body: JSON.stringify({
+                  vehicleId: entry.vehicleId,
+                  severity: entry.severity,
+                  title: entry.title,
+                  description: entry.description,
+                  location: entry.location,
+                }),
+              });
+              await deleteQueuedIncident(entry.localId);
+              uploadedCount += 1;
+            } catch (err) {
+              if (isOfflineNetworkError(err)) {
+                setIsOnline(false);
+                abortedOffline = true;
+                break;
+              }
+              const errMsg = err instanceof Error ? err.message : 'Unable to sync queued incident';
+              await putQueuedIncident({ ...entry, syncStatus: 'FAILED', lastError: errMsg });
+              failedCount += 1;
+            }
           }
         }
 
@@ -492,18 +691,25 @@ export function OfflineSyncProvider({ children }: { children: React.ReactNode })
 
           if (uploadedCount > 0 && failedCount === 0) {
             toast.success(
-              `Synced ${uploadedCount} offline ${uploadedCount === 1 ? 'inspection' : 'inspections'} and refreshed fleet data`
+              `Synced ${uploadedCount} offline ${uploadedCount === 1 ? 'record' : 'records'} and refreshed fleet data`
             );
           } else if (failedCount > 0) {
             toast.error(
-              `${uploadedCount} synced, ${failedCount} queued ${failedCount === 1 ? 'inspection needs' : 'inspections need'} review`
+              `${uploadedCount} synced, ${failedCount} queued ${failedCount === 1 ? 'record needs' : 'records need'} review`
             );
           } else if (source === 'manual') {
             toast.success('Background trip, vehicle, and inspection cache updated');
           }
         }
 
-        setPendingInspections(await listQueuedInspections(userUid, orgId));
+        const [refreshedInsp, refreshedFuel, refreshedInc] = await Promise.all([
+          listQueuedInspections(userUid, orgId),
+          listQueuedFuel(userUid, orgId),
+          listQueuedIncidents(userUid, orgId),
+        ]);
+        setPendingInspections(refreshedInsp);
+        setPendingFuel(refreshedFuel);
+        setPendingIncidents(refreshedInc);
       } finally {
         syncInFlightRef.current = false;
         setIsSyncing(false);
@@ -513,10 +719,11 @@ export function OfflineSyncProvider({ children }: { children: React.ReactNode })
   );
 
   // Automatically trigger background sync when connectivity returns or tab gains focus with pending entries
-  const pendingOnlyCount = useMemo(
-    () => pendingInspections.filter((i) => i.syncStatus === 'PENDING').length,
-    [pendingInspections]
+  const { pendingCount, failedCount } = useMemo(
+    () => countOutboxStatus(pendingInspections, pendingFuel, pendingIncidents),
+    [pendingFuel, pendingIncidents, pendingInspections],
   );
+  const pendingOnlyCount = pendingCount;
 
   useEffect(() => {
     const scopeKey = userUid && orgId ? buildOfflineSnapshotKey(userUid, orgId) : '';
@@ -570,15 +777,6 @@ export function OfflineSyncProvider({ children }: { children: React.ReactNode })
     };
   }, []);
 
-  const pendingCount = useMemo(
-    () => pendingInspections.filter((i) => i.syncStatus === 'PENDING').length,
-    [pendingInspections]
-  );
-  const failedCount = useMemo(
-    () => pendingInspections.filter((i) => i.syncStatus === 'FAILED').length,
-    [pendingInspections]
-  );
-
   const contextValue = useMemo(
     () => ({
       isOnline,
@@ -588,10 +786,16 @@ export function OfflineSyncProvider({ children }: { children: React.ReactNode })
       lastSyncedAt,
       snapshot,
       pendingInspections,
+      pendingFuel,
+      pendingIncidents,
       pendingCount,
       failedCount,
       queueInspection,
       removeQueuedInspection,
+      queueFuel,
+      removeQueuedFuel,
+      queueIncident,
+      removeQueuedIncident,
       syncNow,
       saveTripsSnapshot,
       saveTripDetailSnapshot,
@@ -607,8 +811,14 @@ export function OfflineSyncProvider({ children }: { children: React.ReactNode })
       justSynced,
       lastSyncedAt,
       pendingCount,
+      pendingFuel,
+      pendingIncidents,
       pendingInspections,
+      queueFuel,
+      queueIncident,
       queueInspection,
+      removeQueuedFuel,
+      removeQueuedIncident,
       removeQueuedInspection,
       saveInspectionsSnapshot,
       saveTripDetailSnapshot,

@@ -5,6 +5,10 @@ import {
   type Obd2MetricInput,
   type TelematicsSource,
 } from '../shared/obd2.ts';
+import {
+  extractMode22PollCommands,
+  type CanPidMappingRule,
+} from '../shared/canPidMappings.ts';
 
 interface SerialPortLike {
   open(options: { baudRate: number }): Promise<void>;
@@ -153,6 +157,11 @@ export class Elm327AdapterSession {
   private pollingInFlight = false;
   private commandQueue: Promise<unknown> = Promise.resolve();
   private bleListener: ((e: any) => void) | null = null;
+  private customRules: CanPidMappingRule[] = [];
+
+  setCustomPidMappings(rules: CanPidMappingRule[]) {
+    this.customRules = rules.filter((r) => r.isActive);
+  }
 
   getState(): Elm327ConnectionState {
     return {
@@ -325,12 +334,16 @@ export class Elm327AdapterSession {
     await this.sendCommand('ATE0', 800);
     await this.sendCommand('ATL0', 800);
     await this.sendCommand('ATS1', 800);
+    await this.sendCommand('ATH1', 800);
     await this.sendCommand('ATSP0', 1200);
   }
 
   async pollOnce(fuelType = 'Diesel'): Promise<{ telemetry: NormalizedTelemetry; rawLines: string[] }> {
     const rawLines: string[] = [];
-    for (const pid of ELM327_POLL_PIDS) {
+    const customMode22Cmds = extractMode22PollCommands(this.customRules);
+    const pollCommands = [...ELM327_POLL_PIDS, ...customMode22Cmds];
+
+    for (const pid of pollCommands) {
       const resp = await this.sendCommand(pid, 1200);
       for (const line of resp.split(/[\r\n]+/)) {
         const trimmed = line.trim();
@@ -338,14 +351,17 @@ export class Elm327AdapterSession {
       }
     }
 
-    const decoded = decodeRawCanFrames(rawLines);
+    const decoded = decodeRawCanFrames(rawLines, this.customRules);
     const source: TelematicsSource = this.transport === 'BLE' ? 'ELM327_BLE' : 'ELM327_SERIAL';
-    const telemetry = normalizeTelemetryFrame({
-      ...decoded,
-      source,
-      fuelType,
-      rawFrames: rawLines,
-    });
+    const telemetry = normalizeTelemetryFrame(
+      {
+        ...decoded,
+        source,
+        fuelType,
+        rawFrames: rawLines,
+      },
+      this.customRules
+    );
     return { telemetry, rawLines };
   }
 

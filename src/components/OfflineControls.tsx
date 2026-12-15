@@ -2,8 +2,10 @@ import React, { useEffect, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
+  ClipboardCheck,
   Clock,
   Download,
+  Fuel,
   RefreshCw,
   Share,
   Trash2,
@@ -156,9 +158,13 @@ export function HeaderConnectionSync() {
     failedCount,
     justSynced,
     pendingInspections,
+    pendingFuel,
+    pendingIncidents,
     lastSyncedAt,
     syncNow,
     removeQueuedInspection,
+    removeQueuedFuel,
+    removeQueuedIncident,
   } = useOfflineSync();
 
   const [queueModalOpen, setQueueModalOpen] = useState(false);
@@ -258,44 +264,121 @@ export function HeaderConnectionSync() {
             </div>
           </div>
 
-          {pendingInspections.length === 0 ? (
+          {pendingInspections.length === 0 && pendingFuel.length === 0 && pendingIncidents.length === 0 ? (
             <div className="p-3.5 rounded-lg bg-white/[0.03] border border-white/10 text-slate-300">
-              No inspections waiting in the local outbox.
+              No inspections, fuel logs, or incident reports waiting in the local outbox.
             </div>
           ) : (
-            <div className="space-y-2">
-              <div className="font-semibold text-slate-200">
-                Queued Pre-Trip Inspections ({pendingInspections.length})
-              </div>
-              {pendingInspections.map((entry) => (
-                <div
-                  key={entry.localId}
-                  className="p-3 rounded-lg bg-white/[0.04] border border-white/12 flex items-start justify-between gap-3"
-                >
-                  <div className="min-w-0 space-y-1">
-                    <div className="font-mono-tabular font-bold text-white">
-                      {entry.vehicleReg} · {entry.odometerKm.toLocaleString()} km
-                    </div>
-                    <div className="text-slate-400">
-                      Queued {new Date(entry.queuedAt).toLocaleString()} ·{' '}
-                      <StatusText status={entry.syncStatus === 'FAILED' ? 'FAILED' : 'PENDING'} />
-                    </div>
-                    {entry.lastError && (
-                      <div className="text-rose-300">{entry.lastError}</div>
-                    )}
+            <div className="space-y-3">
+              {pendingInspections.length > 0 && (
+                <div className="space-y-2">
+                  <div className="font-semibold text-slate-200 flex items-center gap-1.5">
+                    <ClipboardCheck className="w-3.5 h-3.5 text-emerald-400" />
+                    <span>Pre-Trip Inspections ({pendingInspections.length})</span>
                   </div>
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="sm"
-                    onClick={() => void removeQueuedInspection(entry.localId)}
-                    title="Discard queued inspection"
-                    className="text-rose-300 hover:text-rose-200 hover:bg-rose-500/15"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                  </Button>
+                  {pendingInspections.map((entry) => (
+                    <div
+                      key={entry.localId}
+                      className="p-3 rounded-lg bg-white/[0.04] border border-white/12 flex items-start justify-between gap-3"
+                    >
+                      <div className="min-w-0 space-y-1">
+                        <div className="font-mono-tabular font-bold text-white">
+                          {entry.vehicleReg} · {entry.odometerKm.toLocaleString()} km
+                        </div>
+                        <div className="text-slate-400">
+                          Queued {new Date(entry.queuedAt).toLocaleString()} ·{' '}
+                          <StatusText status={entry.syncStatus === 'FAILED' ? 'SYNC_FAILED' : 'PENDING_SYNC'} />
+                        </div>
+                        {entry.lastError && <div className="text-rose-300">{entry.lastError}</div>}
+                      </div>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        onClick={() => void removeQueuedInspection(entry.localId)}
+                        title="Discard queued inspection"
+                        className="text-rose-300 hover:text-rose-200 hover:bg-rose-500/15"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </Button>
+                    </div>
+                  ))}
                 </div>
-              ))}
+              )}
+
+              {pendingFuel.length > 0 && (
+                <div className="space-y-2">
+                  <div className="font-semibold text-slate-200 flex items-center gap-1.5">
+                    <Fuel className="w-3.5 h-3.5 text-amber-400" />
+                    <span>Fuel Logs ({pendingFuel.length})</span>
+                  </div>
+                  {pendingFuel.map((entry) => (
+                    <div
+                      key={entry.localId}
+                      className="p-3 rounded-lg bg-white/[0.04] border border-white/12 flex items-start justify-between gap-3"
+                    >
+                      <div className="min-w-0 space-y-1">
+                        <div className="font-mono-tabular font-bold text-white">
+                          {entry.vehicleReg} · {entry.litres.toFixed(1)} L · {entry.odometerKm.toLocaleString()} km
+                        </div>
+                        <div className="text-slate-300 truncate">{entry.station}</div>
+                        <div className="text-slate-400">
+                          Queued {new Date(entry.queuedAt).toLocaleString()} ·{' '}
+                          <StatusText status={entry.syncStatus === 'FAILED' ? 'SYNC_FAILED' : 'PENDING_SYNC'} />
+                        </div>
+                        {entry.lastError && <div className="text-rose-300">{entry.lastError}</div>}
+                      </div>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        onClick={() => void removeQueuedFuel(entry.localId)}
+                        title="Discard queued fuel log"
+                        className="text-rose-300 hover:text-rose-200 hover:bg-rose-500/15"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </Button>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {pendingIncidents.length > 0 && (
+                <div className="space-y-2">
+                  <div className="font-semibold text-slate-200 flex items-center gap-1.5">
+                    <AlertTriangle className="w-3.5 h-3.5 text-rose-400" />
+                    <span>Incident Reports ({pendingIncidents.length})</span>
+                  </div>
+                  {pendingIncidents.map((entry) => (
+                    <div
+                      key={entry.localId}
+                      className="p-3 rounded-lg bg-white/[0.04] border border-white/12 flex items-start justify-between gap-3"
+                    >
+                      <div className="min-w-0 space-y-1">
+                        <div className="font-bold text-white truncate">
+                          {entry.vehicleReg} · {entry.title}
+                        </div>
+                        {entry.location && <div className="text-slate-300 truncate">{entry.location}</div>}
+                        <div className="text-slate-400">
+                          Queued {new Date(entry.queuedAt).toLocaleString()} ·{' '}
+                          <StatusText status={entry.syncStatus === 'FAILED' ? 'SYNC_FAILED' : 'PENDING_SYNC'} />
+                        </div>
+                        {entry.lastError && <div className="text-rose-300">{entry.lastError}</div>}
+                      </div>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        onClick={() => void removeQueuedIncident(entry.localId)}
+                        title="Discard queued incident report"
+                        className="text-rose-300 hover:text-rose-200 hover:bg-rose-500/15"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </Button>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
           )}
 

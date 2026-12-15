@@ -1,7 +1,72 @@
 import { jsPDF } from 'jspdf';
 import { formatReceiptShareText, type ReceiptDocument } from '../shared/receipts.ts';
+import { FLEETCORE_EMBLEM_LIGHT_SRC } from '../components/FleetCoreLogo.tsx';
 
-function buildJsPdfDocument(doc: ReceiptDocument): jsPDF {
+let cachedReceiptEmblemPromise: Promise<string | null> | null = null;
+
+export function loadReceiptEmblemDataUrl(): Promise<string | null> {
+  if (typeof window === 'undefined' || typeof Image === 'undefined') {
+    return Promise.resolve(null);
+  }
+  if (cachedReceiptEmblemPromise) {
+    return cachedReceiptEmblemPromise;
+  }
+
+  cachedReceiptEmblemPromise = new Promise((resolve) => {
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.referrerPolicy = 'no-referrer';
+    img.onload = () => {
+      try {
+        const size = 192;
+        const canvas = document.createElement('canvas');
+        canvas.width = size;
+        canvas.height = size;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          resolve(null);
+          return;
+        }
+        ctx.fillStyle = '#FFFFFF';
+        ctx.fillRect(0, 0, size, size);
+        // Subtle 1.24x zoom so the centered shield fills the PDF badge crisp and clean
+        const zoom = 1.24;
+        const drawSize = size * zoom;
+        const offset = (size - drawSize) / 2;
+        ctx.drawImage(img, offset, offset, drawSize, drawSize);
+        resolve(canvas.toDataURL('image/jpeg', 0.92));
+      } catch {
+        resolve(null);
+      }
+    };
+    img.onerror = () => resolve(null);
+    img.src = FLEETCORE_EMBLEM_LIGHT_SRC;
+  });
+
+  return cachedReceiptEmblemPromise;
+}
+
+export function drawVectorShieldFallback(pdf: jsPDF, x: number, y: number, size: number) {
+  pdf.setFillColor(5, 9, 18);
+  pdf.setDrawColor(226, 232, 240);
+  pdf.setLineWidth(0.25);
+  pdf.roundedRect(x, y, size, size, 1.8, 1.8, 'FD');
+
+  // Mini Kenyan tricolor pulse inside the PDF fallback mark
+  const midY = y + size / 2;
+  pdf.setDrawColor(0, 107, 63);
+  pdf.setLineWidth(0.65);
+  pdf.line(x + 2, midY, x + size * 0.38, midY);
+  pdf.line(x + size * 0.38, midY, x + size * 0.48, midY - 2.4);
+  pdf.line(x + size * 0.48, midY - 2.4, x + size * 0.56, midY + 2.2);
+
+  pdf.setDrawColor(187, 25, 36);
+  pdf.line(x + size * 0.56, midY + 2.2, x + size * 0.68, midY - 1.5);
+  pdf.line(x + size * 0.68, midY - 1.5, x + size * 0.76, midY);
+  pdf.line(x + size * 0.76, midY, x + size - 2, midY);
+}
+
+function buildJsPdfDocument(doc: ReceiptDocument, emblemDataUrl: string | null): jsPDF {
   const pdf = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
   const pageWidth = 210;
   const margin = 15;
@@ -22,31 +87,45 @@ function buildJsPdfDocument(doc: ReceiptDocument): jsPDF {
     pdf.rect(sx, y, seg.w, 1.8, 'F');
     sx += seg.w;
   }
-  y += 8;
+  y += 7;
 
-  // Company Header & Receipt Number
+  // FleetCore Light Shield Emblem + Company Header & Receipt Number
+  const emblemSize = 14.5;
+  if (emblemDataUrl) {
+    pdf.addImage(emblemDataUrl, 'JPEG', margin, y - 1, emblemSize, emblemSize);
+    pdf.setDrawColor(226, 232, 240);
+    pdf.setLineWidth(0.25);
+    pdf.roundedRect(margin, y - 1, emblemSize, emblemSize, 1.5, 1.5, 'S');
+  } else {
+    drawVectorShieldFallback(pdf, margin, y - 1, emblemSize);
+  }
+
+  const textX = margin + emblemSize + 4;
+  pdf.setFont('helvetica', 'bold');
+  pdf.setFontSize(7);
+  pdf.setTextColor(0, 107, 63);
+  pdf.text('FLEETCORE OFFICIAL RECORD', textX, y + 1.5);
+
   pdf.setTextColor(15, 23, 42);
   pdf.setFont('helvetica', 'bold');
-  pdf.setFontSize(15);
-  pdf.text(doc.organizationName, margin, y);
+  pdf.setFontSize(14);
+  pdf.text(doc.organizationName, textX, y + 6.8);
 
   pdf.setFontSize(11);
   pdf.setTextColor(0, 107, 63);
-  pdf.text(doc.receiptNumber, pageWidth - margin, y, { align: 'right' });
+  pdf.text(doc.receiptNumber, pageWidth - margin, y + 3.5, { align: 'right' });
 
-  y += 5.5;
   pdf.setFont('helvetica', 'normal');
   pdf.setFontSize(9.5);
   pdf.setTextColor(71, 85, 105);
-  pdf.text(doc.documentTitle, margin, y);
-  pdf.text(`Status: ${doc.status}`, pageWidth - margin, y, { align: 'right' });
+  pdf.text(doc.documentTitle, textX, y + 11.5);
+  pdf.text(`Status: ${doc.status}`, pageWidth - margin, y + 8.5, { align: 'right' });
 
-  y += 4.5;
   pdf.setFontSize(8.5);
-  pdf.text(`Issued: ${doc.issuedAt}`, margin, y);
-  pdf.text(`Verification: ${doc.verificationCode}`, pageWidth - margin, y, { align: 'right' });
+  pdf.text(`Issued: ${doc.issuedAt}`, textX, y + 15.8);
+  pdf.text(`Verification: ${doc.verificationCode}`, pageWidth - margin, y + 13.2, { align: 'right' });
 
-  y += 4;
+  y += 19.5;
   pdf.setDrawColor(203, 213, 225);
   pdf.setLineWidth(0.35);
   pdf.line(margin, y, pageWidth - margin, y);
@@ -202,13 +281,15 @@ function buildJsPdfDocument(doc: ReceiptDocument): jsPDF {
   return pdf;
 }
 
-export function generateReceiptPdfBlob(doc: ReceiptDocument): Blob {
-  const pdf = buildJsPdfDocument(doc);
+export async function generateReceiptPdfBlob(doc: ReceiptDocument): Promise<Blob> {
+  const emblemDataUrl = await loadReceiptEmblemDataUrl();
+  const pdf = buildJsPdfDocument(doc, emblemDataUrl);
   return pdf.output('blob');
 }
 
-export function downloadReceiptPdf(doc: ReceiptDocument): void {
-  const pdf = buildJsPdfDocument(doc);
+export async function downloadReceiptPdf(doc: ReceiptDocument): Promise<void> {
+  const emblemDataUrl = await loadReceiptEmblemDataUrl();
+  const pdf = buildJsPdfDocument(doc, emblemDataUrl);
   pdf.save(doc.fileName);
 }
 
@@ -220,7 +301,7 @@ export async function shareReceiptDocument(
 
   if (typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
     try {
-      const blob = generateReceiptPdfBlob(doc);
+      const blob = await generateReceiptPdfBlob(doc);
       const pdfFile = new File([blob], doc.fileName, { type: 'application/pdf' });
       if (typeof navigator.canShare === 'function' && navigator.canShare({ files: [pdfFile] })) {
         await navigator.share({ title, text: summary, files: [pdfFile] });

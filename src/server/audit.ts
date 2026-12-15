@@ -1,6 +1,6 @@
-import { and, eq, lte } from 'drizzle-orm';
+import { and, eq, isNotNull, lte } from 'drizzle-orm';
 import { db } from '../db/index.ts';
-import { auditLogs, drivers, maintenanceSchedules, notifications, vehicles } from '../db/schema.ts';
+import { auditLogs, documents, drivers, maintenanceSchedules, notifications, vehicles } from '../db/schema.ts';
 import { broadcastToOrganization } from './ws.ts';
 
 export async function recordAuditLog(params: {
@@ -188,6 +188,38 @@ export async function runAutomatedComplianceScan(organizationId: string) {
         });
         if (n) createdCount++;
       }
+    }
+
+    const expiringDocs = await db
+      .select({
+        id: documents.id,
+        fileName: documents.fileName,
+        entityType: documents.entityType,
+        expiryDate: documents.expiryDate,
+      })
+      .from(documents)
+      .where(
+        and(
+          eq(documents.organizationId, organizationId),
+          isNotNull(documents.expiryDate),
+          lte(documents.expiryDate, in30Days)
+        )
+      );
+
+    for (const doc of expiringDocs) {
+      if (!doc.expiryDate) continue;
+      const isExpired = doc.expiryDate <= todayStr;
+      const n = await createNotificationIfNew({
+        organizationId,
+        category: 'COMPLIANCE',
+        severity: isExpired ? 'CRITICAL' : 'WARNING',
+        title: `Document ${isExpired ? 'Expired' : 'Expiring Soon'}: ${doc.fileName}`,
+        message: `${doc.entityType} document "${doc.fileName}" ${isExpired ? 'expired on' : 'expires on'} ${doc.expiryDate}.`,
+        dedupKey: `doc_${doc.id}_${doc.expiryDate}`,
+        entityType: 'DOCUMENT',
+        entityId: doc.id,
+      });
+      if (n) createdCount++;
     }
   } catch (error) {
     console.error('Automated compliance scan failed:', error);

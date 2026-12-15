@@ -14,6 +14,7 @@ import {
 import { useAuth } from '../context/AuthContext.tsx';
 import { ROLE_LABELS, type RoleKey } from '../shared/rbac.ts';
 import { Button, FieldLabel, GlassCard, Input, MaasaiDivider, SelectInput } from '../components/ui/primitives.tsx';
+import { FleetCoreLogo } from '../components/FleetCoreLogo.tsx';
 
 export function LoginPage({ mode = 'login' }: { mode?: 'login' | 'register' | 'recover' }) {
   const {
@@ -25,20 +26,38 @@ export function LoginPage({ mode = 'login' }: { mode?: 'login' | 'register' | 'r
     startDemoSession,
   } = useAuth();
   const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
+  const paramInvite = (searchParams.get('invite') || searchParams.get('code') || '').trim();
+  const paramEmail = (searchParams.get('email') || '').trim();
+  const paramResetCode = (searchParams.get('code') || '').trim();
 
   const [busy, setBusy] = useState(false);
   const [fullName, setFullName] = useState('');
-  const [email, setEmail] = useState('');
+  const [email, setEmail] = useState(paramEmail);
   const [password, setPassword] = useState('');
-  const [inviteCode, setInviteCode] = useState('');
+  const [inviteCode, setInviteCode] = useState(paramInvite);
   const [showPassword, setShowPassword] = useState(false);
 
   // Password recovery state
-  const [recoveryStep, setRecoveryStep] = useState<'request' | 'confirm'>('request');
-  const [recoveryEmail, setRecoveryEmail] = useState('');
-  const [recoveryCode, setRecoveryCode] = useState('');
+  const [recoveryStep, setRecoveryStep] = useState<'request' | 'confirm'>(
+    mode === 'recover' && paramResetCode ? 'confirm' : 'request',
+  );
+  const [recoveryEmail, setRecoveryEmail] = useState(paramEmail);
+  const [recoveryCode, setRecoveryCode] = useState(paramResetCode);
   const [newPassword, setNewPassword] = useState('');
   const [recoveryMessage, setRecoveryMessage] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (paramInvite) setInviteCode(paramInvite);
+    if (paramEmail) {
+      setEmail(paramEmail);
+      setRecoveryEmail(paramEmail);
+    }
+    if (mode === 'recover' && paramResetCode) {
+      setRecoveryCode(paramResetCode);
+      setRecoveryStep('confirm');
+    }
+  }, [mode, paramEmail, paramInvite, paramResetCode]);
 
   const routeAfterAuth = (orgs: { id: string }[]) => {
     if (orgs.length === 0) navigate('/onboarding');
@@ -137,8 +156,8 @@ export function LoginPage({ mode = 'login' }: { mode?: 'login' | 'register' | 'r
     <div className="min-h-screen kenya-ambient-bg flex flex-col justify-center items-center p-6 text-slate-100">
       <div className="w-full max-w-md">
         <div className="mb-6 text-center">
-          <Link to="/" className="text-2xl font-extrabold font-display text-white">
-            FleetCore
+          <Link to="/" className="inline-flex items-center justify-center" aria-label="FleetCore Home">
+            <FleetCoreLogo size="xl" orientation="vertical" />
           </Link>
           <p className="text-sm text-slate-300 mt-1">
             {mode === 'register'
@@ -436,13 +455,16 @@ export function OnboardingPage() {
   const { user, activeOrg, signInWithGoogle, acceptInvitation, apiFetch, refreshSession } = useAuth();
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
-  const requestedMode = searchParams.get('mode') === 'invite' ? 'invite' : 'create';
+  const paramInviteCode = (searchParams.get('code') || searchParams.get('invite') || '').trim();
+  const requestedMode =
+    searchParams.get('mode') === 'invite' || Boolean(paramInviteCode) ? 'invite' : 'create';
   const [onboardingMode, setOnboardingMode] = useState<'create' | 'invite'>(requestedMode);
-  const [inviteCode, setInviteCode] = useState('');
+  const [inviteCode, setInviteCode] = useState(paramInviteCode);
 
   useEffect(() => {
     setOnboardingMode(requestedMode);
-  }, [requestedMode]);
+    if (paramInviteCode) setInviteCode(paramInviteCode);
+  }, [paramInviteCode, requestedMode]);
 
   const [name, setName] = useState('');
   const [industry, setIndustry] = useState('Logistics & Freight');
@@ -507,10 +529,10 @@ export function OnboardingPage() {
       <div className="max-w-xl mx-auto">
         <div className="mb-6 flex items-center justify-between">
           <div>
-            <Link to="/" className="text-xl font-extrabold font-display text-white">
-              FleetCore
+            <Link to="/" className="inline-flex items-center" aria-label="FleetCore Home">
+              <FleetCoreLogo size="md" />
             </Link>
-            <h1 className="text-2xl font-bold text-white mt-2">Workspace Onboarding</h1>
+            <h1 className="text-2xl font-bold text-white mt-3">Workspace Onboarding</h1>
             <p className="text-sm text-slate-300 mt-1">
               Create a new organization tenant or join an existing team with an invitation code.
             </p>

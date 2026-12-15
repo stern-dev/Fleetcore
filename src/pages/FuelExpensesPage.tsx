@@ -19,6 +19,7 @@ import { invalidateFleetOdometerQueries } from '../lib/fleetSync.ts';
 import { ReceiptAttachmentInput, ReceiptAttachmentViewer } from '../components/ReceiptAttachmentInput.tsx';
 import { ReceiptPreviewModal } from '../components/ReceiptPreviewModal.tsx';
 import { QueryErrorBanner } from '../components/ErrorBoundary.tsx';
+import { PaginationBar, type PaginationMeta } from '../components/PaginationBar.tsx';
 import {
   Button,
   EmptyState,
@@ -34,15 +35,17 @@ export function FuelExpensesPage() {
   const { activeOrg, apiFetch, can } = useAuth();
   const location = useLocation();
   const qc = useQueryClient();
-  const [tab, setTab] = useState<'fuel' | 'expenses'>(() =>
+  const [tab, setTab] = useState<'fuel' | 'expenses' | 'reconciliation'>(() =>
     location.pathname.endsWith('/expenses') ? 'expenses' : 'fuel'
   );
+  const [fuelPage, setFuelPage] = useState(1);
+  const [expensePage, setExpensePage] = useState(1);
 
   useEffect(() => {
     if (location.pathname.endsWith('/expenses')) {
       setTab('expenses');
     } else if (location.pathname.endsWith('/fuel')) {
-      setTab('fuel');
+      setTab((prev) => (prev === 'reconciliation' ? 'reconciliation' : 'fuel'));
     }
   }, [location.pathname]);
   const [fuelModal, setFuelModal] = useState(false);
@@ -80,18 +83,74 @@ export function FuelExpensesPage() {
   const [eReceiptUrl, setEReceiptUrl] = useState<string | null>(null);
 
   const fuelQuery = useQuery({
-    queryKey: ['fuel-logs', activeOrg?.id],
-    queryFn: () => apiFetch<{ transactions: any[] }>('/fuel'),
+    queryKey: ['fuel-logs', activeOrg?.id, fuelPage],
+    queryFn: () =>
+      apiFetch<{ transactions: any[]; pagination?: PaginationMeta }>(
+        `/fuel?page=${fuelPage}&limit=25`
+      ),
     enabled: Boolean(activeOrg?.id) && can('fuel:read'),
   });
   const fuelData = fuelQuery.data;
 
   const expQuery = useQuery({
-    queryKey: ['expenses-list', activeOrg?.id],
-    queryFn: () => apiFetch<{ expenses: any[] }>('/expenses'),
+    queryKey: ['expenses-list', activeOrg?.id, expensePage],
+    queryFn: () =>
+      apiFetch<{ expenses: any[]; pagination?: PaginationMeta }>(
+        `/expenses?page=${expensePage}&limit=25`
+      ),
     enabled: Boolean(activeOrg?.id) && can('expenses:read'),
   });
   const expData = expQuery.data;
+
+  const reconQuery = useQuery({
+    queryKey: ['fuel-reconciliation', activeOrg?.id],
+    queryFn: () =>
+      apiFetch<{
+        alerts: Array<{
+          id: string;
+          vehicleId: string;
+          vehicleReg: string;
+          vehicleModel: string;
+          alertType: string;
+          severity: string;
+          status: string;
+          title: string;
+          message: string;
+          createdAt: string;
+        }>;
+        summary: {
+          openTheftAlerts: number;
+          openUnloggedRefills: number;
+          flaggedReceipts: number;
+        };
+        vehicleComparisons: Array<{
+          vehicleId: string;
+          registrationNumber: string;
+          makeModel: string;
+          currentFuelLevelPct: number | null;
+          avgCanKmPerL: number | null;
+          avgSlipKmPerL: number | null;
+          variancePct: number | null;
+          receiptCount: number;
+          openAlerts: number;
+        }>;
+      }>('/telematics/fuel-reconciliation'),
+    enabled: Boolean(activeOrg?.id) && can('fuel:read'),
+  });
+
+  const updateReconAlert = useMutation({
+    mutationFn: ({ alertId, status }: { alertId: string; status: 'ACKNOWLEDGED' | 'RESOLVED' }) =>
+      apiFetch(`/telematics/alerts/${alertId}/status`, {
+        method: 'POST',
+        body: JSON.stringify({ status }),
+      }),
+    onSuccess: () => {
+      toast.success('Reconciliation alert status updated');
+      qc.invalidateQueries({ queryKey: ['fuel-reconciliation'] });
+      qc.invalidateQueries({ queryKey: ['telematics-fleet'] });
+    },
+    onError: (err: Error) => toast.error(err.message),
+  });
 
   const { data: vehData } = useQuery({
     queryKey: ['vehicles-fe', activeOrg?.id],
@@ -316,7 +375,7 @@ export function FuelExpensesPage() {
       />
 
       {/* Segmented Switch */}
-      <div className="flex items-center gap-1 p-1 bg-white/[0.05] border border-white/12 rounded-xl w-fit">
+      <div className="flex flex-wrap items-center gap-1 p-1 bg-white/[0.05] border border-white/12 rounded-xl w-fit">
         <button
           onClick={() => setTab('fuel')}
           className={`px-4 py-1.5 rounded-lg text-xs font-semibold cursor-pointer transition-colors ${
@@ -325,7 +384,7 @@ export function FuelExpensesPage() {
               : 'text-slate-300 hover:text-white'
           }`}
         >
-          Fuel Transactions ({fuelRows.length})
+          Fuel Transactions ({fuelData?.pagination?.total ?? fuelRows.length})
         </button>
         <button
           onClick={() => setTab('expenses')}
@@ -335,7 +394,20 @@ export function FuelExpensesPage() {
               : 'text-slate-300 hover:text-white'
           }`}
         >
-          Operational Expenses ({expenseRows.length})
+          Operational Expenses ({expData?.pagination?.total ?? expenseRows.length})
+        </button>
+        <button
+          onClick={() => setTab('reconciliation')}
+          className={`px-4 py-1.5 rounded-lg text-xs font-semibold cursor-pointer transition-colors ${
+            tab === 'reconciliation'
+              ? 'bg-gradient-to-r from-[#006B3F] to-[#059669] text-white'
+              : 'text-slate-300 hover:text-white'
+          }`}
+        >
+          CAN Fuel Reconciliation (
+          {(reconQuery.data?.summary.openTheftAlerts ?? 0) +
+            (reconQuery.data?.summary.openUnloggedRefills ?? 0)}
+          )
         </button>
       </div>
 
@@ -435,9 +507,11 @@ export function FuelExpensesPage() {
                 </tbody>
               </table>
             </div>
+            <PaginationBar pagination={fuelData?.pagination} onPageChange={setFuelPage} itemLabel="fuel logs" />
           </GlassCard>
         )
-      ) : expenseRows.length === 0 ? (
+      ) : tab === 'expenses' ? (
+        expenseRows.length === 0 ? (
         <EmptyState icon={Receipt} title="No expenses logged" description="Submit tolls, allowances, insurance, and repair invoices for financial review." />
       ) : (
         <GlassCard className="p-0 overflow-hidden">
@@ -520,7 +594,158 @@ export function FuelExpensesPage() {
               </tbody>
             </table>
           </div>
+          <PaginationBar pagination={expData?.pagination} onPageChange={setExpensePage} itemLabel="expenses" />
         </GlassCard>
+      )
+      ) : (
+        <div className="space-y-5">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+            <GlassCard>
+              <div className="text-xs text-slate-400">Suspected Fuel Theft Alerts</div>
+              <div className="text-2xl font-bold font-mono-tabular text-rose-400 mt-1">
+                {reconQuery.data?.summary.openTheftAlerts ?? 0}
+              </div>
+              <div className="text-[11px] text-slate-400 mt-1">CAN tank drops &ge;12% without distance</div>
+            </GlassCard>
+            <GlassCard>
+              <div className="text-xs text-slate-400">Unlogged Tank Refills</div>
+              <div className="text-2xl font-bold font-mono-tabular text-amber-300 mt-1">
+                {reconQuery.data?.summary.openUnloggedRefills ?? 0}
+              </div>
+              <div className="text-[11px] text-slate-400 mt-1">Tank rises &ge;15% without matching slip</div>
+            </GlassCard>
+            <GlassCard>
+              <div className="text-xs text-slate-400">Flagged Fuel Slips</div>
+              <div className="text-2xl font-bold font-mono-tabular text-white mt-1">
+                {reconQuery.data?.summary.flaggedReceipts ?? 0}
+              </div>
+              <div className="text-[11px] text-slate-400 mt-1">Above {activeOrg?.fuelAnomalyThresholdPct ?? 25}% variance threshold</div>
+            </GlassCard>
+          </div>
+
+          <GlassCard className="p-0 overflow-hidden">
+            <div className="p-4 border-b border-white/10">
+              <h2 className="text-sm font-bold text-white">CAN Fuel Theft &amp; Unlogged Refill Alerts</h2>
+              <p className="text-xs text-slate-400 mt-0.5">
+                Cross-checked automatically against submitted fuel receipts within &plusmn;6 hours.
+              </p>
+            </div>
+            {(reconQuery.data?.alerts || []).length === 0 ? (
+              <div className="p-6 text-xs text-slate-400">No CAN fuel anomalies or unlogged refills detected.</div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead>
+                    <tr className="border-b border-white/10 bg-white/[0.04] text-slate-300">
+                      <th className="py-2.5 px-4 font-semibold">Vehicle</th>
+                      <th className="py-2.5 px-4 font-semibold">Event</th>
+                      <th className="py-2.5 px-4 font-semibold">Details</th>
+                      <th className="py-2.5 px-4 font-semibold">Status</th>
+                      <th className="py-2.5 px-4 font-semibold text-right">Action</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {(reconQuery.data?.alerts || []).map((al) => (
+                      <tr key={al.id} className="border-b border-white/10 hover:bg-white/[0.04]">
+                        <td className="py-3 px-4 font-mono-tabular">
+                          <div className="font-bold text-emerald-400">{al.vehicleReg}</div>
+                          <div className="text-slate-400">{al.vehicleModel}</div>
+                        </td>
+                        <td className="py-3 px-4">
+                          <div className={`font-semibold ${al.severity === 'CRITICAL' ? 'text-rose-400' : 'text-amber-300'}`}>
+                            {al.title}
+                          </div>
+                          <div className="font-mono-tabular text-[11px] text-slate-400">
+                            {new Date(al.createdAt).toLocaleString()}
+                          </div>
+                        </td>
+                        <td className="py-3 px-4 text-slate-300 max-w-md">{al.message}</td>
+                        <td className="py-3 px-4"><StatusText status={al.status} /></td>
+                        <td className="py-3 px-4 text-right whitespace-nowrap">
+                          {can('maintenance:write') && al.status !== 'RESOLVED' && (
+                            <div className="inline-flex items-center gap-1.5">
+                              {al.status === 'ACTIVE' && (
+                                <Button
+                                  size="sm"
+                                  variant="outline"
+                                  disabled={updateReconAlert.isPending}
+                                  onClick={() => updateReconAlert.mutate({ alertId: al.id, status: 'ACKNOWLEDGED' })}
+                                >
+                                  Acknowledge
+                                </Button>
+                              )}
+                              <Button
+                                size="sm"
+                                variant="emerald"
+                                disabled={updateReconAlert.isPending}
+                                onClick={() => updateReconAlert.mutate({ alertId: al.id, status: 'RESOLVED' })}
+                              >
+                                Resolve
+                              </Button>
+                            </div>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </GlassCard>
+
+          <GlassCard className="p-0 overflow-hidden">
+            <div className="p-4 border-b border-white/10">
+              <h2 className="text-sm font-bold text-white">CAN Economy vs Fuel Slip Reconciliation</h2>
+            </div>
+            {(reconQuery.data?.vehicleComparisons || []).length === 0 ? (
+              <div className="p-6 text-xs text-slate-400">No paired CAN telemetry and fuel receipt samples yet.</div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead>
+                    <tr className="border-b border-white/10 bg-white/[0.04] text-slate-300">
+                      <th className="py-2.5 px-4 font-semibold">Vehicle</th>
+                      <th className="py-2.5 px-4 font-semibold text-right">Tank %</th>
+                      <th className="py-2.5 px-4 font-semibold text-right">CAN Avg km/L</th>
+                      <th className="py-2.5 px-4 font-semibold text-right">Receipt Avg km/L</th>
+                      <th className="py-2.5 px-4 font-semibold text-right">Variance</th>
+                      <th className="py-2.5 px-4 font-semibold text-right">Open Alerts</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {(reconQuery.data?.vehicleComparisons || []).map((vc) => (
+                      <tr key={vc.vehicleId} className="border-b border-white/10 hover:bg-white/[0.04] font-mono-tabular">
+                        <td className="py-2.5 px-4 font-sans">
+                          <span className="font-mono-tabular font-bold text-emerald-400">{vc.registrationNumber}</span>
+                          <span className="text-slate-400"> · {vc.makeModel}</span>
+                        </td>
+                        <td className="py-2.5 px-4 text-right text-slate-200">
+                          {vc.currentFuelLevelPct !== null ? `${vc.currentFuelLevelPct.toFixed(1)}%` : '—'}
+                        </td>
+                        <td className="py-2.5 px-4 text-right text-sky-300">
+                          {vc.avgCanKmPerL !== null ? `${vc.avgCanKmPerL} km/L` : '—'}
+                        </td>
+                        <td className="py-2.5 px-4 text-right text-white">
+                          {vc.avgSlipKmPerL !== null ? `${vc.avgSlipKmPerL} km/L` : '—'}
+                        </td>
+                        <td
+                          className={`py-2.5 px-4 text-right font-semibold ${
+                            vc.variancePct !== null && Math.abs(vc.variancePct) >= 15
+                              ? 'text-rose-400'
+                              : 'text-emerald-400'
+                          }`}
+                        >
+                          {vc.variancePct !== null ? `${vc.variancePct > 0 ? '+' : ''}${vc.variancePct}%` : '—'}
+                        </td>
+                        <td className="py-2.5 px-4 text-right text-slate-200">{vc.openAlerts}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </GlassCard>
+        </div>
       )}
 
       {/* Log Fuel Modal */}

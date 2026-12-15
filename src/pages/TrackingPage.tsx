@@ -26,6 +26,7 @@ import {
   type TelematicsSampleRecord,
 } from '../components/TelematicsComponents.tsx';
 import type { SimulatedFaultScenario } from '../shared/obd2.ts';
+import { TripRouteReplay } from '../components/TripRouteReplay.tsx';
 import { useAuth } from '../context/AuthContext.tsx';
 import { useCardNavigate } from '../lib/navigation.ts';
 import {
@@ -59,7 +60,7 @@ const EMPTY_TRACKING_GEOFENCES: TrackingGeofence[] = [];
 const EMPTY_TRACKING_LOCATIONS: TrackingLocationPing[] = [];
 
 export function TrackingPage() {
-  const { activeOrg, apiFetch, can } = useAuth();
+  const { activeOrg, apiFetch, can, token } = useAuth();
   const cardNavigate = useCardNavigate();
   const qc = useQueryClient();
 
@@ -74,8 +75,10 @@ export function TrackingPage() {
   const [streaming, setStreaming] = useState(false);
   const [canStreaming, setCanStreaming] = useState(false);
   const [canFaultScenario, setCanFaultScenario] = useState<SimulatedFaultScenario>('NONE');
+  const [customCanFrameHex, setCustomCanFrameHex] = useState('');
   const [canTab, setCanTab] = useState<'gauges' | 'alerts' | 'elm327'>('gauges');
   const [selectedTelemetryVehicleId, setSelectedTelemetryVehicleId] = useState('');
+  const [replayTripId, setReplayTripId] = useState('');
   const [showTraffic, setShowTraffic] = useState(false);
   const [statusFilter, setStatusFilter] = useState<VehicleStatusFilter>('ALL');
 
@@ -137,6 +140,14 @@ export function TrackingPage() {
     enabled: Boolean(activeOrg?.id && activeTelemetryVehicleId),
   });
 
+  const { data: replayTripsData } = useQuery({
+    queryKey: ['tracking-replay-trips', activeOrg?.id],
+    queryFn: () => apiFetch<{ trips: any[] }>('/trips?limit=25'),
+    enabled: Boolean(activeOrg?.id) && can('trips:read'),
+  });
+  const replayTrips = replayTripsData?.trips || [];
+  const activeReplayTripId = replayTripId || replayTrips[0]?.id || '';
+
   const statusCounts = useMemo(() => computeStatusCounts(vehicles), [vehicles]);
   const filteredVehicles = useMemo(
     () => filterTrackingVehicles(vehicles, statusFilter),
@@ -196,11 +207,13 @@ export function TrackingPage() {
     [filteredVehicles, geofences]
   );
 
-  // Real WebSocket room subscription
+  // Real WebSocket room subscription (authenticated)
   useEffect(() => {
-    if (!activeOrg?.id) return;
+    if (!activeOrg?.id || !token) return;
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const ws = new WebSocket(`${protocol}//${window.location.host}/ws?organizationId=${activeOrg.id}`);
+    const ws = new WebSocket(
+      `${protocol}//${window.location.host}/ws?organizationId=${encodeURIComponent(activeOrg.id)}&token=${encodeURIComponent(token)}`
+    );
 
     ws.onopen = () => setWsConnected(true);
     ws.onclose = () => setWsConnected(false);
@@ -209,6 +222,14 @@ export function TrackingPage() {
         const msg = JSON.parse(event.data);
         if (msg.type === 'location:updated' || msg.type === 'trip:updated') {
           qc.invalidateQueries({ queryKey: ['tracking-fleet', activeOrg.id] });
+        } else if (msg.type === 'geofence:breach') {
+          qc.invalidateQueries({ queryKey: ['tracking-fleet', activeOrg.id] });
+          qc.invalidateQueries({ queryKey: ['notifications-badge'] });
+          if (msg.payload?.geofenceName) {
+            toast.info(
+              `${msg.payload.registrationNumber || 'Vehicle'} ${msg.payload.event === 'ENTRY' ? 'entered' : 'exited'} ${msg.payload.geofenceName}`
+            );
+          }
         } else if (msg.type === 'telematics:frame') {
           qc.invalidateQueries({ queryKey: ['tracking-fleet', activeOrg.id] });
           qc.invalidateQueries({ queryKey: ['telematics-fleet', activeOrg.id] });
@@ -233,7 +254,7 @@ export function TrackingPage() {
     };
 
     return () => ws.close();
-  }, [activeOrg?.id, qc]);
+  }, [activeOrg?.id, token, qc]);
 
   // Initialize Leaflet map once with dedicated traffic pane below markers
   useEffect(() => {
@@ -395,12 +416,15 @@ export function TrackingPage() {
         body: JSON.stringify({
           vehicleId: activeTelemetryVehicleId || undefined,
           injectFault: canFaultScenario,
+          customFrameHex: customCanFrameHex.trim() || undefined,
+          applyCustomPidRules: true,
         }),
       }),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ['telematics-fleet', activeOrg?.id] });
       qc.invalidateQueries({ queryKey: ['telematics-vehicle', activeTelemetryVehicleId] });
       qc.invalidateQueries({ queryKey: ['tracking-fleet', activeOrg?.id] });
+      qc.invalidateQueries({ queryKey: ['telematics-pid-mappings', activeOrg?.id] });
       if (canFaultScenario !== 'NONE') {
         setCanFaultScenario('NONE');
       }
@@ -819,6 +843,45 @@ export function TrackingPage() {
 
         {canTab === 'gauges' && (
           <div className="space-y-4">
+            {can('tracking:write') && (
+              <div className="p-3 rounded-xl bg-white/[0.03] border border-white/10 flex flex-col lg:flex-row lg:items-center justify-between gap-2.5 text-xs">
+                <div className="flex items-center gap-2 shrink-0">
+                  <Cpu className="w-3.5 h-3.5 text-emerald-400" />
+                  <span className="font-semibold text-white">Sandbox Custom CAN Frame Injection:</span>
+                </div>
+                <div className="flex flex-wrap items-center gap-2 flex-1">
+                  <Input
+                    className="h-8 font-mono-tabular text-xs flex-1 min-w-[220px]"
+                    value={customCanFrameHex}
+                    onChange={(e) => setCustomCanFrameHex(e.target.value)}
+                    placeholder="Optional override e.g. 18FEF200#4001FFFFFFFFFFFF | 3B4#0000834800000000"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setCustomCanFrameHex('18FEF200#4001FFFFFFFFFFFF | 18FEC100#80D02B02FFFFFFFF')}
+                    className="text-[11px] font-mono-tabular text-emerald-300 hover:underline cursor-pointer whitespace-nowrap"
+                  >
+                    J1939 Sample
+                  </button>
+                  {customCanFrameHex && (
+                    <button
+                      type="button"
+                      onClick={() => setCustomCanFrameHex('')}
+                      className="text-[11px] text-slate-400 hover:text-white cursor-pointer whitespace-nowrap"
+                    >
+                      Clear
+                    </button>
+                  )}
+                  <Link
+                    to="/app/gateways?tab=pids"
+                    className="text-[11px] font-medium text-sky-300 hover:underline whitespace-nowrap"
+                  >
+                    Manage CAN PID Rules
+                  </Link>
+                </div>
+              </div>
+            )}
+
             <CanTelemetryGaugesGrid
               vehicle={
                 selectedVehicleTelematics?.vehicle ||
@@ -860,6 +923,30 @@ export function TrackingPage() {
           />
         )}
       </GlassCard>
+
+      {replayTrips.length > 0 && (
+        <div className="space-y-3">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <div className="text-xs text-slate-300 font-medium">
+              Select Dispatch Trip for Historical GPS &amp; CAN Replay
+            </div>
+            <div className="w-full sm:w-80">
+              <SelectInput
+                value={activeReplayTripId}
+                onChange={(e) => setReplayTripId(e.target.value)}
+                aria-label="Select trip for route replay"
+              >
+                {replayTrips.map((t: any) => (
+                  <option key={t.id} value={t.id}>
+                    {t.tripCode} · {t.departureLocation} → {t.destination} ({t.status})
+                  </option>
+                ))}
+              </SelectInput>
+            </div>
+          </div>
+          {activeReplayTripId && <TripRouteReplay tripId={activeReplayTripId} compact />}
+        </div>
+      )}
 
       <Modal open={manualOpen} onOpenChange={setManualOpen} title="Submit Manual Location Update">
         <form

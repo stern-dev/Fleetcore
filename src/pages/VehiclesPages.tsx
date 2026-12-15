@@ -24,6 +24,7 @@ import {
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext.tsx';
 import { formatMoney } from '../shared/rbac.ts';
+import type { OrganizationUsageSummary } from '../shared/planQuotas.ts';
 import {
   findCatalogEntry,
   getCatalogModelsForMake,
@@ -98,7 +99,11 @@ export function VehiclesListPage() {
   const { data, isLoading, error, refetch } = useQuery({
     queryKey: ['vehicles', activeOrg?.id, search, statusFilter, sortBy, page],
     queryFn: () =>
-      apiFetch<{ vehicles: any[]; pagination: { page: number; totalPages: number; total: number } }>(
+      apiFetch<{
+        vehicles: any[];
+        pagination: { page: number; totalPages: number; total: number };
+        usage?: OrganizationUsageSummary;
+      }>(
         `/vehicles?search=${encodeURIComponent(search)}&status=${encodeURIComponent(statusFilter)}&sortBy=${sortBy}&page=${page}&limit=12`
       ),
     enabled: Boolean(activeOrg?.id),
@@ -186,6 +191,7 @@ export function VehiclesListPage() {
       );
       qc.invalidateQueries({ queryKey: ['vehicles'] });
       qc.invalidateQueries({ queryKey: ['vehicle-catalog'] });
+      qc.invalidateQueries({ queryKey: ['billing-overview'] });
       setCreateOpen(false);
       setSearchParams({});
       setCustomMakeMode(false);
@@ -213,6 +219,8 @@ export function VehiclesListPage() {
   };
 
   const vehicles = data?.vehicles || [];
+  const vehicleUsage = data?.usage && !data.usage.vehicles.unlimited ? data.usage : null;
+  const vehicleQuotaExceeded = Boolean(vehicleUsage && vehicleUsage.vehicles.status === 'EXCEEDED');
 
   return (
     <div className="space-y-5">
@@ -231,13 +239,41 @@ export function VehiclesListPage() {
             </Button>
           )}
           {can('vehicles:write') && (
-            <Button variant="emerald" size="sm" onClick={() => setCreateOpen(true)}>
+            <Button
+              variant="emerald"
+              size="sm"
+              disabled={vehicleQuotaExceeded}
+              onClick={() => setCreateOpen(true)}
+            >
               <Plus className="w-3.5 h-3.5" />
-              <span>Register Vehicle</span>
+              <span>{vehicleQuotaExceeded ? 'Vehicle Limit Reached' : 'Register Vehicle'}</span>
             </Button>
           )}
         </div>
       </div>
+
+      {vehicleUsage && vehicleUsage.vehicles.status !== 'NOMINAL' && (
+        <GlassCard
+          className={`py-3 px-4 flex flex-wrap items-center justify-between gap-3 border text-xs ${
+            vehicleQuotaExceeded
+              ? 'border-rose-400/35 bg-rose-500/10'
+              : 'border-amber-400/35 bg-amber-500/10'
+          }`}
+        >
+          <div className="flex flex-wrap items-center gap-2">
+            <StatusText status={vehicleQuotaExceeded ? 'LIMIT REACHED' : 'NEAR_LIMIT'} />
+            <span className="text-slate-500">·</span>
+            <span className="text-slate-200 font-mono-tabular">
+              {vehicleUsage.vehicleCount} / {vehicleUsage.vehicleLimit} vehicles used on {vehicleUsage.planName}
+            </span>
+          </div>
+          <Link to="/app/billing">
+            <Button variant="outline" size="sm" className="whitespace-nowrap shrink-0">
+              Manage Plan
+            </Button>
+          </Link>
+        </GlassCard>
+      )}
 
       <QueryErrorBanner
         title="Unable to load vehicle registry"
@@ -582,7 +618,7 @@ export function VehicleDetailsPage() {
   const { id } = useParams();
   const navigate = useNavigate();
   const qc = useQueryClient();
-  const { activeOrg, apiFetch, can } = useAuth();
+  const { activeOrg, apiFetch, can, token } = useAuth();
   const [assignOpen, setAssignOpen] = useState(false);
   const [archiveOpen, setArchiveOpen] = useState(false);
   const [selectedDriverId, setSelectedDriverId] = useState('');
@@ -613,6 +649,30 @@ export function VehicleDetailsPage() {
         vehicle: TelemetryVehicleSnapshot;
         samples: TelematicsSampleRecord[];
         alerts: TelematicsAlertRecord[];
+        linkedDevice?: {
+          id: string;
+          externalDeviceId: string;
+          hardwareModel: string | null;
+          firmwareVersion: string | null;
+          lastSeenAt: string | null;
+          gatewayName: string | null;
+          gatewaySlug: string | null;
+          gatewayPreset: string | null;
+        } | null;
+        latestOtaJob?: {
+          id: string;
+          rolloutId: string;
+          rolloutName: string;
+          rolloutStatus: string;
+          vendor: string;
+          ring: string;
+          status: string;
+          previousVersion: string | null;
+          targetVersion: string;
+          reportedVersion: string | null;
+          errorMessage: string | null;
+          verifiedAt: string | null;
+        } | null;
         reconciliation: {
           avgCanEconomyKmPerL: number | null;
           avgFuelRateLph: number | null;
@@ -636,9 +696,11 @@ export function VehicleDetailsPage() {
   });
 
   useEffect(() => {
-    if (!activeOrg?.id || !id) return;
+    if (!activeOrg?.id || !id || !token) return;
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const ws = new WebSocket(`${protocol}//${window.location.host}/ws?organizationId=${activeOrg.id}`);
+    const ws = new WebSocket(
+      `${protocol}//${window.location.host}/ws?organizationId=${encodeURIComponent(activeOrg.id)}&token=${encodeURIComponent(token)}`
+    );
 
     ws.onopen = () => setWsConnected(true);
     ws.onclose = () => setWsConnected(false);
@@ -648,6 +710,8 @@ export function VehicleDetailsPage() {
         if (msg.type === 'telematics:frame' && msg.payload?.vehicleId === id) {
           qc.invalidateQueries({ queryKey: ['telematics-vehicle', id] });
           qc.invalidateQueries({ queryKey: ['vehicle-detail', activeOrg.id, id] });
+        } else if (msg.type === 'telematics:ota') {
+          qc.invalidateQueries({ queryKey: ['telematics-vehicle', id] });
         } else if (msg.type === 'telematics:alert' || msg.type === 'maintenance:created') {
           qc.invalidateQueries({ queryKey: ['telematics-vehicle', id] });
           qc.invalidateQueries({ queryKey: ['vehicle-detail', activeOrg.id, id] });
@@ -665,7 +729,7 @@ export function VehicleDetailsPage() {
     };
 
     return () => ws.close();
-  }, [activeOrg?.id, id, qc]);
+  }, [activeOrg?.id, id, token, qc]);
 
   const stepCanMutation = useMutation({
     mutationFn: () =>
@@ -1213,6 +1277,57 @@ export function VehicleDetailsPage() {
 
         {diagTab === 'gateway' && (
           <div className="space-y-4 text-xs">
+            {/* Firmware & OTA Status Widget */}
+            <div className="p-3.5 rounded-xl bg-white/[0.04] border border-white/10 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <div className="font-semibold text-white">Hardware Device Firmware &amp; OTA Status</div>
+                  {telematicsData?.linkedDevice ? (
+                    <div className="mt-1 flex flex-wrap items-center gap-2 font-mono-tabular text-slate-300">
+                      <span>IMEI {telematicsData.linkedDevice.externalDeviceId}</span>
+                      <span>·</span>
+                      <span>{telematicsData.linkedDevice.hardwareModel || telematicsData.linkedDevice.gatewayPreset || 'OBD-II Gateway'}</span>
+                      <span>·</span>
+                      <span className="text-emerald-300">
+                        FW {telematicsData.linkedDevice.firmwareVersion || 'Unreported'}
+                      </span>
+                    </div>
+                  ) : (
+                    <p className="text-slate-400 mt-0.5">
+                      No physical Teltonika or Queclink IMEI mapped to {v.registrationNumber} yet.
+                    </p>
+                  )}
+                </div>
+
+                <Link to="/app/telematics-gateways?tab=ota">
+                  <Button size="sm" variant="outline">
+                    <Cpu className="w-3.5 h-3.5" />
+                    <span>Manage Firmware OTA</span>
+                  </Button>
+                </Link>
+              </div>
+
+              {telematicsData?.latestOtaJob && (
+                <div className="pt-2.5 border-t border-white/10 flex flex-wrap items-center justify-between gap-2 font-mono-tabular">
+                  <div className="text-slate-200">
+                    <span>{telematicsData.latestOtaJob.rolloutName}</span>
+                    <span className="text-slate-400"> · </span>
+                    <span>
+                      {telematicsData.latestOtaJob.ring === 'CANARY' ? 'Canary Ring' : 'Fleet Batch'}
+                    </span>
+                    <span className="text-slate-400"> · Target </span>
+                    <span className="text-sky-300">{telematicsData.latestOtaJob.targetVersion}</span>
+                  </div>
+                  <StatusText status={telematicsData.latestOtaJob.status} />
+                </div>
+              )}
+              {telematicsData?.latestOtaJob?.errorMessage && (
+                <div className="text-[11px] text-rose-300">
+                  {telematicsData.latestOtaJob.errorMessage}
+                </div>
+              )}
+            </div>
+
             <div className="flex flex-wrap items-center justify-between gap-3 p-3.5 rounded-xl bg-white/[0.04] border border-white/10">
               <div className="space-y-1">
                 <div className="flex items-center gap-2 font-semibold text-white">
