@@ -1,4 +1,4 @@
-import React, { Suspense, lazy } from 'react';
+import React, { Suspense, useEffect, useState } from 'react';
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { Toaster } from 'sonner';
@@ -9,68 +9,104 @@ import { AppShell } from './components/AppShell.tsx';
 import { LandingPage } from './pages/LandingPage.tsx';
 import { LoginPage, OnboardingPage } from './pages/AuthPages.tsx';
 
-const DashboardPage = lazy(() =>
-  import('./pages/DashboardPage.tsx').then((m) => ({ default: m.DashboardPage }))
+import { lazyWithRetry } from './lib/lazyRetry.ts';
+
+const DashboardPage = lazyWithRetry(
+  () => import('./pages/DashboardPage.tsx').then((m) => ({ default: m.DashboardPage })),
+  'DashboardPage'
 );
-const VehiclesListPage = lazy(() =>
-  import('./pages/VehiclesPages.tsx').then((m) => ({ default: m.VehiclesListPage }))
+const VehiclesListPage = lazyWithRetry(
+  () => import('./pages/VehiclesPages.tsx').then((m) => ({ default: m.VehiclesListPage })),
+  'VehiclesListPage'
 );
-const VehicleDetailsPage = lazy(() =>
-  import('./pages/VehiclesPages.tsx').then((m) => ({ default: m.VehicleDetailsPage }))
+const VehicleDetailsPage = lazyWithRetry(
+  () => import('./pages/VehiclesPages.tsx').then((m) => ({ default: m.VehicleDetailsPage })),
+  'VehicleDetailsPage'
 );
-const DriversListPage = lazy(() =>
-  import('./pages/DriversPages.tsx').then((m) => ({ default: m.DriversListPage }))
+const DriversListPage = lazyWithRetry(
+  () => import('./pages/DriversPages.tsx').then((m) => ({ default: m.DriversListPage })),
+  'DriversListPage'
 );
-const DriverDetailsPage = lazy(() =>
-  import('./pages/DriversPages.tsx').then((m) => ({ default: m.DriverDetailsPage }))
+const DriverDetailsPage = lazyWithRetry(
+  () => import('./pages/DriversPages.tsx').then((m) => ({ default: m.DriverDetailsPage })),
+  'DriverDetailsPage'
 );
-const TripsListPage = lazy(() =>
-  import('./pages/TripsPages.tsx').then((m) => ({ default: m.TripsListPage }))
+const TripsListPage = lazyWithRetry(
+  () => import('./pages/TripsPages.tsx').then((m) => ({ default: m.TripsListPage })),
+  'TripsListPage'
 );
-const TripDetailsPage = lazy(() =>
-  import('./pages/TripsPages.tsx').then((m) => ({ default: m.TripDetailsPage }))
+const TripDetailsPage = lazyWithRetry(
+  () => import('./pages/TripsPages.tsx').then((m) => ({ default: m.TripDetailsPage })),
+  'TripDetailsPage'
 );
-const TrackingPage = lazy(() =>
-  import('./pages/TrackingPage.tsx').then((m) => ({ default: m.TrackingPage }))
+const RouteOptimizerPage = lazyWithRetry(
+  () => import('./pages/RouteOptimizerPage.tsx').then((m) => ({ default: m.RouteOptimizerPage })),
+  'RouteOptimizerPage'
 );
-const TelematicsGatewaysPage = lazy(() =>
-  import('./pages/TelematicsGatewaysPage.tsx').then((m) => ({ default: m.TelematicsGatewaysPage }))
+const TrackingPage = lazyWithRetry(
+  () => import('./pages/TrackingPage.tsx').then((m) => ({ default: m.TrackingPage })),
+  'TrackingPage'
 );
-const FuelExpensesPage = lazy(() =>
-  import('./pages/FuelExpensesPage.tsx').then((m) => ({ default: m.FuelExpensesPage }))
+const TelematicsGatewaysPage = lazyWithRetry(
+  () =>
+    import('./pages/TelematicsGatewaysPage.tsx').then((m) => ({
+      default: m.TelematicsGatewaysPage,
+    })),
+  'TelematicsGatewaysPage'
 );
-const MaintenancePage = lazy(() =>
-  import('./pages/MaintenanceInspectionsPage.tsx').then((m) => ({ default: m.MaintenancePage }))
+const FuelExpensesPage = lazyWithRetry(
+  () => import('./pages/FuelExpensesPage.tsx').then((m) => ({ default: m.FuelExpensesPage })),
+  'FuelExpensesPage'
 );
-const InspectionsPage = lazy(() =>
-  import('./pages/MaintenanceInspectionsPage.tsx').then((m) => ({ default: m.InspectionsPage }))
+const MaintenancePage = lazyWithRetry(
+  () =>
+    import('./pages/MaintenanceInspectionsPage.tsx').then((m) => ({ default: m.MaintenancePage })),
+  'MaintenancePage'
 );
-const ComplianceHubPage = lazy(() =>
-  import('./pages/ComplianceHubPage.tsx').then((m) => ({ default: m.ComplianceHubPage }))
+const InspectionsPage = lazyWithRetry(
+  () =>
+    import('./pages/MaintenanceInspectionsPage.tsx').then((m) => ({ default: m.InspectionsPage })),
+  'InspectionsPage'
 );
-const AnalyticsPage = lazy(() =>
-  import('./pages/AnalyticsReportsPage.tsx').then((m) => ({ default: m.AnalyticsPage }))
+const ComplianceHubPage = lazyWithRetry(
+  () => import('./pages/ComplianceHubPage.tsx').then((m) => ({ default: m.ComplianceHubPage })),
+  'ComplianceHubPage'
 );
-const ReportsDocumentsPage = lazy(() =>
-  import('./pages/AnalyticsReportsPage.tsx').then((m) => ({ default: m.ReportsDocumentsPage }))
+const AnalyticsPage = lazyWithRetry(
+  () => import('./pages/AnalyticsReportsPage.tsx').then((m) => ({ default: m.AnalyticsPage })),
+  'AnalyticsPage'
 );
-const NotificationsPage = lazy(() =>
-  import('./pages/AdminSettingsPages.tsx').then((m) => ({ default: m.NotificationsPage }))
+const ReportsDocumentsPage = lazyWithRetry(
+  () =>
+    import('./pages/AnalyticsReportsPage.tsx').then((m) => ({ default: m.ReportsDocumentsPage })),
+  'ReportsDocumentsPage'
 );
-const OrganizationSettingsPage = lazy(() =>
-  import('./pages/AdminSettingsPages.tsx').then((m) => ({ default: m.OrganizationSettingsPage }))
+const NotificationsPage = lazyWithRetry(
+  () => import('./pages/AdminSettingsPages.tsx').then((m) => ({ default: m.NotificationsPage })),
+  'NotificationsPage'
 );
-const BillingPage = lazy(() =>
-  import('./pages/AdminSettingsPages.tsx').then((m) => ({ default: m.BillingPage }))
+const OrganizationSettingsPage = lazyWithRetry(
+  () =>
+    import('./pages/AdminSettingsPages.tsx').then((m) => ({
+      default: m.OrganizationSettingsPage,
+    })),
+  'OrganizationSettingsPage'
 );
-const AuditLogsPage = lazy(() =>
-  import('./pages/AdminSettingsPages.tsx').then((m) => ({ default: m.AuditLogsPage }))
+const BillingPage = lazyWithRetry(
+  () => import('./pages/AdminSettingsPages.tsx').then((m) => ({ default: m.BillingPage })),
+  'BillingPage'
 );
-const SuperAdminPage = lazy(() =>
-  import('./pages/AdminSettingsPages.tsx').then((m) => ({ default: m.SuperAdminPage }))
+const AuditLogsPage = lazyWithRetry(
+  () => import('./pages/AdminSettingsPages.tsx').then((m) => ({ default: m.AuditLogsPage })),
+  'AuditLogsPage'
 );
-const DriverPortalPage = lazy(() =>
-  import('./pages/DriverPortalPage.tsx').then((m) => ({ default: m.DriverPortalPage }))
+const SuperAdminPage = lazyWithRetry(
+  () => import('./pages/AdminSettingsPages.tsx').then((m) => ({ default: m.SuperAdminPage })),
+  'SuperAdminPage'
+);
+const DriverPortalPage = lazyWithRetry(
+  () => import('./pages/DriverPortalPage.tsx').then((m) => ({ default: m.DriverPortalPage })),
+  'DriverPortalPage'
 );
 
 const queryClient = new QueryClient({
@@ -115,8 +151,43 @@ function RequireAuthenticated({ children }: { children: React.ReactNode }) {
 }
 
 export default function App() {
+  const [mapsQuotaExceeded, setMapsQuotaExceeded] = useState(false);
+
+  useEffect(() => {
+    const handleQuota = () => setMapsQuotaExceeded(true);
+    window.addEventListener('gmp-quota-exceeded', handleQuota);
+    return () => window.removeEventListener('gmp-quota-exceeded', handleQuota);
+  }, []);
+
   return (
     <AppErrorBoundary>
+      {mapsQuotaExceeded && (
+        <div
+          role="alert"
+          className="bg-amber-50 border-b border-amber-200 text-amber-900 px-4 py-2.5 text-xs md:text-sm text-center sticky top-0 z-50 shadow-sm flex items-center justify-center gap-3"
+        >
+          <span>
+            Google Maps Platform quota reached. If you are the app owner, visit{' '}
+            <a
+              href="https://developers.google.com/maps/ai/ai-studio?utm_campaign=gmp_mcp_codeassist_v1_aistudio#quota_exceeded_errors"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="underline font-semibold text-amber-950 hover:text-amber-800"
+            >
+              maps developer site
+            </a>{' '}
+            for instructions to update your account.
+          </span>
+          <button
+            type="button"
+            onClick={() => setMapsQuotaExceeded(false)}
+            className="text-amber-900/70 hover:text-amber-950 font-semibold text-xs underline shrink-0"
+            aria-label="Dismiss Google Maps quota notice"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
       <QueryClientProvider client={queryClient}>
         <AuthProvider>
           <OfflineSyncProvider>
@@ -154,6 +225,7 @@ export default function App() {
                     <Route path="drivers/:id" element={<DriverDetailsPage />} />
                     <Route path="trips" element={<TripsListPage />} />
                     <Route path="trips/:id" element={<TripDetailsPage />} />
+                    <Route path="route-optimizer" element={<RouteOptimizerPage />} />
                     <Route path="tracking" element={<TrackingPage />} />
                     <Route path="telematics-gateways" element={<TelematicsGatewaysPage />} />
                     <Route path="fuel" element={<FuelExpensesPage />} />

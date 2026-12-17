@@ -178,11 +178,28 @@ export function StatusText({ status }: { status?: string | null }) {
       'ACCEPTED',
       'COMPLIANT',
       'SENT',
+      'DISPATCHED',
+      'ON_TIME',
+      'ON TIME',
     ].includes(norm)
   ) {
     tone = 'text-emerald-400 font-semibold';
   } else if (
-    ['ON TRIP', 'ON_TRIP', 'IN_PROGRESS', 'ASSIGNED', 'TRIAL', 'PROCESSING', 'INITIATED', 'SKIPPED_DEMO', 'SKIPPED DEMO', 'DEMO LOGGED'].includes(norm)
+    [
+      'ON TRIP',
+      'ON_TRIP',
+      'IN_PROGRESS',
+      'ASSIGNED',
+      'TRIAL',
+      'PROCESSING',
+      'INITIATED',
+      'SKIPPED_DEMO',
+      'SKIPPED DEMO',
+      'DEMO LOGGED',
+      'SAVED',
+      'ARRIVED',
+      'EARLY',
+    ].includes(norm)
   ) {
     tone = 'text-sky-400 font-semibold';
   } else if (
@@ -205,6 +222,7 @@ export function StatusText({ status }: { status?: string | null }) {
       'CHANGES REQUESTED',
       'NOT_CONFIGURED',
       'NOT CONFIGURED',
+      'SKIPPED',
     ].includes(norm)
   ) {
     tone = 'text-amber-400 font-semibold';
@@ -226,6 +244,7 @@ export function StatusText({ status }: { status?: string | null }) {
       'EXCEEDED',
       'LIMIT REACHED',
       'MISSING',
+      'LATE',
     ].includes(norm)
   ) {
     tone = 'text-rose-400 font-semibold';

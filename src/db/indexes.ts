@@ -99,6 +99,30 @@ export const PERFORMANCE_INDEX_DEFINITIONS: PerformanceIndexDefinition[] = [
     columns: ['organization_id', 'dedup_key'],
     ddl: 'CREATE INDEX IF NOT EXISTS outbound_messages_org_dedup_idx ON outbound_messages (organization_id, dedup_key)',
   },
+  {
+    name: 'route_plans_org_status_created_idx',
+    table: 'route_plans',
+    columns: ['organization_id', 'status', 'created_at'],
+    ddl: 'CREATE INDEX IF NOT EXISTS route_plans_org_status_created_idx ON route_plans (organization_id, status, created_at DESC)',
+  },
+  {
+    name: 'route_plans_org_trip_idx',
+    table: 'route_plans',
+    columns: ['organization_id', 'trip_id'],
+    ddl: 'CREATE INDEX IF NOT EXISTS route_plans_org_trip_idx ON route_plans (organization_id, trip_id)',
+  },
+  {
+    name: 'route_plan_stops_org_plan_order_idx',
+    table: 'route_plan_stops',
+    columns: ['organization_id', 'route_plan_id', 'optimized_order'],
+    ddl: 'CREATE INDEX IF NOT EXISTS route_plan_stops_org_plan_order_idx ON route_plan_stops (organization_id, route_plan_id, optimized_order ASC)',
+  },
+  {
+    name: 'trip_stops_org_trip_seq_idx',
+    table: 'trip_stops',
+    columns: ['organization_id', 'trip_id', 'sequence_order'],
+    ddl: 'CREATE INDEX IF NOT EXISTS trip_stops_org_trip_seq_idx ON trip_stops (organization_id, trip_id, sequence_order ASC)',
+  },
 ];
 
 let ensuredPromise: Promise<{ ensured: number; errors: string[] }> | null = null;

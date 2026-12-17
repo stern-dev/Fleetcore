@@ -8,8 +8,10 @@ import {
   fuelTransactions,
   inspections,
   maintenanceRecords,
+  routePlans,
   tripLocations,
   trips,
+  tripStops,
   vehicleAssignments,
   vehicleCatalog,
   vehicles,
@@ -25,6 +27,13 @@ import {
 } from '../../shared/fleetIntegrity.ts';
 import { validateDispatchOverride } from '../../shared/compliance.ts';
 import { computePaginationMeta, slicePaginatedRows } from '../../shared/fleetIntelligence.ts';
+import {
+  canTransitionTripStop,
+  sanitizeStopText,
+  stripExpiredCoords,
+  TRIP_STOP_STATUSES,
+  type TripStopStatus,
+} from '../../shared/routeOptimization.ts';
 import { verifyTenantEntityRefs } from '../tenantGuards.ts';
 import { buildCatalogScopeKey } from '../../shared/vehicleCatalog.ts';
 import { ensureVehicleCatalogSeeded } from '../seed.ts';
@@ -862,12 +871,44 @@ operationsRouter.get(
         .where(and(...conditions))
         .orderBy(desc(trips.createdAt));
 
-      const mapped = rows.map((r) => ({
-        ...r.trip,
-        vehicleReg: r.vehicleReg,
-        vehicleName: r.vehicleName,
-        driverName: r.driverName,
-      }));
+      const stopSummaryByTrip: Record<string, { total: number; completed: number; nextStopLabel: string | null }> = {};
+      if (rows.length > 0) {
+        const tripIds = rows.map((r) => r.trip.id);
+        const allStops = await db
+          .select({
+            tripId: tripStops.tripId,
+            label: tripStops.label,
+            status: tripStops.status,
+            sequenceOrder: tripStops.sequenceOrder,
+          })
+          .from(tripStops)
+          .where(and(eq(tripStops.organizationId, orgId), inArray(tripStops.tripId, tripIds)))
+          .orderBy(asc(tripStops.sequenceOrder));
+
+        for (const s of allStops) {
+          const entry = stopSummaryByTrip[s.tripId] ?? { total: 0, completed: 0, nextStopLabel: null };
+          entry.total += 1;
+          if (s.status === 'COMPLETED' || s.status === 'SKIPPED') {
+            entry.completed += 1;
+          } else if (entry.nextStopLabel === null) {
+            entry.nextStopLabel = s.label;
+          }
+          stopSummaryByTrip[s.tripId] = entry;
+        }
+      }
+
+      const mapped = rows.map((r) => {
+        const summary = stopSummaryByTrip[r.trip.id];
+        return {
+          ...r.trip,
+          vehicleReg: r.vehicleReg,
+          vehicleName: r.vehicleName,
+          driverName: r.driverName,
+          stopCount: summary?.total ?? 0,
+          completedStopCount: summary?.completed ?? 0,
+          nextStopLabel: summary?.nextStopLabel ?? null,
+        };
+      });
 
       const hasPagination = req.query.page !== undefined || req.query.limit !== undefined;
       if (hasPagination) {
@@ -895,6 +936,9 @@ operationsRouter.get(
   requirePermission('trips:read'),
   async (req: AuthRequest, res) => {
     try {
+      if (!z.string().uuid().safeParse(req.params.id).success) {
+        return res.status(400).json({ error: 'Invalid trip identifier' });
+      }
       const orgId = req.orgContext!.organizationId;
       const [row] = await db
         .select({
@@ -910,7 +954,7 @@ operationsRouter.get(
 
       if (!row) return res.status(404).json({ error: 'Trip not found' });
 
-      const [locations, tripExpenses, tripFuel, tripInspections] = await Promise.all([
+      const [locations, tripExpenses, tripFuel, tripInspections, orderedStops, linkedPlans] = await Promise.all([
         db
           .select()
           .from(tripLocations)
@@ -928,13 +972,27 @@ operationsRouter.get(
           .select()
           .from(inspections)
           .where(and(eq(inspections.tripId, row.trip.id), eq(inspections.organizationId, orgId))),
+        db
+          .select()
+          .from(tripStops)
+          .where(and(eq(tripStops.tripId, row.trip.id), eq(tripStops.organizationId, orgId)))
+          .orderBy(asc(tripStops.sequenceOrder)),
+        db
+          .select({ id: routePlans.id, title: routePlans.title })
+          .from(routePlans)
+          .where(and(eq(routePlans.tripId, row.trip.id), eq(routePlans.organizationId, orgId)))
+          .limit(1),
       ]);
+
+      const stopsWithFreshCoords = orderedStops.map((s) => stripExpiredCoords(s));
 
       res.json({
         trip: row.trip,
         vehicle: row.vehicle,
         driver: row.driver,
         locations,
+        stops: stopsWithFreshCoords,
+        routePlan: linkedPlans[0] ?? null,
         expenses: tripExpenses,
         fuelTransactions: tripFuel,
         inspections: tripInspections,
@@ -1355,3 +1413,146 @@ operationsRouter.post(
     }
   }
 );
+
+const updateTripStopSchema = z.object({
+  status: z.enum(TRIP_STOP_STATUSES),
+  driverNotes: z.string().max(400).optional().nullable(),
+});
+
+operationsRouter.patch(
+  '/trips/:id/stops/:stopId',
+  requireAuth,
+  requireOrgContext,
+  async (req: AuthRequest, res) => {
+    const tripId = String(req.params.id || '');
+    const stopId = String(req.params.stopId || '');
+    if (!z.string().uuid().safeParse(tripId).success || !z.string().uuid().safeParse(stopId).success) {
+      return res.status(400).json({ error: 'Invalid trip or stop identifier' });
+    }
+
+    const canExecute = hasPermission(req.orgContext!.role, 'trips:execute', req.orgContext!.customPermissions);
+    const canApprove = hasPermission(req.orgContext!.role, 'trips:approve', req.orgContext!.customPermissions);
+    if (!canExecute && !canApprove) {
+      return res.status(403).json({ error: 'Forbidden: Missing permission to update trip stops' });
+    }
+
+    const parsed = updateTripStopSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: 'Invalid stop update payload', details: parsed.error.flatten() });
+    }
+
+    try {
+      const orgId = req.orgContext!.organizationId;
+      const [tripRow] = await db
+        .select()
+        .from(trips)
+        .where(and(eq(trips.id, tripId), eq(trips.organizationId, orgId)))
+        .limit(1);
+      if (!tripRow) return res.status(404).json({ error: 'Trip not found' });
+
+      if (req.orgContext!.role === 'DRIVER' && !canApprove) {
+        const [driverRow] = await db
+          .select({ id: drivers.id })
+          .from(drivers)
+          .where(and(eq(drivers.organizationId, orgId), eq(drivers.userId, req.authUser!.id)))
+          .limit(1);
+        if (!driverRow || tripRow.driverId !== driverRow.id) {
+          return res.status(403).json({ error: 'Forbidden: You can only update stops on trips assigned to you' });
+        }
+      }
+
+      if (['CANCELLED', 'REJECTED', 'REVIEWED'].includes(tripRow.status)) {
+        return res.status(400).json({ error: `Cannot update stops on a ${tripRow.status.toLowerCase()} trip` });
+      }
+
+      const [existingStop] = await db
+        .select()
+        .from(tripStops)
+        .where(
+          and(
+            eq(tripStops.id, stopId),
+            eq(tripStops.tripId, tripRow.id),
+            eq(tripStops.organizationId, orgId)
+          )
+        )
+        .limit(1);
+      if (!existingStop) return res.status(404).json({ error: 'Trip stop not found' });
+
+      const nextStatus = parsed.data.status as TripStopStatus;
+      if (!canTransitionTripStop(existingStop.status as TripStopStatus, nextStatus)) {
+        return res.status(400).json({
+          error: `Cannot transition stop from ${existingStop.status} to ${nextStatus}`,
+        });
+      }
+
+      const now = new Date();
+      const cleanedNotes =
+        parsed.data.driverNotes !== undefined
+          ? parsed.data.driverNotes
+            ? sanitizeStopText(parsed.data.driverNotes, 400)
+            : null
+          : existingStop.driverNotes;
+
+      const patch: Partial<typeof tripStops.$inferInsert> = {
+        status: nextStatus,
+        driverNotes: cleanedNotes,
+        updatedByUserId: req.authUser!.id,
+        updatedAt: now,
+      };
+      if (nextStatus === 'ARRIVED') {
+        patch.arrivedAt = existingStop.arrivedAt ?? now;
+      } else if (nextStatus === 'COMPLETED' || nextStatus === 'SKIPPED') {
+        patch.arrivedAt = existingStop.arrivedAt ?? now;
+        patch.completedAt = now;
+      } else if (nextStatus === 'PENDING') {
+        patch.arrivedAt = null;
+        patch.completedAt = null;
+      }
+
+      const [updated] = await db
+        .update(tripStops)
+        .set(patch)
+        .where(and(eq(tripStops.id, existingStop.id), eq(tripStops.organizationId, orgId)))
+        .returning();
+
+      const allTripStops = await db
+        .select({ status: tripStops.status, label: tripStops.label })
+        .from(tripStops)
+        .where(and(eq(tripStops.tripId, tripRow.id), eq(tripStops.organizationId, orgId)))
+        .orderBy(asc(tripStops.sequenceOrder));
+
+      const completedCount = allTripStops.filter((s) => s.status === 'COMPLETED' || s.status === 'SKIPPED').length;
+      const nextStop = allTripStops.find((s) => s.status === 'PENDING' || s.status === 'ARRIVED');
+
+      await recordAuditLog({
+        organizationId: orgId,
+        userId: req.authUser!.id,
+        actorEmail: req.authUser!.email,
+        action: 'TRIP_STOP_UPDATED',
+        entityType: 'TRIP',
+        entityId: tripRow.id,
+        previousValues: { stopId: existingStop.id, label: existingStop.label, status: existingStop.status },
+        newValues: { stopId: updated.id, label: updated.label, status: updated.status },
+        ipAddress: req.ip,
+      });
+
+      broadcastToOrganization(orgId, {
+        type: 'trip:updated',
+        payload: { ...tripRow, stopCount: allTripStops.length, completedStopCount: completedCount },
+      });
+
+      res.json({
+        stop: stripExpiredCoords(updated),
+        summary: {
+          stopCount: allTripStops.length,
+          completedStopCount: completedCount,
+          nextStopLabel: nextStop?.label ?? null,
+        },
+      });
+    } catch (error) {
+      console.error('Update trip stop failed:', error);
+      res.status(500).json({ error: 'Unable to update trip stop status' });
+    }
+  }
+);
+

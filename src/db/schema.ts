@@ -973,3 +973,109 @@ export const telematicsCanPidMappings = pgTable(
   ]
 );
 
+export const routePlans = pgTable(
+  'route_plans',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    organizationId: uuid('organization_id')
+      .notNull()
+      .references(() => organizations.id, { onDelete: 'cascade' }),
+    title: text('title').notNull(),
+    status: text('status').notNull().default('SAVED'), // 'SAVED' | 'DISPATCHED' | 'ARCHIVED'
+    vehicleId: uuid('vehicle_id').references(() => vehicles.id, { onDelete: 'set null' }),
+    driverId: uuid('driver_id').references(() => drivers.id, { onDelete: 'set null' }),
+    tripId: uuid('trip_id').references(() => trips.id, { onDelete: 'set null' }),
+    createdByUserId: integer('created_by_user_id').references(() => users.id, { onDelete: 'set null' }),
+    objective: text('objective').notNull().default('BALANCED'), // 'BALANCED' | 'FASTEST' | 'FUEL_SAVER'
+    regionScope: text('region_scope').notNull().default('KE'), // 'KE' | 'EA'
+    returnToDepot: boolean('return_to_depot').notNull().default(false),
+    tollPolicy: text('toll_policy').notNull().default('COMPARE'), // 'COMPARE' | 'ALLOW' | 'AVOID'
+    avoidHighways: boolean('avoid_highways').notNull().default(false),
+    avoidFerries: boolean('avoid_ferries').notNull().default(false),
+    plannedDepartureAt: timestamp('planned_departure_at'),
+    fuelEfficiencyKmPerL: numeric('fuel_efficiency_km_per_l', { precision: 8, scale: 2 }).notNull().default('7.50'),
+    fuelPricePerLitre: numeric('fuel_price_per_litre', { precision: 10, scale: 2 }).notNull().default('178.00'),
+    estimatedTollAllowance: numeric('estimated_toll_allowance', { precision: 10, scale: 2 }).notNull().default('0.00'),
+    selectedOptionKey: text('selected_option_key'),
+    aiBriefJson: jsonb('ai_brief_json'),
+    createdAt: timestamp('created_at').notNull().defaultNow(),
+    updatedAt: timestamp('updated_at').notNull().defaultNow(),
+  },
+  (table) => [
+    index('route_plans_org_status_created_idx').on(table.organizationId, table.status, table.createdAt),
+    index('route_plans_org_trip_idx').on(table.organizationId, table.tripId),
+  ]
+);
+
+export const routePlanStops = pgTable(
+  'route_plan_stops',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    organizationId: uuid('organization_id')
+      .notNull()
+      .references(() => organizations.id, { onDelete: 'cascade' }),
+    routePlanId: uuid('route_plan_id')
+      .notNull()
+      .references(() => routePlans.id, { onDelete: 'cascade' }),
+    role: text('role').notNull(), // 'ORIGIN' | 'STOP' | 'DESTINATION'
+    inputOrder: integer('input_order').notNull(),
+    optimizedOrder: integer('optimized_order').notNull(),
+    label: text('label').notNull(),
+    address: text('address'),
+    placeId: text('place_id'),
+    geofenceId: uuid('geofence_id').references(() => geofences.id, { onDelete: 'set null' }),
+    lat: numeric('lat', { precision: 9, scale: 6 }),
+    lng: numeric('lng', { precision: 9, scale: 6 }),
+    coordsSource: text('coords_source').notNull().default('GOOGLE_PLACES'), // 'GEOFENCE' | 'GOOGLE_PLACES'
+    coordsCachedAt: timestamp('coords_cached_at'),
+    priority: text('priority').notNull().default('NORMAL'), // 'HIGH' | 'NORMAL' | 'LOW'
+    windowStart: text('window_start'), // 'HH:MM'
+    windowEnd: text('window_end'), // 'HH:MM'
+    serviceMinutes: integer('service_minutes').notNull().default(15),
+    notes: text('notes'),
+    createdAt: timestamp('created_at').notNull().defaultNow(),
+  },
+  (table) => [
+    index('route_plan_stops_org_plan_order_idx').on(table.organizationId, table.routePlanId, table.optimizedOrder),
+  ]
+);
+
+export const tripStops = pgTable(
+  'trip_stops',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    organizationId: uuid('organization_id')
+      .notNull()
+      .references(() => organizations.id, { onDelete: 'cascade' }),
+    tripId: uuid('trip_id')
+      .notNull()
+      .references(() => trips.id, { onDelete: 'cascade' }),
+    sequenceOrder: integer('sequence_order').notNull(),
+    role: text('role').notNull(), // 'ORIGIN' | 'STOP' | 'DESTINATION'
+    label: text('label').notNull(),
+    address: text('address'),
+    placeId: text('place_id'),
+    geofenceId: uuid('geofence_id').references(() => geofences.id, { onDelete: 'set null' }),
+    lat: numeric('lat', { precision: 9, scale: 6 }),
+    lng: numeric('lng', { precision: 9, scale: 6 }),
+    coordsSource: text('coords_source').notNull().default('GOOGLE_PLACES'), // 'GEOFENCE' | 'GOOGLE_PLACES'
+    coordsCachedAt: timestamp('coords_cached_at'),
+    priority: text('priority').notNull().default('NORMAL'), // 'HIGH' | 'NORMAL' | 'LOW'
+    windowStart: text('window_start'),
+    windowEnd: text('window_end'),
+    serviceMinutes: integer('service_minutes').notNull().default(15),
+    plannedEtaAt: timestamp('planned_eta_at'),
+    status: text('status').notNull().default('PENDING'), // 'PENDING' | 'ARRIVED' | 'COMPLETED' | 'SKIPPED'
+    arrivedAt: timestamp('arrived_at'),
+    completedAt: timestamp('completed_at'),
+    driverNotes: text('driver_notes'),
+    updatedByUserId: integer('updated_by_user_id').references(() => users.id, { onDelete: 'set null' }),
+    createdAt: timestamp('created_at').notNull().defaultNow(),
+    updatedAt: timestamp('updated_at').notNull().defaultNow(),
+  },
+  (table) => [
+    index('trip_stops_org_trip_seq_idx').on(table.organizationId, table.tripId, table.sequenceOrder),
+  ]
+);
+
+

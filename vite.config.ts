@@ -55,7 +55,7 @@ export default defineConfig(() => {
           maximumFileSizeToCacheInBytes: 8 * 1024 * 1024,
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
           navigateFallback: '/index.html',
-          navigateFallbackDenylist: [/^\/api\//, /^\/ws/],
+          navigateFallbackDenylist: [/^\/api\//, /^\/ws/, /^\/src\//, /^\/@/, /^\/node_modules\//],
           runtimeCaching: [
             {
               urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,
@@ -126,6 +126,33 @@ export default defineConfig(() => {
         },
       },
     ],
+    optimizeDeps: {
+      // Pre-bundle heavy lazy-route dependencies upfront so Vite does not invalidate
+      // dep hashes mid-session (504 Outdated Optimize Dep) when HMR is disabled.
+      include: [
+        'react',
+        'react-dom',
+        'react-dom/client',
+        'react-router-dom',
+        '@tanstack/react-query',
+        '@radix-ui/react-dialog',
+        '@vis.gl/react-google-maps',
+        '@hookform/resolvers/zod',
+        'clsx',
+        'd3',
+        'firebase/app',
+        'firebase/auth',
+        'js-yaml',
+        'jspdf',
+        'leaflet',
+        'lucide-react',
+        'react-hook-form',
+        'recharts',
+        'sonner',
+        'tailwind-merge',
+        'zod',
+      ],
+    },
     resolve: {
       alias: {
         '@': path.resolve(__dirname, '.'),

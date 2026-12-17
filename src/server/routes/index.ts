@@ -8,6 +8,7 @@ import { telematicsRouter } from './telematicsRoutes.ts';
 import { telematicsGatewayRouter } from './telematicsGatewayRoutes.ts';
 import { telematicsOtaRouter } from './telematicsOtaRoutes.ts';
 import { telematicsPidRouter } from './telematicsPidRoutes.ts';
+import { routePlanRouter } from './routePlanRoutes.ts';
 import { openApiSpec, serveSwaggerUi } from '../openapi.ts';
 import { apiErrorHandler } from '../errors.ts';
 
@@ -27,6 +28,7 @@ apiV1Router.use(telematicsRouter);
 apiV1Router.use(telematicsGatewayRouter);
 apiV1Router.use(telematicsOtaRouter);
 apiV1Router.use(telematicsPidRouter);
+apiV1Router.use(routePlanRouter);
 
 apiV1Router.use((req, res) => {
   res.status(404).json({

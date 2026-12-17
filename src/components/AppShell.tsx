@@ -7,6 +7,7 @@ import {
   Bell,
   Building2,
   ClipboardCheck,
+  Compass,
   Cpu,
   CreditCard,
   FileCheck2,
@@ -63,6 +64,12 @@ export function AppShell() {
     { to: '/app/vehicles', label: 'Vehicles', icon: Truck, show: can('vehicles:read') },
     { to: '/app/drivers', label: 'Drivers', icon: Users, show: can('drivers:read') },
     { to: '/app/trips', label: 'Trips', icon: Route, show: can('trips:read') },
+    {
+      to: '/app/route-optimizer',
+      label: 'Route Optimizer',
+      icon: Compass,
+      show: activeOrg?.role !== 'DRIVER' && can('trips:read'),
+    },
     { to: '/app/tracking', label: 'Tracking', icon: MapPin, show: can('tracking:read') },
     {
       to: '/app/telematics-gateways',

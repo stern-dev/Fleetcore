@@ -26,6 +26,8 @@ export interface EnvironmentReadinessReport {
   emailProvider: 'RESEND' | 'SENDGRID' | 'NONE';
   smsConfigured: boolean;
   smsProvider: 'AFRICASTALKING' | 'TWILIO' | 'NONE';
+  geminiConfigured: boolean;
+  googleMapsConfigured: boolean;
   warnings: string[];
   checks: EnvCheckItem[];
 }
@@ -106,6 +108,9 @@ export function validateEnvironment(
       ? 'production'
       : 'sandbox';
 
+  const geminiConfigured = isNonEmpty(env.GEMINI_API_KEY, ['MY_GEMINI_API_KEY']);
+  const googleMapsConfigured = isNonEmpty(env.VITE_GOOGLE_MAPS_API_KEY);
+
   const checks: EnvCheckItem[] = [
     {
       key: 'database',
@@ -179,6 +184,26 @@ export function validateEnvironment(
         ? `Active provider: ${smsProvider === 'AFRICASTALKING' ? `Africa's Talking (${smsEnv})` : 'Twilio'}`
         : "Not configured (set Africa's Talking or Twilio env vars)",
     },
+    {
+      key: 'gemini',
+      label: 'Gemini AI Route Analysis',
+      configured: geminiConfigured,
+      required: false,
+      status: geminiConfigured ? 'READY' : 'WARNING',
+      detail: geminiConfigured
+        ? 'Server-side Gemini API key active'
+        : 'Not configured (AI dispatch brief unavailable)',
+    },
+    {
+      key: 'google_maps',
+      label: 'Google Maps Platform',
+      configured: googleMapsConfigured,
+      required: false,
+      status: googleMapsConfigured ? 'READY' : 'WARNING',
+      detail: googleMapsConfigured
+        ? 'Browser Maps API key detected'
+        : 'Not configured (set VITE_GOOGLE_MAPS_API_KEY for route map & search)',
+    },
   ];
 
   const warnings = checks
@@ -199,6 +224,8 @@ export function validateEnvironment(
     emailProvider,
     smsConfigured,
     smsProvider,
+    geminiConfigured,
+    googleMapsConfigured,
     warnings,
     checks,
   };

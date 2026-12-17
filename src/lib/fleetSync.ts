@@ -48,3 +48,23 @@ export function invalidateComplianceQueries(qc: QueryClient) {
     qc.invalidateQueries({ queryKey: [key] });
   }
 }
+
+const ROUTE_PLAN_SYNC_QUERY_KEYS = [
+  'route-plans',
+  'route-plan-context',
+  'trips',
+  'driver-trips',
+  'trip-detail',
+  'dashboard-overview',
+  'vehicles',
+  'vehicles-dispatch',
+  'drivers',
+  'drivers-dispatch',
+] as const;
+
+export function invalidateRoutePlanQueries(qc: QueryClient) {
+  for (const key of ROUTE_PLAN_SYNC_QUERY_KEYS) {
+    qc.invalidateQueries({ queryKey: [key] });
+  }
+}
+

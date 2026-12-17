@@ -306,6 +306,8 @@ describe('Environment Readiness & Structured API Errors', () => {
       AFRICASTALKING_USERNAME: 'fleetcore_ke',
       AFRICASTALKING_API_KEY: 'atsk_SUPER_SECRET_SMS_KEY',
       AFRICASTALKING_ENV: 'production',
+      GEMINI_API_KEY: 'SUPER_SECRET_GEMINI_KEY_XYZ',
+      VITE_GOOGLE_MAPS_API_KEY: 'SUPER_SECRET_MAPS_KEY_XYZ',
     };
 
     const report = validateEnvironment(fakeEnv, { firebaseConfigPresent: true });
@@ -319,6 +321,8 @@ describe('Environment Readiness & Structured API Errors', () => {
     expect(report.emailProvider).toBe('RESEND');
     expect(report.smsConfigured).toBe(true);
     expect(report.smsProvider).toBe('AFRICASTALKING');
+    expect(report.geminiConfigured).toBe(true);
+    expect(report.googleMapsConfigured).toBe(true);
     expect(report.warnings).toHaveLength(0);
 
     const serialized = JSON.stringify(report);
@@ -327,6 +331,8 @@ describe('Environment Readiness & Structured API Errors', () => {
     expect(serialized).not.toContain('MPESA_SECRET_PASSKEY_XYZ');
     expect(serialized).not.toContain('re_SUPER_SECRET_RESEND_KEY');
     expect(serialized).not.toContain('atsk_SUPER_SECRET_SMS_KEY');
+    expect(serialized).not.toContain('SUPER_SECRET_GEMINI_KEY_XYZ');
+    expect(serialized).not.toContain('SUPER_SECRET_MAPS_KEY_XYZ');
 
     const emptyReport = validateEnvironment({ NODE_ENV: 'development', APP_URL: 'MY_APP_URL' }, { firebaseConfigPresent: false });
     expect(emptyReport.ready).toBe(false);

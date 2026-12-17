@@ -2,7 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
-import { AlertTriangle, ArrowLeft, CheckCircle2, Play, Plus, Printer, Route, XCircle } from 'lucide-react';
+import { AlertTriangle, ArrowLeft, CheckCircle2, Compass, Play, Plus, Printer, Route, XCircle } from 'lucide-react';
 import { useAuth } from '../context/AuthContext.tsx';
 import { useOfflineSync } from '../context/OfflineSyncContext.tsx';
 import { isOfflineNetworkError } from '../shared/offlineSync.ts';
@@ -20,6 +20,7 @@ import { ReceiptPreviewModal } from '../components/ReceiptPreviewModal.tsx';
 import { QueryErrorBanner } from '../components/ErrorBoundary.tsx';
 import { PaginationBar, type PaginationMeta } from '../components/PaginationBar.tsx';
 import { TripRouteReplay } from '../components/TripRouteReplay.tsx';
+import { TripStopsPanel } from '../components/TripStopsPanel.tsx';
 import {
   Button,
   EmptyState,
@@ -33,6 +34,7 @@ import {
 
 export function TripsListPage() {
   const { activeOrg, apiFetch, can } = useAuth();
+  const navigate = useNavigate();
   const { isOnline, snapshot, saveTripsSnapshot } = useOfflineSync();
   const [searchParams] = useSearchParams();
   const qc = useQueryClient();
@@ -102,12 +104,20 @@ export function TripsListPage() {
             Lifecycle governance: Requested → Approved → Assigned → In Progress → Completed → Reviewed
           </p>
         </div>
-        {can('trips:request') && (
-          <Button variant="emerald" size="sm" onClick={() => setCreateOpen(true)}>
-            <Plus className="w-3.5 h-3.5" />
-            <span>Request Trip</span>
-          </Button>
-        )}
+        <div className="flex flex-wrap items-center gap-2">
+          {activeOrg?.role !== 'DRIVER' && can('trips:read') && (
+            <Button variant="outline" size="sm" onClick={() => navigate('/app/route-optimizer')}>
+              <Compass className="w-3.5 h-3.5" />
+              <span>Optimize Route</span>
+            </Button>
+          )}
+          {can('trips:request') && (
+            <Button variant="emerald" size="sm" onClick={() => setCreateOpen(true)}>
+              <Plus className="w-3.5 h-3.5" />
+              <span>Request Trip</span>
+            </Button>
+          )}
+        </div>
       </div>
 
       {usingOfflineTrips && snapshot && (
@@ -176,7 +186,14 @@ export function TripsListPage() {
                       <div className="font-medium text-white">
                         {t.departureLocation} → {t.destination}
                       </div>
-                      <div className="text-slate-400 truncate max-w-xs">{t.purpose}</div>
+                      <div className="text-slate-400 truncate max-w-xs">
+                        {t.purpose}
+                        {Number(t.stopCount || 0) > 0 && (
+                          <span className="text-slate-300 font-mono-tabular">
+                            {' '}· {t.completedStopCount ?? 0}/{t.stopCount} stops
+                          </span>
+                        )}
+                      </div>
                     </td>
                     <td className="py-3 px-4 text-slate-300">
                       {t.vehicleReg || 'Unassigned'} · {t.driverName || 'Pending'}
@@ -749,6 +766,16 @@ export function TripDetailsPage() {
           )}
         </GlassCard>
       </div>
+
+      {Array.isArray(effectiveData.stops) && effectiveData.stops.length > 0 && (
+        <TripStopsPanel
+          tripId={trip.id}
+          tripStatus={trip.status}
+          stops={effectiveData.stops}
+          routePlan={effectiveData.routePlan ?? null}
+          canUpdate={isOnline && (can('trips:execute') || can('trips:approve'))}
+        />
+      )}
 
       {!usingOfflineDetail && <TripRouteReplay tripId={trip.id} />}
 

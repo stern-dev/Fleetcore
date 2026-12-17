@@ -1,9 +1,11 @@
 import React from 'react';
 import { AlertTriangle, RefreshCw } from 'lucide-react';
 import { Button, GlassCard } from './ui/primitives.tsx';
+import { attemptModuleReloadOnce, isDynamicImportError } from '../lib/lazyRetry.ts';
 
 interface ErrorBoundaryState {
   hasError: boolean;
+  isChunkError: boolean;
   message: string;
 }
 
@@ -13,18 +15,25 @@ export class AppErrorBoundary extends React.Component<
 > {
   constructor(props: { children: React.ReactNode }) {
     super(props);
-    this.state = { hasError: false, message: '' };
+    this.state = { hasError: false, isChunkError: false, message: '' };
   }
 
   static getDerivedStateFromError(error: Error): ErrorBoundaryState {
+    const isChunkError = isDynamicImportError(error);
     return {
       hasError: true,
-      message: error?.message || 'An unexpected rendering error occurred.',
+      isChunkError,
+      message: isChunkError
+        ? 'The app was updated or the connection briefly dropped while loading this view. Reload the page to fetch the latest version.'
+        : error?.message || 'An unexpected rendering error occurred.',
     };
   }
 
   componentDidCatch(error: Error) {
     console.error('Workspace ErrorBoundary caught:', error);
+    if (isDynamicImportError(error)) {
+      attemptModuleReloadOnce('boundary');
+    }
   }
 
   render() {
@@ -43,10 +52,16 @@ export class AppErrorBoundary extends React.Component<
               <Button
                 variant="emerald"
                 size="sm"
-                onClick={() => this.setState({ hasError: false, message: '' })}
+                onClick={() => {
+                  if (this.state.isChunkError) {
+                    window.location.reload();
+                  } else {
+                    this.setState({ hasError: false, isChunkError: false, message: '' });
+                  }
+                }}
               >
                 <RefreshCw className="w-3.5 h-3.5" />
-                <span>Retry View</span>
+                <span>{this.state.isChunkError ? 'Reload Page' : 'Retry View'}</span>
               </Button>
               <Button
                 variant="outline"

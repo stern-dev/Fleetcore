@@ -11,6 +11,7 @@ import {
   Fuel,
   LayoutDashboard,
   LayoutGrid,
+  MapPin,
   Play,
   Printer,
   Route,
@@ -52,7 +53,9 @@ import { QueryErrorBanner } from '../components/ErrorBoundary.tsx';
 import { WorkspaceSwitcher } from '../components/WorkspaceSwitcher.tsx';
 import { HeaderConnectionSync, PWAInstallButton } from '../components/OfflineControls.tsx';
 import { Elm327AdapterPanel } from '../components/TelematicsComponents.tsx';
+import { TripStopsPanel } from '../components/TripStopsPanel.tsx';
 import { FleetCoreLogo } from '../components/FleetCoreLogo.tsx';
+import type { TripStopRecord } from '../shared/routeOptimization.ts';
 import {
   Button,
   EmptyState,
@@ -65,6 +68,60 @@ import {
   SelectInput,
   StatusText,
 } from '../components/ui/primitives.tsx';
+
+function ExpandableDriverTripStops({
+  orgId,
+  tripId,
+  tripStatus,
+  canUpdate,
+}: {
+  orgId: string | undefined;
+  tripId: string;
+  tripStatus: string;
+  canUpdate: boolean;
+}) {
+  const { apiFetch } = useAuth();
+  const { data, isLoading, error, refetch } = useQuery({
+    queryKey: ['trip-detail', orgId, tripId],
+    queryFn: () => apiFetch<{ stops?: TripStopRecord[] }>(`/trips/${tripId}`),
+    enabled: Boolean(orgId && tripId),
+  });
+
+  if (isLoading) {
+    return (
+      <div className="border-t border-white/10 pt-3 text-xs text-slate-400">
+        Loading planned stops...
+      </div>
+    );
+  }
+  if (error) {
+    return (
+      <div className="border-t border-white/10 pt-3 text-xs text-rose-300 flex items-center justify-between gap-2">
+        <span>Unable to load planned stops.</span>
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            void refetch();
+          }}
+          className="underline font-semibold text-white cursor-pointer"
+        >
+          Retry
+        </button>
+      </div>
+    );
+  }
+  return (
+    <TripStopsPanel
+      tripId={tripId}
+      tripStatus={tripStatus}
+      stops={data?.stops ?? []}
+      canUpdate={canUpdate}
+      compact
+      onUpdated={() => void refetch()}
+    />
+  );
+}
 
 export function DriverPortalPage() {
   const { user, activeOrg, apiFetch, can } = useAuth();
@@ -91,6 +148,7 @@ export function DriverPortalPage() {
   const [lastSubmittedReceipt, setLastSubmittedReceipt] = useState<ReceiptDocument | null>(null);
   const [licenceUploadOpen, setLicenceUploadOpen] = useState(false);
   const [viewedLicenceReview, setViewedLicenceReview] = useState<ComplianceReviewRecord | null>(null);
+  const [expandedStopTrips, setExpandedStopTrips] = useState<Record<string, boolean>>({});
 
   const [selectedVehicle, setSelectedVehicle] = useState('');
   const [odo, setOdo] = useState('');
@@ -1167,7 +1225,28 @@ export function DriverPortalPage() {
                   Vehicle: {t.vehicleReg || 'Unassigned'} · Driver: {t.driverName || 'Pending'}
                 </div>
 
+                {Number(t.stopCount || 0) > 0 && (
+                  <div className="text-xs text-slate-200 font-mono-tabular">
+                    {t.completedStopCount ?? 0} of {t.stopCount} stops completed
+                    {t.nextStopLabel ? ` · Next: ${t.nextStopLabel}` : ' · All stops finished'}
+                  </div>
+                )}
+
                 <div className="flex flex-wrap items-center gap-2">
+                  {Number(t.stopCount || 0) > 0 && (
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      className="min-h-[40px]"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setExpandedStopTrips((prev) => ({ ...prev, [t.id]: !prev[t.id] }));
+                      }}
+                    >
+                      <MapPin className="w-3.5 h-3.5 text-emerald-400" />
+                      <span>{expandedStopTrips[t.id] ? 'Hide Stops' : `Route Stops (${t.stopCount})`}</span>
+                    </Button>
+                  )}
                   <Button
                     variant="outline"
                     size="sm"
@@ -1186,6 +1265,15 @@ export function DriverPortalPage() {
                     <span>Receipt / PDF</span>
                   </Button>
                 </div>
+
+                {expandedStopTrips[t.id] && Number(t.stopCount || 0) > 0 && (
+                  <ExpandableDriverTripStops
+                    orgId={activeOrg?.id}
+                    tripId={t.id}
+                    tripStatus={t.status}
+                    canUpdate={isOnline && (can('trips:execute') || can('trips:approve'))}
+                  />
+                )}
 
                 {t.status === 'ASSIGNED' && (
                   <Button
